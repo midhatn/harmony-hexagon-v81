@@ -605,17 +605,13 @@ struct q4_ocr_tpool {
     void            *arg;
 };
 
-/* O6: Detect homogeneous high-perf non-Prime cluster (e.g. Oryon 6x Perf [0..5]
- * sharing a single 12 MB L2 @ 3.63 GHz) so OCR workers avoid Prime-vs-Perf
- * straggler tail & cross-L2 bouncing. No-op on homogeneous SoCs / x86 hosts. */
+/* O6: Opt-in homogeneous non-Prime Perf cluster pinning (HARMONY_OCR_PIN_PERF=1).
+ * Default OFF (0): SM8850 ABBA proved including 4.4-4.6 GHz Prime cores is +22.8% faster
+ * on Nuqta-0.8B and +4.6% faster on Waraqa v1 than restricting to Perf-only [0..5]. */
 static uint32_t ocr_init_perf_cluster(uint32_t num_threads, uint32_t out_cpus[Q4_OCR_MAX_THREADS]) {
 #if defined(__linux__) || defined(__ANDROID__)
     const char *env = getenv("HARMONY_OCR_PIN_PERF");
-    bool force_pin = false;
-    if (env) {
-        if (env[0] == '0' && env[1] == '\0') return 0u;
-        if (env[0] == '1' && env[1] == '\0') force_pin = true;
-    }
+    if (!env || env[0] != '1' || env[1] != '\0') return 0u;
     uint32_t freqs[32] = { 0 };
     uint32_t n_cpus = 0u;
     uint32_t top_freq = 0u;
@@ -638,7 +634,6 @@ static uint32_t ocr_init_perf_cluster(uint32_t num_threads, uint32_t out_cpus[Q4
         if (freqs[c] < top_freq && freqs[c] > sec_freq) sec_freq = freqs[c];
     }
     if (sec_freq == 0u) return 0u; /* Homogeneous CPUs: no pinning needed */
-    if (!force_pin && sec_freq < 2400000u) return 0u; /* Skip little A55/A520 tiers */
 
     uint32_t cnt = 0u;
     for (uint32_t c = 0u; c < n_cpus && cnt < Q4_OCR_MAX_THREADS; c++) {
@@ -1688,7 +1683,14 @@ static inline void ocr_finish_smmla_8x12_i32_neon(const int32_t *c_i32,
     }
 }
 
-/* Dedicated pre-packed SMMLA 8x12 (with KC=1024 blocking + Hilbert 2D tiles) / SDOT GEMM worker */
+/* Opt-in 8x12 SMMLA toggle (default OFF: SM8850 ABBA showed 8x8 SMMLA beats 8x12
+ * on Waraqa v1 N=192..768 shapes because 8-col B panels avoid half-panel re-reads). */
+static inline bool ocr_smmla_8x12_opt_in(void) {
+    const char *env = getenv("HARMONY_OCR_SMMLA_8X12");
+    return (env != NULL && env[0] == '1' && env[1] == '\0');
+}
+
+/* Dedicated pre-packed SMMLA 8x8 (default) / opt-in 8x12 + SDOT GEMM worker */
 static void ocr_qgemm_asm_packed_worker(void *arg, uint32_t task_idx) {
     const ocr_qgemm_dyn_job_t *j = (const ocr_qgemm_dyn_job_t *)arg;
     uint32_t mg = 0u, ng = 0u;
@@ -1709,8 +1711,8 @@ static void ocr_qgemm_asm_packed_worker(void *arg, uint32_t task_idx) {
 
     uint32_t n = n0;
 
-    /* Fast 8x12 SMMLA path (24 accumulators, +20% AI, KC=1024 blocking when k_pad > 1024!) */
-    if (use_smmla && (n & 7u) == 0u) {
+    /* Opt-in 8x12 SMMLA path (24 accumulators, KC=1024 blocking when k_pad > 1024) */
+    if (use_smmla && ocr_smmla_8x12_opt_in() && (n & 7u) == 0u) {
         const uint32_t n_mt = (m1 - m0 + 7u) / 8u;
         while (n + 24u <= n1 || (n + 12u == n1)) {
             const uint32_t n_sub = (n + 24u <= n1) ? 2u : 1u;
@@ -2130,9 +2132,9 @@ int q4_ocr_gemm_i8_f32_ex(q4_ocr_tpool_t *pool,
         return rc;
     }
 
-    /* Choose 2D tile granularity (multiple of 24 for SMMLA 8x12 pairs) w/ Hilbert L2 locality */
+    /* Choose 2D tile granularity (64/32 for default 8x8 SMMLA; 48/24 when opt-in 8x12 enabled) */
     uint32_t n_blk;
-    if (backend == Q4_OCR_BACKEND_ARM64_I8MM && B_packed_opt) {
+    if (backend == Q4_OCR_BACKEND_ARM64_I8MM && B_packed_opt && ocr_smmla_8x12_opt_in()) {
         n_blk = (N >= 192u) ? 48u : 24u;
     } else {
         n_blk = (N >= 192u) ? 64u : 32u;
