@@ -1642,6 +1642,9 @@ void q4_lin_t32_vtcm_slice(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                            const int8_t *xq, const float *xd, const int32_t *xsum,
                            uint32_t batch_k, uint32_t flags, float *Y, uint32_t y_stride,
                            uint32_t wid, uint32_t nw);
+uint32_t q4_udma_first_chunk_ex(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                                uint32_t row_count, uint32_t batch_k, uint32_t flags,
+                                const uint8_t **src_out);
 uint32_t q4_udma_first_chunk_bytes(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                                    uint32_t row_count, uint32_t batch_k, uint32_t flags);
 void q4_prepare_act_fnti8_g512(q4_engine_ctx_t *ctx, const float *X, uint32_t batch_k,
@@ -1778,6 +1781,17 @@ int  q4_lm_head_shortlist_w2_batch_f32_v(q4_engine_ctx_t *ctx, const q4_tensor_v
                                          float *argmax_val_out,
                                          uint32_t band_lo_end, uint32_t band_hi_start,
                                          const uint32_t *scatter_ids, uint32_t n_scatter);
+/* v4.2.1 Wave B1: Single-scan W2 adaptive greedy LM-head (Pass-1 top-1024 cached; tail-only
+ * Stage-2 fallback skips any second 121.7 MiB W2 scan and skips re-reranking Pass-1 top-256!). */
+int  q4_lm_head_shortlist_w2_adaptive_greedy_f32(q4_engine_ctx_t *ctx,
+                                                 const q4_tensor_view_t *W_full,
+                                                 const q4_tensor_view_t *W_2bit,
+                                                 const float *x_rows, uint32_t n_rows,
+                                                 uint32_t step_flags,
+                                                 uint32_t fast_top_m, uint32_t full_top_m,
+                                                 uint32_t *argmax_out, float *argmax_val_out,
+                                                 uint32_t band_lo_end, uint32_t band_hi_start,
+                                                 const uint32_t *scatter_ids, uint32_t n_scatter);
 int  q4_lm_head_shortlist_w2_batch_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_full,
                                        const q4_tensor_view_t *W_2bit,
                                        const float *x_rows, uint32_t n_rows,
@@ -2967,6 +2981,8 @@ typedef struct {
     int    valid;       /* 1 if all HMX buffers fit with 0 4 MiB page crossings */
 } q4_fitq_hmx_vtcm_layout_t;
 
+/* want_udma: 0=off, 1=on (pin act[] first for paired reuse_act invariance),
+ *            2=on (free act[] placement for DDR-cached WS slabs -> max 4 MiB uDMA fit!). */
 int      q4_fitq_hmx_plan_vtcm_ex(q4_fitq_hmx_vtcm_layout_t *L,
                                   uintptr_t base_va, size_t budget_bytes,
                                   uint32_t k_cols, uint32_t n_act_slots,
