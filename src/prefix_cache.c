@@ -1960,7 +1960,7 @@ uint32_t q4_prefix_select_default_ram_slots(bool serve_mode,
     if (serve_mode &&
         mem_total_mb >= Q4_PREFIX_RAM_MIN_TOTAL_MB &&
         mem_avail_mb >= Q4_PREFIX_RAM_MIN_AVAIL_MB) {
-        return 2u;
+        return Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
     }
     return 0u;
 }
@@ -2868,6 +2868,52 @@ bool q4_prefix_cache_has_exact(q4_prefix_cache_t *pc,
     }
     pthread_mutex_unlock(&pc->mu);
     return found;
+}
+
+int q4_prefix_cache_persist_ram_to_disk(q4_prefix_cache_t *pc) {
+    if (!pc) return -1;
+    if (pc->ram_only_mode || pc->dir[0] == '\0') return 0;
+
+    typedef struct pc_persist_snap {
+        int32_t *tokens;
+        uint32_t n_tokens;
+        uint8_t anchor_kind;
+        q4_prefix_state_t state;
+    } pc_persist_snap_t;
+
+    pc_persist_snap_t snaps[Q4_PREFIX_CACHE_MAX_RAM_SLOTS];
+    uint32_t n_snap = 0u;
+    memset(snaps, 0, sizeof(snaps));
+
+    pthread_mutex_lock(&pc->mu);
+    for (uint32_t i = 0u; i < pc->n_ram_entries && n_snap < Q4_PREFIX_CACHE_MAX_RAM_SLOTS; i++) {
+        pc_ram_entry_t *re = &pc->ram[i];
+        if (!re->tokens || re->n_tokens == 0u) continue;
+        int32_t *toks = (int32_t *)malloc((size_t)re->n_tokens * sizeof(int32_t));
+        if (!toks) continue;
+        memcpy(toks, re->tokens, (size_t)re->n_tokens * sizeof(int32_t));
+        if (pc_state_clone(&re->state, &snaps[n_snap].state) != 0) {
+            free(toks);
+            continue;
+        }
+        snaps[n_snap].tokens = toks;
+        snaps[n_snap].n_tokens = re->n_tokens;
+        snaps[n_snap].anchor_kind = re->anchor_kind;
+        n_snap++;
+    }
+    pthread_mutex_unlock(&pc->mu);
+
+    int rc = 0;
+    for (uint32_t i = 0u; i < n_snap; i++) {
+        if (q4_prefix_cache_save(pc, snaps[i].tokens, snaps[i].n_tokens,
+                                 (q4_pc_anchor_kind_t)snaps[i].anchor_kind,
+                                 &snaps[i].state) != 0) {
+            rc = -1;
+        }
+        free(snaps[i].tokens);
+        q4_prefix_state_free(&snaps[i].state);
+    }
+    return rc;
 }
 
 typedef struct pc_cand {

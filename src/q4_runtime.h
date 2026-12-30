@@ -2895,6 +2895,10 @@ int  q4_prefix_cache_save_move_ex(q4_prefix_cache_t *pc,
                                   uint32_t prev_restored_pos,
                                   bool force_disk_resave);
 
+/* Persist current RAM-LRU checkpoints to the cache directory. Used after TTFT
+ * so the prefill path can save RAM-only and keep first-token latency off UFS. */
+int  q4_prefix_cache_persist_ram_to_disk(q4_prefix_cache_t *pc);
+
 /* Zero-link-dependency ephemeral AEAD persistence hooks (keeps standalone prefix_cache.c
  * linkable in EG-B12 formal contracts without pulling q4_kv_aead.o). */
 #define Q4_AEAD_MAGIC_LE            0x45413451u /* "Q4AE" LE */
@@ -3287,7 +3291,7 @@ typedef struct q4_engine_config {
     uint32_t    idle_power_ms;    /* 0 = always active (default in bench); 15000 in --serve */
     const char *prefix_cache_dir; /* NULL = disabled; dir for whole-state .q4pc checkpoints */
     uint32_t    prefix_cache_max_entries; /* 0 = default 32; Android Play APK caps to 8 */
-    uint32_t    prefix_cache_ram_slots;   /* #638: 0..4 in-RAM Q4PC LRU slots (def 0 CLI / 2 serve >=14.5GiB) */
+    uint32_t    prefix_cache_ram_slots;   /* #638: 0..4 in-RAM Q4PC LRU slots (def 0 CLI / 4 serve >=14.5GiB) */
     bool        prefix_cache_ram_slots_explicit;
     uint32_t    prefetch_experts; /* 0..4 speculative cross-layer O_DIRECT prefetch (default 0) */
     q4_prefetch_d05_mode_t prefetch_d05; /* #965: Engine v1.3.0 D0.5 adaptive UFS prefetch (def OFF until silicon gate) */

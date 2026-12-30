@@ -29,6 +29,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 static void print_usage(const char *prog) {
@@ -66,8 +68,9 @@ static void print_usage(const char *prog) {
         "  --layer-major <0|1>         Layer-major whole-prompt prefill (1x cold UFS read; def: 0)\n"
         "  --prefill-mode chunked|two-pass Prefill scheduler (def: chunked; two-pass = Wave-13B K_super)\n"
         "  --k-super <512|1024|2048>   Two-pass layer-major super-chunk tokens (def: auto 2048 >=13GiB / 1024 12GB)\n"
+        "  --prefix-cache              Opt-in prefix cache using <model-dir>/prefix_cache (def: off)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
-        "  --prefix-cache-ram-slots <0..4> In-RAM Q4PC LRU slots (def: 0 CLI, 2 --serve on >=14.5GiB RAM)\n"
+        "  --prefix-cache-ram-slots <0..4> In-RAM Q4PC LRU slots (def: 0 CLI, 4 --serve on >=14.5GiB RAM)\n"
         "  --prefix-coarse-stride <0|64..8192> Dual-anchor coarse prefix boundary stride (def: 512, 0=off; env Q4_PREFIX_COARSE_STRIDE)\n"
         "  --no-prefix-coarse          Disable EG-B10 coarse shared-prefix checkpointing\n"
         "  --gdn-state-q8 [auto|on|off] Compact inactive B>=4 GDN S snapshots to q8_0 (~15.94 vs 60 MiB; env Q4_GDN_STATE_Q8, def: auto; B=1 exact FP32)\n"
@@ -1055,6 +1058,8 @@ int main(int argc, char **argv) {
     q4_gen_params_default(&gp);
 
     bool mode_serve = false, mode_bench = false, mode_inter = false;
+    bool prefix_cache_opt_in = false;
+    char *owned_prefix_cache_dir = NULL;
     bool mode_info = false, mode_abba = false, mode_nop_check = false, allow_special = false;
     bool mode_bench_gdn_pp = false;
     bool mode_bench_vk_qsa_tile = false;
@@ -1416,6 +1421,7 @@ int main(int argc, char **argv) {
             NEED_ARG(); ecfg.idle_power_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
             idle_power_explicit = true;
         }
+        else if (strcmp(a, "--prefix-cache") == 0) { prefix_cache_opt_in = true; }
         else if (strcmp(a, "--prefix-cache-dir") == 0) { NEED_ARG(); ecfg.prefix_cache_dir = argv[++i]; }
         else if (strcmp(a, "--state-cache-dir") == 0) { NEED_ARG(); ecfg.state_cache_dir = argv[++i]; }
         else if (strcmp(a, "--state-cache-max-mb") == 0) {
@@ -1872,6 +1878,47 @@ int main(int argc, char **argv) {
 
     if (mode_serve && !idle_power_explicit) {
         ecfg.idle_power_ms = 15000u; /* Tandem default in --serve (#72/#83); 0 in --bench */
+    }
+    if (prefix_cache_opt_in && (!ecfg.prefix_cache_dir || !ecfg.prefix_cache_dir[0])) {
+        if (!ecfg.model_path || !ecfg.model_path[0]) {
+            fprintf(stderr, "--prefix-cache requires --model\n");
+            return 2;
+        }
+        const char *slash = strrchr(ecfg.model_path, '/');
+#ifdef _WIN32
+        const char *bslash = strrchr(ecfg.model_path, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+        if (!slash) {
+            fprintf(stderr, "--prefix-cache requires a model path with a directory\n");
+            return 2;
+        }
+        size_t dlen = (size_t)(slash - ecfg.model_path);
+        owned_prefix_cache_dir = (char *)malloc(dlen + 16u);
+        if (!owned_prefix_cache_dir) {
+            fprintf(stderr, "--prefix-cache: out of memory\n");
+            return 1;
+        }
+        snprintf(owned_prefix_cache_dir, dlen + 16u, "%.*s/prefix_cache", (int)dlen, ecfg.model_path);
+        if (mkdir(owned_prefix_cache_dir, 0700) != 0 && errno != EEXIST) {
+            fprintf(stderr, "--prefix-cache: mkdir('%s') failed errno=%d\n",
+                    owned_prefix_cache_dir, errno);
+            free(owned_prefix_cache_dir);
+            return 1;
+        }
+        struct statvfs sv;
+        if (statvfs(owned_prefix_cache_dir, &sv) != 0) {
+            fprintf(stderr, "--prefix-cache: statvfs('%s') failed\n", owned_prefix_cache_dir);
+            free(owned_prefix_cache_dir);
+            return 1;
+        }
+        const uint64_t avail_b = (uint64_t)sv.f_bavail * (uint64_t)(sv.f_frsize ? sv.f_frsize : sv.f_bsize);
+        if (avail_b < 1536ULL * 1024ULL * 1024ULL) {
+            fprintf(stderr, "--prefix-cache: need >= 1536 MiB free at '%s'\n", owned_prefix_cache_dir);
+            free(owned_prefix_cache_dir);
+            return 1;
+        }
+        ecfg.prefix_cache_dir = owned_prefix_cache_dir;
     }
     if (!ecfg.engram_cache_mb_explicit) {
         q4_sys_info_t si_lru;
@@ -2678,6 +2725,7 @@ int main(int argc, char **argv) {
     free(combined_prompt);
     free(attached_prefix);
     free(owned_prompt);
+    free(owned_prefix_cache_dir);
     q4_engine_close(eng);
     return rc;
 }

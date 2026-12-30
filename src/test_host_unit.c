@@ -10391,14 +10391,14 @@ static void test_wave11c_ram_q4pc_and_logprobs(void) {
      *    memory-pressure eviction, Base vs Swift isolation & exact 0-byte-diff parity vs disk */
     {
         CHECK(q4_prefix_select_default_ram_slots(false, false, 0u, 15500.0, 4000.0) == 0u &&
-              q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0, 2000.0) == 2u &&
-              q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0, 1200.0) == 2u &&
+              q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0, 2000.0) == 4u &&
+              q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0, 1200.0) == 4u &&
               q4_prefix_select_default_ram_slots(true,  false, 0u, 11500.0, 4000.0) == 0u &&
               q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0,  500.0) == 0u &&
               q4_prefix_select_default_ram_slots(false, true,  3u, 15500.0, 4000.0) == 3u &&
               q4_prefix_select_default_ram_slots(true,  true,  9u, 15500.0, 4000.0) == 4u &&
               q4_prefix_select_default_ram_slots(true,  true,  0u, 15500.0, 4000.0) == 0u,
-              "#638/#643 q4_prefix_select_default_ram_slots enforces CLI=0 / serve=2 (>=14.5GiB & >=640MiB avail) / explicit 0..4");
+              "#638/#643 q4_prefix_select_default_ram_slots enforces CLI=0 / serve=4 (>=14.5GiB & >=640MiB avail) / explicit 0..4");
 
         char dir[160];
         snprintf(dir, sizeof(dir), "/tmp/q4_ram_lru_%d", (int)getpid());

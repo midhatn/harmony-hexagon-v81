@@ -3788,9 +3788,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         if (q4_engine_export_state(eng, prompt_ids, pos, &snap) == 0) {
                             snap.has_rng = true;
                             memcpy(snap.rng_state, rng.s, sizeof(snap.rng_state));
-                            (void)q4_prefix_cache_save_move_ex(pc, prompt_ids, pos,
-                                                               (q4_pc_anchor_kind_t)akind, &snap,
-                                                               pc_restored_pos, multi_turn_think_cont);
+                            (void)q4_prefix_cache_save_move_ram_only(pc, prompt_ids, pos,
+                                                                     (q4_pc_anchor_kind_t)akind, &snap);
                         }
                     }
                     if (q4_engine_supports_q4pc_slot(eng) && pos >= 64u &&
@@ -3960,9 +3959,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (q4_engine_export_state(eng, prompt_ids, pos, &snap) == 0) {
                     snap.has_rng = true;
                     memcpy(snap.rng_state, rng.s, sizeof(snap.rng_state)); /* B11 */
-                    (void)q4_prefix_cache_save_move_ex(pc, prompt_ids, pos,
-                                                       (q4_pc_anchor_kind_t)akind, &snap,
-                                                       pc_restored_pos, multi_turn_think_cont);
+                    (void)q4_prefix_cache_save_move_ram_only(pc, prompt_ids, pos,
+                                                             (q4_pc_anchor_kind_t)akind, &snap);
                 }
             }
             if (q4_engine_supports_q4pc_slot(eng) && pos >= 64u &&
@@ -3976,6 +3974,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_engine_ple_prefetch_clear(eng);
     prefill_ok = true;
     prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
+    if (pc) {
+        (void)q4_prefix_cache_persist_ram_to_disk(pc);
+    }
     if (q4_engine_ecache(eng)) {
         q4_expert_cache_stats_t pecs;
         q4_ecache_get_stats(q4_engine_ecache(eng), &pecs);
