@@ -5493,6 +5493,9 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                     target_len, q4_prefix_cache_get_coarse_stride(pc));
                 bool pw_coarse_saved = (pw_coarse_pos == 0u || pos >= pw_coarse_pos ||
                                         q4_prefix_cache_has_exact(pc, prompt_ids, pw_coarse_pos));
+                if (!pr.is_typing && pos < target_len && (target_len - pos) >= 128u) {
+                    (void)q4_engine_ensure_two_pass_arena(srv->eng);
+                }
                 if (!pr.is_typing && pos < target_len && (target_len - pos) >= 128u &&
                     q4_engine_supports_two_pass(srv->eng)) {
                     if (!pw_coarse_saved && pw_coarse_pos > pos && (pw_coarse_pos - pos) >= 128u) {

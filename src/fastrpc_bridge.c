@@ -15645,6 +15645,248 @@ static uint64_t eng_release_ephemeral_two_pass_arena(q4_engine_t *eng) {
     return freed;
 }
 
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+static bool eng_map_rpcmem_region(q4_engine_t *eng, size_t bytes, uint32_t kind,
+                                  void **out_ptr, int *out_fd, uint64 *out_va) {
+    if (!eng || bytes == 0u || !out_ptr || !out_fd || !out_va) return false;
+    *out_ptr = NULL;
+    *out_fd = -1;
+    *out_va = 0ULL;
+    if (eng->va_ledger.initialized &&
+        !q4_va_ledger_can_map(&eng->va_ledger, kind, (uint64_t)bytes, false, -1, NULL)) {
+        return false;
+    }
+    void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, bytes);
+    if (!p) return false;
+    int fd = rpcmem_to_fd(p);
+    int32_t dmrc = -1;
+    uint64 va = 0ULL, pa = 0ULL;
+    int fmrc = (fd < 0) ? -1 : fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, bytes, FASTRPC_MAP_FD);
+    if (fmrc != 0) {
+        if (fd >= 0 && eng->va_ledger.initialized) {
+            q4_va_ledger_mark_poisoned(&eng->va_ledger, fmrc);
+        }
+        rpcmem_free(p);
+        return false;
+    }
+    const bool va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &va, &pa) == 0 && dmrc == 0);
+    if (!va_mapped || va == 0ULL || va > 0xFFFFFFFFULL) {
+        if (va_mapped) {
+            int32_t urc = 0;
+            (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+        }
+        (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, bytes);
+        rpcmem_free(p);
+        return false;
+    }
+    memset(p, 0, bytes);
+    dmabuf_sync_dir(fd, true);
+    if (eng->va_ledger.initialized) {
+        (void)q4_va_ledger_record_map(&eng->va_ledger, kind, (uint64_t)bytes, false, fd, va, NULL);
+    }
+    *out_ptr = p;
+    *out_fd = fd;
+    *out_va = va;
+    return true;
+}
+
+static void eng_unmap_rpcmem_region(q4_engine_t *eng, void *ptr, int fd, size_t bytes,
+                                    bool va_mapped, bool dsp_mapped) {
+    uint32_t errs = 0u;
+    bool va = va_mapped;
+    bool dsp = dsp_mapped;
+    dsp_unmap_one_fd(eng, "restore_tp", fd, ptr, bytes, &va, &dsp, NULL, NULL, &errs);
+    if (errs == 0u && ptr) rpcmem_free(ptr);
+}
+#endif
+
+/* Restore the two-pass DMA-BUF arena after elastic shrink freed it.
+ * Without this, q4_engine_supports_two_pass() stays false and long prefill
+ * falls back to chunked until the engine is reopened. */
+static int eng_restore_ephemeral_two_pass_arena(q4_engine_t *eng) {
+    if (!eng || eng->cfg.prefill_mode != Q4_PREFILL_TWO_PASS) return 0;
+    if (eng->two_pass_arena.base_ptr) return 0;
+    /* P0-1: Respect Xiaomi/HyperOS anti-LMKD sticky floor — never re-allocate
+     * unswappable two-pass DMA-BUF while no_regrow_churn sticky floor is latched. */
+    if (eng->pressure_guard.no_regrow_churn && eng->pressure_guard.sticky_floor_active) return -1;
+
+    uint32_t ks = eng->two_pass_effective_k_super;
+    if (!q4_k_super_is_valid(ks)) {
+        ks = q4_k_super_is_valid(eng->cfg.k_super) ? eng->cfg.k_super : Q4_TWO_PASS_KSUPER_DEFAULT;
+    }
+    uint32_t tk = eng->moe_top_k ? (uint32_t)eng->moe_top_k : Q4_TOP_K_EXPERTS;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->dsp_open) {
+        const bool want_df = eng->has_df_mapped &&
+            (eng->hw.fitq_dense_tensor_count + eng->hw.fitq2_dense_tensor_count) > 0u &&
+            !eng->tp_df_taps_ptr;
+        const bool has_prev_ctrl = (eng->two_pass_arena.ctrl_base_ptr != NULL);
+        const size_t prev_ctrl_sz = eng->two_pass_arena.layout.ctrl_total_bytes;
+
+        /* Never overwrite/leak a ctrl DMA-BUF whose prior shrink unmap failed;
+         * refuse restore if its DSP mapping is no longer intact. */
+        if (has_prev_ctrl &&
+            (!eng->two_pass_arena.ctrl_va_mapped || !eng->two_pass_arena.ctrl_dsp_mapped ||
+             eng->two_pass_arena.ctrl_dsp_vaddr == 0ULL)) {
+            return -1;
+        }
+
+        q4_sys_info_t si;
+        q4_read_sys_info(&si);
+
+        q4_two_pass_layout_t lo;
+        size_t df_tb = 0u;
+        bool lo_ok = false;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (q4_two_pass_compute_layout(ks, tk, &lo) == 0 &&
+                (!has_prev_ctrl || prev_ctrl_sz >= lo.ctrl_total_bytes)) {
+                const size_t ctrl_need_b = has_prev_ctrl ? 0u : lo.ctrl_total_bytes;
+                const size_t cur_df_tb = want_df ? ((size_t)ks * 10240u * sizeof(float)) : 0u;
+                const uint64_t need_b = (uint64_t)lo.total_bytes +
+                                        (uint64_t)ctrl_need_b +
+                                        (uint64_t)cur_df_tb;
+                const double need_mb = (double)need_b / (1024.0 * 1024.0);
+                const bool t1_ok = (eng->t1_cap_bytes == 0ULL ||
+                                    eng->t1_used_bytes + need_b + (4ULL << 20) <= eng->t1_cap_bytes);
+                const bool mem_ok = (si.mem_avail_mb <= 0.0 || si.mem_avail_mb >= (need_mb + 512.0));
+                const bool va_ok = (!eng->va_ledger.initialized ||
+                                    q4_va_ledger_can_map(&eng->va_ledger, Q4_RGN_IO_SCRATCH,
+                                                         (uint64_t)lo.total_bytes, false, -1, NULL));
+                if (t1_ok && mem_ok && va_ok) {
+                    df_tb = cur_df_tb;
+                    lo_ok = true;
+                    break;
+                }
+            }
+            if (ks == Q4_TWO_PASS_KSUPER_2048) {
+                ks = Q4_TWO_PASS_KSUPER_1024;
+            } else {
+                break;
+            }
+        }
+        if (!lo_ok) return -1;
+
+        void *tp_p = NULL;
+        int tp_fd = -1;
+        uint64 tva = 0ULL;
+        if (!eng_map_rpcmem_region(eng, lo.total_bytes, Q4_RGN_IO_SCRATCH, &tp_p, &tp_fd, &tva)) {
+            return -1;
+        }
+        if (has_prev_ctrl) {
+            /* Preserve exact mapped size of surviving ctrl DMA-BUF for future munmap/accounting. */
+            lo.ctrl_total_bytes = prev_ctrl_sz;
+        }
+        eng->two_pass_arena.layout     = lo;
+        eng->two_pass_arena.base_ptr   = (uint8_t *)tp_p;
+        eng->two_pass_arena.dsp_vaddr  = tva;
+        eng->two_pass_arena.dmabuf_fd  = tp_fd;
+        eng->two_pass_arena.is_rpcmem  = true;
+        eng->two_pass_arena.dsp_mapped = true;
+        eng->two_pass_arena.va_mapped  = true;
+        two_pass_arena_bind_ptrs(&eng->two_pass_arena);
+        eng->t1_used_bytes += (uint64_t)lo.total_bytes;
+        eng->tot_alloc_bytes += (uint64_t)lo.total_bytes;
+        eng->hw.dma_buf_t1_bytes += (uint64_t)lo.total_bytes;
+        eng->hw.dma_buf_total_bytes = eng->hw.dma_buf_t1_bytes + eng->hw.dma_buf_t2_bytes;
+        eng->hw.rpcmem_total_bytes += (uint64_t)lo.total_bytes;
+
+        if (!eng->two_pass_arena.ctrl_base_ptr && lo.ctrl_total_bytes > 0u &&
+            (eng->t1_cap_bytes == 0ULL ||
+             eng->t1_used_bytes + (uint64_t)lo.ctrl_total_bytes + (4ULL << 20) <= eng->t1_cap_bytes)) {
+            void *cp = NULL;
+            int cfd = -1;
+            uint64 cva = 0ULL;
+            if (eng_map_rpcmem_region(eng, lo.ctrl_total_bytes, Q4_RGN_IO_CTRL, &cp, &cfd, &cva) &&
+                q4_two_pass_arena_attach_ctrl(&eng->two_pass_arena, (uint8_t *)cp, cva, cfd, true) == 0) {
+                eng->two_pass_arena.ctrl_dsp_mapped = true;
+                eng->two_pass_arena.ctrl_va_mapped  = true;
+                eng->t1_used_bytes += (uint64_t)lo.ctrl_total_bytes;
+                eng->tot_alloc_bytes += (uint64_t)lo.ctrl_total_bytes;
+                eng->hw.dma_buf_t1_bytes += (uint64_t)lo.ctrl_total_bytes;
+                eng->hw.dma_buf_total_bytes = eng->hw.dma_buf_t1_bytes + eng->hw.dma_buf_t2_bytes;
+                eng->hw.rpcmem_total_bytes += (uint64_t)lo.ctrl_total_bytes;
+            } else if (cp) {
+                eng_unmap_rpcmem_region(eng, cp, cfd, lo.ctrl_total_bytes, true, true);
+            }
+        }
+
+        if (want_df && df_tb > 0u &&
+            (eng->t1_cap_bytes == 0ULL ||
+             eng->t1_used_bytes + (uint64_t)df_tb + (4ULL << 20) <= eng->t1_cap_bytes)) {
+            void *df_p = NULL;
+            int df_fd = -1;
+            uint64 dva = 0ULL;
+            if (eng_map_rpcmem_region(eng, df_tb, Q4_RGN_IO_SCRATCH, &df_p, &df_fd, &dva)) {
+                eng->tp_df_taps_ptr        = (uint8_t *)df_p;
+                eng->tp_df_taps_va         = dva;
+                eng->tp_df_taps_fd         = df_fd;
+                eng->tp_df_taps_bytes      = df_tb;
+                eng->tp_df_taps_is_rpcmem  = true;
+                eng->tp_df_taps_dsp_mapped = true;
+                eng->tp_df_taps_va_mapped  = true;
+                eng->t1_used_bytes += (uint64_t)df_tb;
+                eng->tot_alloc_bytes += (uint64_t)df_tb;
+                eng->hw.dma_buf_t1_bytes += (uint64_t)df_tb;
+                eng->hw.dma_buf_total_bytes = eng->hw.dma_buf_t1_bytes + eng->hw.dma_buf_t2_bytes;
+                eng->hw.rpcmem_total_bytes += (uint64_t)df_tb;
+            }
+        }
+
+        if (eng->cfg.gpu_pass_b && !eng_pass_b_gpu_blocked_by_ufs_spill(eng) &&
+            !eng->tp_ygpu_va_mapped &&
+            eng->two_pass_arena.base_ptr != NULL &&
+            eng->two_pass_arena.dmabuf_fd >= 0 &&
+            eng->two_pass_arena.dsp_vaddr != 0ULL) {
+            const size_t yg_tb = (size_t)ks * Q4_HIDDEN_SIZE * sizeof(float);
+            if (yg_tb <= eng->two_pass_arena.layout.dense_io_main_bytes) {
+                const size_t doff = eng->two_pass_arena.layout.dense_io_off;
+                eng->tp_ygpu_ptr              = eng->two_pass_arena.base_ptr + doff;
+                eng->tp_ygpu_va               = eng->two_pass_arena.dsp_vaddr + (uint64_t)doff;
+                eng->tp_ygpu_fd               = eng->two_pass_arena.dmabuf_fd;
+                eng->tp_ygpu_byte_off         = doff;
+                eng->tp_ygpu_bytes            = yg_tb;
+                eng->tp_ygpu_is_rpcmem        = false;
+                eng->tp_ygpu_dsp_mapped       = false;
+                eng->tp_ygpu_va_mapped        = true;
+                eng->tp_ygpu_aliases_dense_io = true;
+            }
+        }
+
+        eng->two_pass_stats.k_super = ks;
+        eng->two_pass_stats.two_pass_dma_buf_mib =
+            (double)eng->two_pass_arena.layout.total_bytes / (1024.0 * 1024.0);
+        return 0;
+    }
+#endif
+
+    if (eng->two_pass_arena.ctrl_base_ptr) return -1;
+    if (q4_two_pass_arena_init_host(&eng->two_pass_arena, ks, tk) != 0) return -1;
+    (void)q4_two_pass_arena_init_ctrl_host(&eng->two_pass_arena);
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active && eng->has_df_mapped &&
+        (eng->hw.fitq_dense_tensor_count + eng->hw.fitq2_dense_tensor_count) > 0u &&
+        !eng->tp_df_taps_ptr) {
+        const size_t df_tb = (size_t)ks * 10240u * sizeof(float);
+        void *df_p = NULL;
+        if (posix_memalign(&df_p, 4096u, df_tb) == 0 && df_p) {
+            memset(df_p, 0, df_tb);
+            eng->tp_df_taps_ptr   = (uint8_t *)df_p;
+            eng->tp_df_taps_va    = (uint64_t)(uintptr_t)df_p;
+            eng->tp_df_taps_bytes = df_tb;
+        }
+    }
+#endif
+    eng->two_pass_stats.k_super = ks;
+    eng->two_pass_stats.two_pass_dma_buf_mib =
+        (double)eng->two_pass_arena.layout.total_bytes / (1024.0 * 1024.0);
+    return 0;
+}
+
+int q4_engine_ensure_two_pass_arena(q4_engine_t *eng) {
+    return eng_restore_ephemeral_two_pass_arena(eng);
+}
+
 /* #1541 V2.2-2 + P0-1/P0-2: Real Chunk-Paged DMA-BUF & MADV_DONTNEED Elastic Shrink/Reclaim */
 int q4_engine_elastic_shrink_ex(q4_engine_t *eng,
                                 uint64_t target_reclaim_bytes,
@@ -15799,6 +16041,9 @@ int q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
     if (!still_shrunk && eng->engram && eng->saved_engram_cache_mb > 0u) {
         (void)q4_engram_set_cache_mb(eng->engram, eng->saved_engram_cache_mb);
         eng->saved_engram_cache_mb = 0u;
+    }
+    if (!still_shrunk) {
+        (void)eng_restore_ephemeral_two_pass_arena(eng);
     }
     eng->elastic_shrunk = still_shrunk;
     res.shrunk          = still_shrunk;
@@ -24569,6 +24814,7 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
                                         int32_t *out_greedy_tok,
                                         bool *out_used_greedy_inline) {
     if (out_used_greedy_inline) *out_used_greedy_inline = false;
+    (void)eng_restore_ephemeral_two_pass_arena(eng);
     if (!q4_engine_supports_two_pass(eng) || !tokens || total_tok == 0u) return -1;
     eng_ace_observe_tokens(eng, tokens, total_tok);
 

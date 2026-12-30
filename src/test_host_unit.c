@@ -26685,6 +26685,60 @@ static void test_v300_1541_kv_elastic_lmhead_w2(void) {
                   next_tok >= 0,
                   "#1541-2h engine forward remains 100% functional after elastic shrink+reclaim");
             q4_engine_close(eng);
+
+            q4_engine_config_t tp_cfg;
+            q4_engine_config_default(&tp_cfg);
+            tp_cfg.cpu_ref_mode                    = true;
+            tp_cfg.prefill_mode                    = Q4_PREFILL_TWO_PASS;
+            tp_cfg.k_super                         = 512u;
+            tp_cfg.elastic_no_regrow_churn         = false;
+            tp_cfg.elastic_no_regrow_churn_explicit = true;
+            q4_engine_t *tp_eng = q4_engine_open(&tp_cfg);
+            q4_elastic_result_t tp_sh;
+            int32_t tp_prompt[128];
+            for (uint32_t pi = 0u; pi < 128u; pi++) tp_prompt[pi] = (int32_t)(10u + (pi % 32u));
+            int32_t tp_out[4] = {0};
+            uint32_t tp_nout = 0u;
+            q4_gen_params_t tp_gp;
+            q4_gen_params_default(&tp_gp);
+            tp_gp.spec_mode          = Q4_SPEC_OFF;
+            tp_gp.sample.temperature = 0.0f;
+            tp_gp.sample.top_k       = 1;
+            tp_gp.max_tokens         = 2u;
+            tp_gp.ignore_eos         = true;
+            CHECK(tp_eng && q4_engine_supports_two_pass(tp_eng) &&
+                  q4_engine_elastic_shrink(tp_eng, &tp_sh) == 0 &&
+                  !q4_engine_supports_two_pass(tp_eng) &&
+                  q4_generate(tp_eng, tp_prompt, 16u, &tp_gp, NULL, NULL, tp_out, &tp_nout, NULL) == Q4_FINISH_LENGTH &&
+                  tp_nout == 2u &&
+                  !q4_engine_supports_two_pass(tp_eng) &&
+                  q4_generate(tp_eng, tp_prompt, 128u, &tp_gp, NULL, NULL, tp_out, &tp_nout, NULL) == Q4_FINISH_LENGTH &&
+                  tp_nout == 2u &&
+                  q4_engine_supports_two_pass(tp_eng) &&
+                  q4_engine_elastic_shrink(tp_eng, &tp_sh) == 0 &&
+                  !q4_engine_supports_two_pass(tp_eng) &&
+                  q4_engine_ensure_two_pass_arena(tp_eng) == 0 &&
+                  q4_engine_supports_two_pass(tp_eng),
+                  "#1541-2i two-pass arena skips short-prompt (<128) restore & restores on >=128/explicit ensure");
+            if (tp_eng) q4_engine_close(tp_eng);
+
+            q4_engine_config_t tp_mi_cfg = tp_cfg;
+            tp_mi_cfg.elastic_no_regrow_churn         = true;
+            tp_mi_cfg.elastic_no_regrow_churn_explicit = true;
+            q4_engine_t *tp_mi = q4_engine_open(&tp_mi_cfg);
+            q4_elastic_result_t tp_mi_sh, tp_mi_ov;
+            CHECK(tp_mi && q4_engine_supports_two_pass(tp_mi) &&
+                  q4_engine_elastic_shrink(tp_mi, &tp_mi_sh) == 0 &&
+                  !q4_engine_supports_two_pass(tp_mi) &&
+                  q4_engine_ensure_two_pass_arena(tp_mi) != 0 &&
+                  !q4_engine_supports_two_pass(tp_mi) &&
+                  q4_generate(tp_mi, tp_prompt, 128u, &tp_gp, NULL, NULL, tp_out, &tp_nout, NULL) == Q4_FINISH_LENGTH &&
+                  tp_nout == 2u &&
+                  !q4_engine_supports_two_pass(tp_mi) &&
+                  q4_engine_elastic_reclaim_ex(tp_mi, true, &tp_mi_ov) == 0 &&
+                  q4_engine_supports_two_pass(tp_mi),
+                  "#1541-2i sticky-floor refuses two-pass restore until force_override_churn_guard clears floor");
+            if (tp_mi) q4_engine_close(tp_mi);
         } else {
             if (eng) q4_engine_close(eng);
             if (ks)  q4_kv_streamer_destroy(ks);
