@@ -20664,24 +20664,362 @@ static void q4_rr_ftq2_uniq_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+/* v4.2.1 Wave-3 (Track B #3c): Threshold-gated hybrid 576 KiB band-coalesced uDMA + pure-HVX
+ * FQ4P5 shortlist rerank (ZERO scalar VTCM accesses, 100.000% 0-ULP bit-exact!).
+ *   - Bands with >= threshold unique candidates are double-buffer uDMA'd into vtcm->moe.expert_buf[0..1]
+ *     (576 KiB contiguous per 512-row band) and evaluated across all 8 HVX workers via pure 128B vmem
+ *     q4_fitq2_run_whole_slice(FITQ2_CODE_FQ4P5, kt_cnt=8) + exact ascending-blk FP32 reduction.
+ *   - Sparse bands (< threshold unique candidates) run the existing sorted+deduped DDR path in the
+ *     exact same single persistent q4_pool_dispatch (0 extra pool wakeups!).
+ *   - Set -DQ4_RR_FQ4P5_BAND_MIN_UNIQ=0u at compile time to disable (baseline DDR-only A/B). */
+#ifndef Q4_RR_FQ4P5_BAND_MIN_UNIQ
+#define Q4_RR_FQ4P5_BAND_MIN_UNIQ    6u
+#endif
+#ifndef Q4_RR_FQ4P5_BAND_MIN_UNIQ_M8
+#define Q4_RR_FQ4P5_BAND_MIN_UNIQ_M8 8u
+#endif
+
+typedef struct {
+    uint32_t band;      /* vid >> 9 */
+    uint32_t p0;        /* start index in sorted_keys32 */
+    uint32_t p1;        /* end index (exclusive) in sorted_keys32 */
+    uint8_t  r_mask;    /* bitmask of active rows r in 0..7 */
+    uint8_t  m_active;  /* popcount(r_mask), 1..8 */
+    uint16_t pad;
+} q4_rr_fq4p5_band_t;
+
+typedef struct {
+    const q4_rr_ftq2_batch_job_t *base;
+    const uint32_t               *sorted_keys32; /* ((vid << 14) | (r << 11) | i) */
+    const uint32_t               *uniq_vid;
+    const uint32_t               *uniq_off;
+    const q4_rr_fq4p5_band_t     *dense_bands;
+    uint32_t                      n_dense;
+    const uint32_t               *sparse_u;      /* indices into uniq_vid[] for sparse bands */
+    uint32_t                      n_sparse;
+    const uint8_t                *tiles_base;    /* mat_base + hdr.tiles_off */
+    const float                  *srow_base;     /* mat_base + hdr.srow_off */
+    uint32_t                      band_bytes;    /* n_kt * 36 * 128 = 589,824 B for K=2048 */
+    uint32_t                      n_blocks;      /* K >> 7 (16 for K=2048) */
+    uint32_t                      K;
+    int                           use_hvx;
+    int                           use_udma;
+    q4_dma_ctx_t                 *dma;
+    uint8_t                      *vbuf[2];
+    const uint32_t               *slot_ptr[2];   /* active band ptr for slot 0/1 (VTCM or DDR fallback) */
+    uint8_t                       slot_dma_ok[2];
+    uint8_t                      *dq_u8;         /* ctx->worker_dq (576 KiB, 128B aligned) */
+    int32_t                      *cand_dot;      /* dq_u8 + 128 KiB (448 KiB = 114,688 i32s) */
+    q4_submk_barrier_t            bar;
+} q4_rr_fq4p5_band_job_t;
+
+static __attribute__((noinline)) void q4_rr_fq4p5_band_worker(void *arg, uint32_t wid, uint32_t nw) {
+    q4_rr_fq4p5_band_job_t       *bj = (q4_rr_fq4p5_band_job_t *)arg;
+    const q4_rr_ftq2_batch_job_t *j  = bj->base;
+    const uint32_t               *keys = bj->sorted_keys32;
+    const uint32_t                n_other = (nw > 1u) ? (nw - 1u) : 0u;
+    uint32_t                      bar_seq = 0u;
+
+    /* Phase 1: Double-buffered 576 KiB VTCM uDMA + pure 128B HVX vmem on dense bands.
+     * Per-worker scratch inside dq_u8 [0..128 KiB): 8,704 B/worker (nw <= 12 -> <= 104.4 KiB):
+     *   [0..8192):    int32_t acc_l1[4 * 512] (128B aligned, L1D-hot)
+     *   [8192..8704): int8_t  a_l1[4 * 128]   (128B aligned, L1D-hot) */
+    if (bj->n_dense > 0u) {
+        int32_t *acc_l1 = (int32_t *)(void *)(bj->dq_u8 + (size_t)wid * 8704u);
+        int8_t  *a_l1   = (int8_t  *)(void *)(bj->dq_u8 + (size_t)wid * 8704u + 8192u);
+        const uint32_t nb   = bj->n_blocks;
+        const uint32_t K    = bj->K;
+        const float    unit = j->hdr.unit_f32;
+
+        if (wid == 0u) {
+            const uint8_t *src0 = bj->tiles_base + (size_t)bj->dense_bands[0].band * bj->band_bytes;
+#ifdef __hexagon__
+            if (bj->use_udma &&
+                q4_dma_copy_async_1d(bj->dma, 0u, bj->vbuf[0], src0, bj->band_bytes, 1) == Q4_OK) {
+                bj->slot_ptr[0]    = (const uint32_t *)(const void *)bj->vbuf[0];
+                bj->slot_dma_ok[0] = 1u;
+            } else
+#endif
+            {
+                bj->slot_ptr[0]    = (const uint32_t *)(const void *)src0;
+                bj->slot_dma_ok[0] = 0u;
+            }
+        }
+
+        for (uint32_t bi = 0u; bi < bj->n_dense; ++bi) {
+            const uint32_t cur = bi & 1u;
+            const uint32_t nxt = cur ^ 1u;
+            const q4_rr_fq4p5_band_t *db = &bj->dense_bands[bi];
+            const uint32_t p0       = db->p0;
+            const uint32_t p1       = db->p1;
+            const uint32_t p_cnt    = p1 - p0;
+            const uint32_t p_stride = (p_cnt + 15u) & ~15u;
+
+            if (wid == 0u) {
+                if (bi + 1u < bj->n_dense) {
+                    const uint8_t *src_nxt =
+                        bj->tiles_base + (size_t)bj->dense_bands[bi + 1u].band * bj->band_bytes;
+#ifdef __hexagon__
+                    if (bj->use_udma) {
+                        int lrc = bj->slot_dma_ok[cur]
+                                ? q4_dma_link_1d(bj->dma, cur, nxt, bj->vbuf[nxt],
+                                                 src_nxt, bj->band_bytes, 1)
+                                : q4_dma_copy_async_1d(bj->dma, nxt, bj->vbuf[nxt],
+                                                       src_nxt, bj->band_bytes, 1);
+                        if (lrc == Q4_OK) {
+                            bj->slot_ptr[nxt]    = (const uint32_t *)(const void *)bj->vbuf[nxt];
+                            bj->slot_dma_ok[nxt] = 1u;
+                        } else {
+                            bj->slot_ptr[nxt]    = (const uint32_t *)(const void *)src_nxt;
+                            bj->slot_dma_ok[nxt] = 0u;
+                        }
+                    } else
+#endif
+                    {
+                        bj->slot_ptr[nxt]    = (const uint32_t *)(const void *)src_nxt;
+                        bj->slot_dma_ok[nxt] = 0u;
+                    }
+                }
+#ifdef __hexagon__
+                if (bj->use_udma && bj->slot_dma_ok[cur]) {
+                    (void)q4_dma_wait_slot(bj->dma, cur);
+                }
+#endif
+            }
+
+            /* Barrier A: vbuf[cur] ready for all workers AND previous band's cand_dot drained. */
+            if (n_other > 0u && q4_submk_barrier(&bj->bar, wid, n_other, &bar_seq) != Q4_OK) {
+                goto dense_abort;
+            }
+
+            uint8_t  r_list[8];
+            int8_t   r_pos[8];
+            uint32_t m_act = 0u;
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                if (db->r_mask & (uint8_t)(1u << r)) {
+                    r_pos[r]        = (int8_t)m_act;
+                    r_list[m_act++] = (uint8_t)r;
+                } else {
+                    r_pos[r] = -1;
+                }
+            }
+
+            const uint32_t *band_tiles = bj->slot_ptr[cur];
+            for (uint32_t blk = wid; blk < nb; blk += nw) {
+                const uint32_t *bt      = band_tiles + (size_t)blk * 8u * 36u * 32u;
+                int32_t        *dot_row = bj->cand_dot + (size_t)blk * p_stride;
+                for (uint32_t c0 = 0u; c0 < m_act; c0 += 4u) {
+                    const uint32_t cm       = (m_act - c0 >= 4u) ? 4u : (m_act - c0);
+                    const uint32_t step_run = (cm == 3u) ? 4u : cm;
+                    for (uint32_t s = 0u; s < cm; ++s) {
+                        const int8_t *xsrc = j->xq_all + (size_t)r_list[c0 + s] * K + (size_t)blk * 128u;
+#ifdef __hexagon__
+                        *(HVX_Vector *)(void *)(a_l1 + (size_t)s * 128u) = *(const HVX_Vector *)(const void *)xsrc;
+#else
+                        memcpy(a_l1 + (size_t)s * 128u, xsrc, 128u);
+#endif
+                    }
+                    if (cm == 3u) {
+#ifdef __hexagon__
+                        *(HVX_Vector *)(void *)(a_l1 + 384u) = Q6_V_vzero();
+#else
+                        memset(a_l1 + 384u, 0, 128u);
+#endif
+                    }
+                    q4_fitq2_run_whole_slice(bt, FITQ2_CODE_FQ4P5, a_l1, 128u,
+                                             acc_l1, 8u, step_run, bj->use_hvx, 0u);
+                    for (uint32_t lp = 0u; lp < p_cnt; ++lp) {
+                        const uint32_t key = keys[p0 + lp];
+                        const uint32_t r   = (key >> 11) & 7u;
+                        const int32_t  rp  = (int32_t)r_pos[r];
+                        if (rp >= (int32_t)c0 && rp < (int32_t)(c0 + cm)) {
+                            const uint32_t vid = key >> 14;
+                            const uint32_t swz = ((vid & 15u) << 5) | ((vid >> 4) & 31u);
+                            dot_row[lp] = acc_l1[(size_t)(rp - (int32_t)c0) * 512u + swz];
+                        }
+                    }
+                }
+            }
+
+            /* Barrier B: cand_dot complete AND all workers done reading vbuf[cur] (safe to reuse!). */
+            if (n_other > 0u && q4_submk_barrier(&bj->bar, wid, n_other, &bar_seq) != Q4_OK) {
+                goto dense_abort;
+            }
+
+            /* Exact ascending-block 0-ULP FP32 reduction (bit-identical to q4_fitq2_dot_row_fq4p5_hvx). */
+            for (uint32_t lp = wid; lp < p_cnt; lp += nw) {
+                const uint32_t key = keys[p0 + lp];
+                const uint32_t vid = key >> 14;
+                const uint32_t r   = (key >> 11) & 7u;
+                const uint32_t i   = key & 0x7FFu;
+                float s_row = 0.0f;
+                memcpy(&s_row, bj->srow_base + vid, 4u);
+                float val = 0.0f;
+                if (isfinite(s_row)) {
+                    const float   *xsc  = j->xsc_all  + (size_t)r * nb;
+                    const int32_t *xsum = j->xsum_all + (size_t)r * nb;
+                    for (uint32_t blk = 0u; blk < nb; ++blk) {
+                        const int32_t dot = bj->cand_dot[(size_t)blk * p_stride + lp];
+                        const int32_t xs  = xsum[blk];
+                        const int32_t bq  = 28 * xs + (xs >> 1);
+                        const float   br  = (xs & 1) ? 0.5f : 0.0f;
+                        val += ((float)(dot - bq) - br) * xsc[blk];
+                    }
+                    val = (val * unit) * s_row;
+                }
+                j->vals_out[(size_t)r * j->top_m + i] = val;
+                if (j->logits_out && vid < j->V) j->logits_out[(size_t)r * j->V + vid] = val;
+            }
+        }
+#ifdef __hexagon__
+        if (wid == 0u && bj->use_udma) {
+            (void)q4_dma_wait_all(bj->dma);
+        }
+#endif
+    }
+
+    /* Phase 2: Sparse bands (< threshold unique candidates) via existing sorted+deduped DDR path
+     * inside the exact same persistent q4_pool_dispatch (0 extra pool wakeups!). */
+    if (bj->n_sparse > 0u) {
+        const uint32_t s0 = (uint32_t)(((uint64_t)bj->n_sparse * wid) / nw);
+        const uint32_t s1 = (uint32_t)(((uint64_t)bj->n_sparse * (wid + 1u)) / nw);
+        if (s0 < s1) {
+            uint32_t loc_scr[96] __attribute__((aligned(128)));
+            for (uint32_t si = s0; si < s1; ++si) {
+                const uint32_t idx = bj->sparse_u[si];
+                const uint32_t vid = bj->uniq_vid[idx];
+                const uint32_t p0  = bj->uniq_off[idx];
+                const uint32_t p1  = bj->uniq_off[idx + 1u];
+                if (si + 1u < s1) {
+                    q4_fitq2_prefetch_fq4p5_row_head(j->mat_base, &j->hdr,
+                                                     bj->uniq_vid[bj->sparse_u[si + 1u]]);
+                }
+                if (p1 == p0 + 1u) {
+                    const uint32_t key = keys[p0];
+                    const uint32_t r   = (key >> 11) & 7u;
+                    const uint32_t i   = key & 0x7FFu;
+                    const uint8_t  r8  = (uint8_t)r;
+                    float val = 0.0f;
+                    q4_fitq2_dot_row_batch_core(j->mat_base, &j->hdr, vid, 1u, &r8,
+                                                j->xq_all, j->xsc_all, j->xsum_all,
+                                                j->b_a8, j->n_blocks, loc_scr, &val);
+                    j->vals_out[(size_t)r * j->top_m + i] = val;
+                    if (j->logits_out && vid < j->V) j->logits_out[(size_t)r * j->V + vid] = val;
+                    continue;
+                }
+                uint8_t  r_list[Q4_W1_BATCH_MAX];
+                int8_t   r_slot[Q4_W1_BATCH_MAX];
+                uint32_t nr = 0u;
+                for (uint32_t k = 0u; k < Q4_W1_BATCH_MAX; ++k) r_slot[k] = -1;
+                for (uint32_t p = p0; p < p1; ++p) {
+                    const uint32_t r = (keys[p] >> 11) & 7u;
+                    if (r_slot[r] < 0) {
+                        r_slot[r]    = (int8_t)nr;
+                        r_list[nr++] = (uint8_t)r;
+                    }
+                }
+                float vals[Q4_W1_BATCH_MAX];
+                q4_fitq2_dot_row_batch_core(j->mat_base, &j->hdr, vid, nr, r_list,
+                                            j->xq_all, j->xsc_all, j->xsum_all,
+                                            j->b_a8, j->n_blocks, loc_scr, vals);
+                for (uint32_t p = p0; p < p1; ++p) {
+                    const uint32_t key = keys[p];
+                    const uint32_t r   = (key >> 11) & 7u;
+                    const uint32_t i   = key & 0x7FFu;
+                    const float    val = vals[(uint32_t)r_slot[r]];
+                    j->vals_out[(size_t)r * j->top_m + i] = val;
+                    if (j->logits_out && vid < j->V) j->logits_out[(size_t)r * j->V + vid] = val;
+                }
+            }
+        }
+    }
+    return;
+
+dense_abort:
+#ifdef __hexagon__
+    if (wid == 0u && bj->use_udma) {
+        (void)q4_dma_wait_all(bj->dma);
+    }
+#endif
+    return;
+}
+
 static __attribute__((noinline)) void q4_rr_ftq2_batch_run(q4_engine_ctx_t *ctx,
                                                            q4_rr_ftq2_batch_job_t *brj) {
     const uint32_t N  = brj->total_tasks;
     const uint32_t nw = q4_session_n_workers(ctx->sess);
     if (N == 0u) return;
 
-    /* For single-row small shortlists (M=1, N<=256), skip radix sort+dedupe completely
-     * (minheap ids are already distinct; avoids serial sort overhead). */
+    const uint32_t K_mat      = brj->hdr.n_cols;
+    const uint32_t n_kt_mat   = K_mat >> 4;
+    const uint32_t band_bytes = (K_mat <= 4096u) ? (n_kt_mat * 36u * 128u) : 0u;
+    int can_band_udma = 0;
+#ifdef __hexagon__
+    q4_vtcm_arena_t *band_vtcm = q4_session_vtcm(ctx->sess);
+    q4_dma_ctx_t    *band_dma  = q4_session_dma(ctx->sess);
+#endif
+    if (Q4_RR_FQ4P5_BAND_MIN_UNIQ > 0u && Q4_RR_FQ4P5_BAND_MIN_UNIQ_M8 > 0u &&
+        brj->hdr.code_id == FITQ2_CODE_FQ4P5 &&
+        (brj->hdr.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) == 0u &&
+        brj->b_a8 == 128u && K_mat > 0u && K_mat <= 4096u && (K_mat & 127u) == 0u &&
+        brj->n_blocks == (K_mat >> 7) &&
+        band_bytes > 0u && band_bytes <= 0x00FFFFFFu && (band_bytes & 127u) == 0u &&
+        (((uintptr_t)(brj->mat_base + brj->hdr.tiles_off)) & 127u) == 0u &&
+        (((uintptr_t)brj->xq_all) & 127u) == 0u &&
+        ctx->worker_dq != NULL && (((uintptr_t)ctx->worker_dq & 127u) == 0u) &&
+        nw >= 1u && nw <= Q4_DSP_MAX_WORKERS) {
+        const uintptr_t dq_lo = (uintptr_t)ctx->worker_dq;
+        const uintptr_t dq_hi = dq_lo + (size_t)Q4_DSP_MAX_WORKERS * 12288u * sizeof(float);
+        const uintptr_t h_lo  = (uintptr_t)brj->heaps;
+        const uintptr_t h_hi  = h_lo + (size_t)brj->n_rows * brj->top_m * sizeof(q4_cand_t);
+        const uintptr_t v_lo  = (uintptr_t)brj->vals_out;
+        const uintptr_t v_hi  = v_lo + (size_t)brj->n_rows * brj->top_m * sizeof(float);
+        const uintptr_t l_lo  = (uintptr_t)brj->logits_out;
+        const uintptr_t l_hi  = brj->logits_out ? (l_lo + (size_t)brj->n_rows * brj->V * sizeof(float)) : 0u;
+        const uintptr_t xq_lo = (uintptr_t)brj->xq_all;
+        const uintptr_t xq_hi = xq_lo + (size_t)brj->n_rows * K_mat;
+        const uintptr_t sc_lo = (uintptr_t)brj->xsc_all;
+        const uintptr_t sc_hi = sc_lo + (size_t)brj->n_rows * brj->n_blocks * sizeof(float);
+        const uintptr_t sm_lo = (uintptr_t)brj->xsum_all;
+        const uintptr_t sm_hi = sm_lo + (size_t)brj->n_rows * brj->n_blocks * sizeof(int32_t);
+        const int dq_ok = (h_hi <= dq_lo || h_lo >= dq_hi) &&
+                          (v_hi <= dq_lo || v_lo >= dq_hi) &&
+                          (!brj->logits_out || l_hi <= dq_lo || l_lo >= dq_hi) &&
+                          (xq_hi <= dq_lo || xq_lo >= dq_hi) &&
+                          (sc_hi <= dq_lo || sc_lo >= dq_hi) &&
+                          (sm_hi <= dq_lo || sm_lo >= dq_hi);
+        if (dq_ok) {
+#ifdef __hexagon__
+            if (!ctx->dma_busy_moe && band_dma && band_dma->udma_enabled &&
+                band_vtcm && band_vtcm->moe.expert_buf[0] && band_vtcm->moe.expert_buf[1] &&
+                band_bytes <= band_vtcm->moe.expert_buf_bytes &&
+                q4_ptr_is_ddr(band_vtcm, brj->mat_base)) {
+                can_band_udma = 1;
+            }
+#else
+            can_band_udma = 1;
+#endif
+        }
+    }
+
+    /* For single-row small shortlists (M=1, N<=256), skip radix sort+dedupe unless band-coalesced
+     * FQ4P5 uDMA is active (minheap ids are distinct; avoids serial sort overhead on non-uDMA). */
     if (brj->n_rows >= 1u && brj->n_rows <= Q4_W1_BATCH_MAX &&
-        (brj->n_rows > 1u || N > 256u) && N >= 32u && N <= 16384u &&
+        (brj->n_rows > 1u || N > 256u || can_band_udma) && N >= 32u && N <= 16384u &&
         brj->top_m <= 65535u && brj->V <= 0x00FFFFFFu) {
         const int use_k32 = (brj->V > 0u && brj->V <= 262144u &&
                              brj->top_m <= 2048u && brj->n_rows <= 8u) ? 1 : 0;
+        const int want_band = (use_k32 && can_band_udma) ? 1 : 0;
+        const uint32_t hi_buckets = (use_k32 && brj->V > 0u) ? (((brj->V - 1u) >> 9) + 1u) : 0u;
         const size_t key_sz = use_k32 ? sizeof(uint32_t) : sizeof(uint64_t);
         const size_t keys_b = (((size_t)N * key_sz) + 63u) & ~(size_t)63u;
         const size_t uv_b   = (((size_t)N * sizeof(uint32_t)) + 63u) & ~(size_t)63u;
         const size_t uo_b   = ((((size_t)N + 1u) * sizeof(uint32_t)) + 63u) & ~(size_t)63u;
-        const size_t need   = 2u * keys_b + uv_b + uo_b;
+        const size_t db_b   = want_band
+                            ? ((((size_t)hi_buckets * sizeof(q4_rr_fq4p5_band_t)) + 63u) & ~(size_t)63u)
+                            : 0u;
+        const size_t sp_b   = want_band ? uv_b : 0u;
+        const size_t need   = 2u * keys_b + uv_b + uo_b + db_b + sp_b;
         uint8_t *ws = NULL;
         int ws_owned = 0;
         if (ctx->buf_tmp_a && ctx->max_batch_k > 0u) {
@@ -20734,7 +21072,6 @@ static __attribute__((noinline)) void q4_rr_ftq2_batch_run(q4_engine_ctx_t *ctx,
                 const uint32_t v = ka[k];
                 kb[cnt[(v >> 14) & 0x1FFu]++] = v;
             }
-            const uint32_t hi_buckets = ((brj->V - 1u) >> 9) + 1u;
             memset(cnt, 0, (size_t)hi_buckets * sizeof(uint16_t));
             for (uint32_t k = 0u; k < pos; ++k) cnt[kb[k] >> 23]++;
             acc = 0u;
@@ -20758,6 +21095,101 @@ static __attribute__((noinline)) void q4_rr_ftq2_batch_run(q4_engine_ctx_t *ctx,
                 nu++;
             }
             uniq_off[nu] = pos;
+
+            /* Track B #3c: Partition already-band-sorted uniq_vid[] into dense bands (>= thr)
+             * for 576 KiB sequential uDMA + pure-HVX vs sparse bands (< thr) for DDR path. */
+            const uint32_t min_thr = ((uint32_t)Q4_RR_FQ4P5_BAND_MIN_UNIQ <=
+                                      (uint32_t)Q4_RR_FQ4P5_BAND_MIN_UNIQ_M8)
+                                   ? (uint32_t)Q4_RR_FQ4P5_BAND_MIN_UNIQ
+                                   : (uint32_t)Q4_RR_FQ4P5_BAND_MIN_UNIQ_M8;
+            if (want_band && min_thr > 0u && nu >= min_thr) {
+                const uintptr_t dq_lo = (uintptr_t)ctx->worker_dq;
+                const uintptr_t dq_hi = dq_lo + (size_t)Q4_DSP_MAX_WORKERS * 12288u * sizeof(float);
+                const uintptr_t ws_lo = (uintptr_t)ws;
+                const uintptr_t ws_hi = ws_lo + need;
+                if (ws_hi <= dq_lo || ws_lo >= dq_hi) {
+                    q4_rr_fq4p5_band_t *dense_bands = (q4_rr_fq4p5_band_t *)(void *)(ws + 2u * keys_b + uv_b + uo_b);
+                    uint32_t           *sparse_u    = (uint32_t *)(void *)(ws + 2u * keys_b + uv_b + uo_b + db_b);
+                    uint32_t n_dense  = 0u;
+                    uint32_t n_sparse = 0u;
+                    const uint32_t r_bands_hdr = (brj->hdr.n_rows + 511u) >> 9;
+                    uint32_t u = 0u;
+                    while (u < nu) {
+                        const uint32_t b  = uniq_vid[u] >> 9;
+                        const uint32_t u0 = u;
+                        u++;
+                        while (u < nu && (uniq_vid[u] >> 9) == b) u++;
+                        const uint32_t b_uniq  = u - u0;
+                        const uint32_t p0_b    = uniq_off[u0];
+                        const uint32_t p1_b    = uniq_off[u];
+                        const uint32_t p_cnt_b = p1_b - p0_b;
+                        const uint32_t p_str_b = (p_cnt_b + 15u) & ~15u;
+                        uint8_t r_mask = 0u;
+                        for (uint32_t pk = p0_b; pk < p1_b; ++pk) {
+                            r_mask |= (uint8_t)(1u << ((ka[pk] >> 11) & 7u));
+                        }
+                        uint32_t m_act = 0u;
+                        for (uint32_t r = 0u; r < 8u; ++r) m_act += (uint32_t)((r_mask >> r) & 1u);
+                        const uint32_t thr = (m_act <= 4u)
+                                           ? (uint32_t)Q4_RR_FQ4P5_BAND_MIN_UNIQ
+                                           : (uint32_t)Q4_RR_FQ4P5_BAND_MIN_UNIQ_M8;
+                        if (b_uniq >= thr && m_act > 0u && b < r_bands_hdr &&
+                            uniq_vid[u - 1u] < brj->hdr.n_rows &&
+                            n_dense < hi_buckets &&
+                            (size_t)brj->n_blocks * p_str_b <= 114688u) {
+                            dense_bands[n_dense].band     = b;
+                            dense_bands[n_dense].p0       = p0_b;
+                            dense_bands[n_dense].p1       = p1_b;
+                            dense_bands[n_dense].r_mask   = r_mask;
+                            dense_bands[n_dense].m_active = (uint8_t)m_act;
+                            dense_bands[n_dense].pad      = 0u;
+                            n_dense++;
+                        } else {
+                            for (uint32_t ui = u0; ui < u; ++ui) {
+                                sparse_u[n_sparse++] = ui;
+                            }
+                        }
+                    }
+                    if (n_dense > 0u) {
+                        q4_rr_fq4p5_band_job_t bj;
+                        memset(&bj, 0, sizeof(bj));
+                        bj.base          = brj;
+                        bj.sorted_keys32 = ka;
+                        bj.uniq_vid      = uniq_vid;
+                        bj.uniq_off      = uniq_off;
+                        bj.dense_bands   = dense_bands;
+                        bj.n_dense       = n_dense;
+                        bj.sparse_u      = sparse_u;
+                        bj.n_sparse      = n_sparse;
+                        bj.tiles_base    = brj->mat_base + brj->hdr.tiles_off;
+                        bj.srow_base     = (const float *)(const void *)(brj->mat_base + brj->hdr.srow_off);
+                        bj.band_bytes    = band_bytes;
+                        bj.n_blocks      = brj->n_blocks;
+                        bj.K             = K_mat;
+                        bj.dq_u8         = (uint8_t *)(void *)ctx->worker_dq;
+                        bj.cand_dot      = (int32_t *)(void *)(bj.dq_u8 + 128u * 1024u);
+#ifdef __hexagon__
+                        bj.use_hvx       = 1;
+                        bj.use_udma      = 1;
+                        bj.dma           = band_dma;
+                        bj.vbuf[0]       = band_vtcm->moe.expert_buf[0];
+                        bj.vbuf[1]       = band_vtcm->moe.expert_buf[1];
+                        q4_vtcm_preload_drain(ctx);
+#else
+                        bj.use_hvx       = 0;
+                        bj.use_udma      = 0;
+#endif
+                        q4_submk_barrier_init(&bj.bar);
+                        if (nw > 1u || bj.use_udma) {
+                            q4_pool_dispatch(ctx->sess, q4_rr_fq4p5_band_worker, &bj);
+                        } else {
+                            q4_rr_fq4p5_band_worker(&bj, 0u, 1u);
+                        }
+                        if (ws_owned) free(ws);
+                        return;
+                    }
+                }
+            }
 
             q4_rr_ftq2_uniq_job_t uj;
             uj.base          = brj;

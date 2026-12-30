@@ -24533,6 +24533,226 @@ u63_done:
     return fails;
 }
 
+/* [UNIT-64] v4.2.1 Wave-3 (Track B #3c): Threshold-Gated Hybrid 576 KiB Band-Coalesced
+ * uDMA + Pure-HVX FQ4P5 Shortlist Rerank (0-ULP bit-exact vs baseline TILE_INMAJOR
+ * per-row path across B=1, B=3 cm=3 padding, B=7 DFlash-2 draft top_m=128, B=8 verify
+ * top_m=256, mixed dense+sparse bands, logits_out != NULL, and NaN/+Inf/-Inf s_row). */
+static int run_v421_w3_fq4p5_band_udma_unit(void) {
+    printf("\n[UNIT-64] v4.2.1 Wave-3 FQ4P5 Band-Coalesced uDMA Shortlist Rerank (0-ULP)\n");
+    int fails = 0;
+
+    const uint32_t V = 4096u, K = 256u; /* 8 bands x 512 rows, b_a8=128 */
+    uint32_t rng_row = 0x4213C640u;
+    uint32_t rng_inm = 0x4213C640u;
+    uint32_t lm_bytes = 0u, inm_bytes = 0u;
+    uint8_t *lm_blob  = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4P5, V, K, 1u, 1u, 128u, 0, &rng_row, &lm_bytes);
+    uint8_t *inm_blob = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4P5, V, K, 1u, 1u, 128u, 1, &rng_inm, &inm_bytes);
+    float   *lm_f32   = (float *)aligned_alloc(128u, (size_t)V * K * sizeof(float));
+    uint8_t *w2_blob  = (uint8_t *)aligned_alloc(128u, (q4_w2_lmhead_payload_bytes(V, K) + 127u) & ~(size_t)127u);
+    float   *x8       = (float *)aligned_alloc(128u, (size_t)8u * K * sizeof(float));
+    float   *log_a    = (float *)aligned_alloc(128u, (size_t)8u * V * sizeof(float));
+    float   *log_b    = (float *)aligned_alloc(128u, (size_t)8u * V * sizeof(float));
+    if (!lm_blob || !inm_blob || !lm_f32 || !w2_blob || !x8 || !log_a || !log_b) {
+        free(lm_blob); free(inm_blob); free(lm_f32); free(w2_blob); free(x8); free(log_a); free(log_b);
+        printf("  [FAIL] OOM allocating UNIT-64 fixtures\n");
+        return 1;
+    }
+
+    /* Inject non-finite s_row edge cases inside dense bands 0 and 1 in both blobs. */
+    {
+        q4_fitq2_mat_hdr_t h0, h1;
+        memcpy(&h0, lm_blob, sizeof(h0));
+        memcpy(&h1, inm_blob, sizeof(h1));
+        float *sr0 = (float *)(void *)(lm_blob  + h0.srow_off);
+        float *sr1 = (float *)(void *)(inm_blob + h1.srow_off);
+        sr0[3] = sr1[3] = NAN;
+        sr0[7] = sr1[7] = INFINITY;
+        sr0[523] = sr1[523] = -INFINITY;
+    }
+
+    q4_tensor_desc_t td_lm, td_inm, td_w2;
+    memset(&td_lm,  0, sizeof(td_lm));
+    memset(&td_inm, 0, sizeof(td_inm));
+    memset(&td_w2,  0, sizeof(td_w2));
+    td_lm.byte_size  = lm_bytes;  td_lm.qtype  = Q4_QT_HVX_FITQ2_FQ4P5; td_lm.layout_mode  = Q4_LAYOUT_HVX_FITQ2_32;
+    td_inm.byte_size = inm_bytes; td_inm.qtype = Q4_QT_HVX_FITQ2_FQ4P5; td_inm.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+    q4_tensor_view_t tv_lm  = { lm_blob,  &td_lm,  {0}, K, V, 0, 0, Q4_QT_HVX_FITQ2_FQ4P5, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+    q4_tensor_view_t tv_inm = { inm_blob, &td_inm, {0}, K, V, 0, 0, Q4_QT_HVX_FITQ2_FQ4P5, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+
+    for (uint32_t r = 0u; r < V; ++r) {
+        (void)q4_dequant_row_ref(tv_lm.qtype, tv_lm.layout_mode, 0u, 0, lm_blob, tv_lm.plane_off,
+                                 r, K, lm_f32 + (size_t)r * K);
+        if (r == 3u || r == 7u || r == 523u) {
+            memset(lm_f32 + (size_t)r * K, 0, (size_t)K * sizeof(float));
+        }
+    }
+    const size_t sc_off = q4_w2_lmhead_scales_off(V, K);
+    uint16_t *al = (uint16_t *)(void *)(w2_blob + sc_off);
+    for (uint32_t ti = 0u; ti < V / Q4_W2_TILE_ROWS; ++ti) {
+        q4_w2_lmhead_pack_tile128_ref(
+            lm_f32 + (size_t)ti * Q4_W2_TILE_ROWS * K, K,
+            w2_blob + (size_t)ti * q4_w2_lmhead_tile_bytes(K),
+            al + (size_t)ti * Q4_W2_TILE_ROWS);
+    }
+    td_w2.byte_size = q4_w2_lmhead_payload_bytes(V, K);
+    td_w2.qtype = Q4_QT_HVX_W2_LMHEAD; td_w2.layout_mode = Q4_LAYOUT_HVX_TILE128_W2;
+    q4_tensor_view_t tv_w2 = { w2_blob, &td_w2, { 0u, (uint32_t)sc_off, 0u, 0u }, K, V, 0, 0, Q4_QT_HVX_W2_LMHEAD, 0, Q4_LAYOUT_HVX_TILE128_W2, 0 };
+
+    uint32_t xrng = 0x4213C999u;
+    const uint32_t targets[8] = { 19u, 540u, 1088u, 1605u, 2111u, 2600u, 3150u, 3700u };
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            xrng = xrng * 1664525u + 1013904223u;
+            const float n = ((float)((int32_t)(xrng >> 16) - 32768) / 32768.0f) * 0.15f;
+            x8[(size_t)r * K + k] = lm_f32[(size_t)targets[r] * K + k] * 2.5f + n;
+        }
+    }
+
+    q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = Q4_MAGIC_RM; hdr.version = 1u; hdr.n_layers = 1u;
+    hdr.hidden_size = Q4_HIDDEN_SIZE; hdr.rms_norm_eps = 1e-6f;
+    q4_state_desc_t st; memset(&st, 0, sizeof(st));
+    st.rm_header_vaddr = (uint64_t)(uintptr_t)&hdr;
+    q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 16u) != Q4_OK) {
+        fails++;
+        goto u64_done;
+    }
+
+    /* 64A: Explicit dense+sparse candidate distribution + NaN/+Inf/-Inf + OOB vid via
+     * q4_lm_head_rerank_rows_f32 (band-uDMA vs TILE_INMAJOR baseline: exact 0-ULP bit parity!). */
+    {
+        uint32_t cids[128];
+        uint32_t ci = 0u;
+        /* Band 0 (dense, 24 vids incl. NaN=3, +Inf=7) */
+        cids[ci++] = 3u;
+        cids[ci++] = 7u;
+        for (uint32_t j = 0u; j < 22u; ++j) cids[ci++] = 16u + j * 19u;
+        /* Band 1 (dense, 12 vids incl. -Inf=523) */
+        cids[ci++] = 523u;
+        for (uint32_t j = 0u; j < 11u; ++j) cids[ci++] = 530u + j * 31u;
+        /* Band 2 (dense, 8 vids) */
+        for (uint32_t j = 0u; j < 8u; ++j) cids[ci++] = 1024u + j * 47u;
+        /* Bands 3..7 (sparse, 3..5 vids each < 6u) + repeated vid dedupe + OOB sentinel */
+        for (uint32_t b = 3u; b < 8u; ++b) {
+            for (uint32_t j = 0u; j < 4u; ++j) cids[ci++] = (b << 9) + j * 53u + 5u;
+        }
+        while (ci < 127u) {
+            cids[ci] = (ci & 1u) ? (16u + (ci & 7u) * 19u) : (530u + (ci & 7u) * 31u);
+            ci++;
+        }
+        cids[127u] = V + 17u; /* OOB sentinel -> exact -FLT_MAX */
+
+        float sc_band[128], sc_inm[128];
+        memset(sc_band, 0xCC, sizeof(sc_band));
+        memset(sc_inm,  0xDD, sizeof(sc_inm));
+        int rc_a = q4_lm_head_rerank_rows_f32(&ctx, &tv_lm,  x8, cids, 128u, 0u, sc_band);
+        int rc_b = q4_lm_head_rerank_rows_f32(&ctx, &tv_inm, x8, cids, 128u, 0u, sc_inm);
+        uint32_t bit_mism = 0u;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            if (memcmp(&sc_band[i], &sc_inm[i], 4u) != 0) bit_mism++;
+        }
+        uint32_t z0 = 0u, z1 = 0u, z2 = 0u;
+        memcpy(&z0, &sc_band[0],  4u); /* vid=3 (NaN) -> exact +0.0f */
+        memcpy(&z1, &sc_band[1],  4u); /* vid=7 (+Inf) -> exact +0.0f */
+        memcpy(&z2, &sc_band[24], 4u); /* vid=523 (-Inf) -> exact +0.0f */
+        int edge_ok = (z0 == 0u && z1 == 0u && z2 == 0u && sc_band[127u] == -FLT_MAX);
+        int ok_a = (rc_a == Q4_OK && rc_b == Q4_OK && bit_mism == 0u && edge_ok);
+        printf("  [%s] 64A Rerank Dense+Sparse+NaN/Inf+OOB+TILE_INMAJOR: bit_mism=%u/128 edge_ok=%d\n",
+               ok_a ? "PASS" : "FAIL", (unsigned)bit_mism, edge_ok);
+        if (!ok_a) fails++;
+    }
+
+    /* 64B: Batched W2 shortlist rerank across B in {1, 3 (cm=3 pad), 7 (DF2 k4+cm=3), 8 (k4+k4)}
+     * and top_m in {48 (mixed dense+sparse), 128 (DF2), 256 (verify)} with logits_out != NULL:
+     * 0-ULP bit-exact parity vs TILE_INMAJOR baseline on EVERY logit, argmax & top-16! */
+    {
+        static const struct { uint32_t B; uint32_t top_m; int want_logits; } cfg[] = {
+            { 1u,  48u, 1 },
+            { 1u, 256u, 1 },
+            { 3u,  96u, 1 }, /* cm == 3 zero-padding */
+            { 7u, 128u, 1 }, /* DFlash-2 ndraft=7, top_m=128 (k4 + cm=3 pad) */
+            { 8u,  48u, 0 }, /* mixed dense + sparse bands at B=8 */
+            { 8u, 256u, 1 }, /* B=8 spec verify top_m=256 (k4 + k4) */
+        };
+        uint32_t total_mism = 0u;
+        int all_rc_ok = 1;
+        for (size_t ci = 0u; ci < sizeof(cfg) / sizeof(cfg[0]); ++ci) {
+            const uint32_t B  = cfg[ci].B;
+            const uint32_t tm = cfg[ci].top_m;
+            uint32_t am_a[8] = {0}, am_b[8] = {0}, t16i_a[128] = {0}, t16i_b[128] = {0};
+            float    av_a[8] = {0}, av_b[8] = {0}, t16v_a[128] = {0}, t16v_b[128] = {0};
+            float *la = cfg[ci].want_logits ? log_a : NULL;
+            float *lb = cfg[ci].want_logits ? log_b : NULL;
+            if (la) {
+                memset(la, 0, (size_t)B * V * sizeof(float));
+                memset(lb, 0, (size_t)B * V * sizeof(float));
+            }
+            int rc_a = q4_lm_head_shortlist_w2_batch_f32_v(&ctx, &tv_lm,  &tv_w2, x8, B, 0u, tm,
+                                                           la, t16i_a, t16v_a, am_a, av_a, 0u, 0u, NULL, 0u);
+            int rc_b = q4_lm_head_shortlist_w2_batch_f32_v(&ctx, &tv_inm, &tv_w2, x8, B, 0u, tm,
+                                                           lb, t16i_b, t16v_b, am_b, av_b, 0u, 0u, NULL, 0u);
+            if (rc_a != Q4_OK || rc_b != Q4_OK) all_rc_ok = 0;
+            if (memcmp(am_a,   am_b,   (size_t)B * sizeof(uint32_t)) != 0) total_mism++;
+            if (memcmp(av_a,   av_b,   (size_t)B * sizeof(float))    != 0) total_mism++;
+            if (memcmp(t16i_a, t16i_b, (size_t)B * 16u * sizeof(uint32_t)) != 0) total_mism++;
+            if (memcmp(t16v_a, t16v_b, (size_t)B * 16u * sizeof(float))    != 0) total_mism++;
+            if (la && memcmp(la, lb, (size_t)B * V * sizeof(float)) != 0) total_mism++;
+        }
+        int ok_b = (all_rc_ok && total_mism == 0u);
+        printf("  [%s] 64B Batched B={1,3(cm=3),7(DF2),8} x top_m={48,96,128,256} + logits_out: mism=%u\n",
+               ok_b ? "PASS" : "FAIL", (unsigned)total_mism);
+        if (!ok_b) fails++;
+    }
+
+    /* 64C: Engine-level q4_engine_lm_head_ex2 parity (B=1 single-scan, B=8 VERIFY_NOMUT,
+     * and DFlash-2 ndraft=7 use_df2_vband=1) vs TILE_INMAJOR baseline: exact 0-ULP! */
+    {
+        uint32_t am1_a = 0u, am1_b = 0u, am8_a[8] = {0}, am8_b[8] = {0}, am7_a[7] = {0}, am7_b[7] = {0};
+        float    av1_a = 0.0f, av1_b = 0.0f, av8_a[8] = {0}, av8_b[8] = {0};
+        uint32_t t16i_a[112] = {0}, t16i_b[112] = {0};
+        float    t16v_a[112] = {0}, t16v_b[112] = {0};
+
+        ctx.global_t[Q4_TID_LM_HEAD_2BIT] = tv_w2;
+
+        ctx.global_t[Q4_TID_OUTPUT_LM_HEAD] = tv_lm;
+        int r1a = q4_engine_lm_head_ex2(&ctx, x8, 1u, Q4_STEP_FLAG_GREEDY_ARGMAX,
+                                        NULL, &am1_a, &av1_a, NULL, NULL, NULL, 0);
+        int r8a = q4_engine_lm_head_ex2(&ctx, x8, 8u,
+                                        Q4_STEP_FLAG_GREEDY_ARGMAX | Q4_STEP_FLAG_VERIFY_NOMUT,
+                                        NULL, am8_a, av8_a, NULL, NULL, NULL, 0);
+        int r7a = q4_engine_lm_head_ex2(&ctx, x8, 7u, Q4_STEP_FLAG_LM_HEAD_SHORTLIST,
+                                        NULL, am7_a, NULL, t16i_a, t16v_a, NULL, 1);
+
+        ctx.global_t[Q4_TID_OUTPUT_LM_HEAD] = tv_inm;
+        int r1b = q4_engine_lm_head_ex2(&ctx, x8, 1u, Q4_STEP_FLAG_GREEDY_ARGMAX,
+                                        NULL, &am1_b, &av1_b, NULL, NULL, NULL, 0);
+        int r8b = q4_engine_lm_head_ex2(&ctx, x8, 8u,
+                                        Q4_STEP_FLAG_GREEDY_ARGMAX | Q4_STEP_FLAG_VERIFY_NOMUT,
+                                        NULL, am8_b, av8_b, NULL, NULL, NULL, 0);
+        int r7b = q4_engine_lm_head_ex2(&ctx, x8, 7u, Q4_STEP_FLAG_LM_HEAD_SHORTLIST,
+                                        NULL, am7_b, NULL, t16i_b, t16v_b, NULL, 1);
+
+        int eq1 = (r1a == Q4_OK && r1b == Q4_OK && am1_a == am1_b && memcmp(&av1_a, &av1_b, 4u) == 0);
+        int eq8 = (r8a == Q4_OK && r8b == Q4_OK &&
+                   memcmp(am8_a, am8_b, sizeof(am8_a)) == 0 &&
+                   memcmp(av8_a, av8_b, sizeof(av8_a)) == 0);
+        int eq7 = (r7a == Q4_OK && r7b == Q4_OK &&
+                   memcmp(am7_a, am7_b, sizeof(am7_a)) == 0 &&
+                   memcmp(t16i_a, t16i_b, sizeof(t16i_a)) == 0 &&
+                   memcmp(t16v_a, t16v_b, sizeof(t16v_a)) == 0);
+        int ok_c = (eq1 && eq8 && eq7);
+        printf("  [%s] 64C Engine lm_head_ex2 0-ULP (B1=%d B8_verify=%d DF2_7x128=%d)\n",
+               ok_c ? "PASS" : "FAIL", eq1, eq8, eq7);
+        if (!ok_c) fails++;
+    }
+
+    q4_engine_destroy(&ctx);
+u64_done:
+    free(lm_blob); free(inm_blob); free(lm_f32); free(w2_blob); free(x8); free(log_a); free(log_b);
+    return fails;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -24681,6 +24901,7 @@ int main(int argc, char **argv) {
         { "run_v42_dsp_hardening_299_303_unit",         run_v42_dsp_hardening_299_303_unit,         1u },
         { "run_v421_dsp_wave_b1_unit",                  run_v421_dsp_wave_b1_unit,                  2u },
         { "run_v421_w3_bf16_rall_unit",                 run_v421_w3_bf16_rall_unit,                 4u },
+        { "run_v421_w3_fq4p5_band_udma_unit",           run_v421_w3_fq4p5_band_udma_unit,           2u },
     };
     const size_t n_golden_units = sizeof(k_golden_units) / sizeof(k_golden_units[0]);
     uint32_t unit_buckets[128];
