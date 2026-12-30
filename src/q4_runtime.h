@@ -757,7 +757,8 @@ uint32_t q4_d05_filter_zero_shot_hints(const q4_d05_cand_t *cands,
                                        uint16_t *out_eids,
                                        uint32_t max_out);
 #define Q4_GPU_PASS_B_FRAC_DEFAULT          34u     /* #944 balanced split (non-pingpong: 34% GPU / 66% NPU) */
-#define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT 65u     /* #1240 v2.0 C6 pingpong=1 default (65% GPU / 35% NPU) */
+#define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT       65u /* #1240 v2.0 C6 legacy V4 pingpong=1 default (65% GPU / 35% NPU) */
+#define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT_FITQ2 45u /* v4.2.1 ABBA #12 SM8850 FITQ2 optimal pingpong=1 default (45% GPU / 55% NPU) */
 #define Q4_GPU_PASS_B_FRAC_MAX              85u     /* #1240 lifted upper bound (0..85%) */
 #define Q4_GPU_PASS_B_MIN_M_DEFAULT      16u        /* Minimum expert batch M for CoopMat FP16 GPU lane */
 #define Q4_GPU_PASS_B_MIN_M_FITQ2_COMP    6u        /* v4.2.1 PR-H1 [CR-2]: Complementary nt in [6..16] peel for V7 FITQ2 */
@@ -4497,6 +4498,24 @@ void     q4_pb_gpu_adapt_init(q4_pb_gpu_adapt_ctrl_t *ctrl,
                               uint32_t cfg_frac,
                               bool frac_explicit,
                               bool is_pingpong);
+void     q4_pb_gpu_adapt_init_ex(q4_pb_gpu_adapt_ctrl_t *ctrl,
+                                 bool enabled,
+                                 uint32_t cfg_frac,
+                                 bool frac_explicit,
+                                 bool is_pingpong,
+                                 bool is_fitq2);
+bool     q4_pass_b_gpu_blocked_by_ufs_spill(uint32_t ram_budget_mb,
+                                            uint64_t effective_budget_b,
+                                            double mem_total_mb,
+                                            uint64_t cap_exp,
+                                            uint64_t total_exp,
+                                            const char *allow_ufs_env);
+bool     q4_cecar_auto_pdlru_should_enable(uint32_t ram_budget_mb,
+                                           uint64_t effective_budget_b,
+                                           double mem_total_mb,
+                                           uint64_t cap_exp,
+                                           uint64_t total_exp);
+uint32_t q4_parse_moe_ab_mask_env(const char *env_val);
 uint32_t q4_pb_gpu_adapt_update(q4_pb_gpu_adapt_ctrl_t *ctrl,
                                 double wait_ms,
                                 double npu_ovl_ms,
@@ -6224,7 +6243,10 @@ int      q4_engine_format_v41_moe_diagnostics_line(const q4_engine_t *eng,
 
 /* Harmony V7 8 GB UFS Streaming & Arabic-Pinned 64K FR-Spec Hot lm_head helpers */
 uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng);
+double   q4_engine_sys_mem_total_mb(const q4_engine_t *eng);
 bool     q4_engine_is_ufs_spill_mode(const q4_engine_t *eng);
+void     q4_engine_set_strict_quran_mode(q4_engine_t *eng, bool strict);
+bool     q4_engine_get_strict_quran_mode(const q4_engine_t *eng);
 int      q4_engine_frspec_audit_arabic(const q4_engine_t *eng,
                                        q4_8gb_arabic_vocab_audit_t *out);
 

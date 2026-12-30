@@ -553,15 +553,226 @@ static bool test_concurrent_ple_windows_and_embd_fifo(void) {
     return true;
 }
 
+/* Test 5: CECAR auto PD-LRU 16 GB partial-fit guard (#4054 Item 3) */
+static bool test_cecar_auto_pdlru_16gb_guard(void) {
+    const uint64_t tot = 10240ULL;
+    const uint64_t b16 = 9000ULL << 20;
+    const uint64_t b8  = 2800ULL << 20;
+    const uint64_t b12 = 4200ULL << 20;
+
+    /* 16 GB 99.77%, 99.12%, 95.8%, 90.0%, 100% -> MUST NOT trigger auto PD-LRU */
+    CHECK(!q4_cecar_auto_pdlru_should_enable(0u, b16, 16384.0, 10240ULL, tot), "16GB 100%%");
+    CHECK(!q4_cecar_auto_pdlru_should_enable(0u, b16, 16384.0, 10216ULL, tot), "16GB 99.77%%");
+    CHECK(!q4_cecar_auto_pdlru_should_enable(0u, b16, 16384.0, 10150ULL, tot), "16GB 99.12%%");
+    CHECK(!q4_cecar_auto_pdlru_should_enable(0u, b16, 16384.0,  9810ULL, tot), "16GB 95.8%%");
+    CHECK(!q4_cecar_auto_pdlru_should_enable(0u, b16, 16384.0,  9216ULL, tot), "16GB 90.0%% exact");
+    /* 16 GB genuine heavy spill (<90%) -> allowed */
+    CHECK(q4_cecar_auto_pdlru_should_enable(0u, b16, 16384.0,  9100ULL, tot), "16GB 88.9%% spill");
+    /* 8 GB & 12 GB partial fit -> enabled (preserves Wave C1 8 GB wins!) */
+    CHECK(q4_cecar_auto_pdlru_should_enable(2800u, b8, 16384.0, 3200ULL, tot), "8GB budget spill");
+    CHECK(q4_cecar_auto_pdlru_should_enable(0u, b8, 8192.0, 3200ULL, tot), "8GB HW spill");
+    CHECK(q4_cecar_auto_pdlru_should_enable(0u, b12, 12288.0, 7000ULL, tot), "12GB HW spill");
+    /* 0 experts / full fit -> always false */
+    CHECK(!q4_cecar_auto_pdlru_should_enable(2800u, b8, 8192.0, 0ULL, 0ULL), "total=0");
+    CHECK(!q4_cecar_auto_pdlru_should_enable(2800u, b8, 8192.0, tot, tot), "full fit");
+    return true;
+}
+
+/* Test 6: FITQ2 --gpu-pass-b default frac=45% + 8 GB / <85% UFS-spill auto-disable guard */
+static bool test_gpu_pass_b_fitq2_frac45_and_ufs_guard(void) {
+    CHECK(Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT == 65u, "legacy V4 PP default stays 65");
+    CHECK(Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT_FITQ2 == 45u, "FITQ2 PP default is 45");
+
+    /* Adaptive / fixed init checks */
+    q4_pb_gpu_adapt_ctrl_t fq_fixed, fq_exp, fq_adapt, v4_fixed;
+    q4_pb_gpu_adapt_init_ex(&fq_fixed, false, 34u, false, true,  true);
+    q4_pb_gpu_adapt_init_ex(&fq_exp,   false, 50u, true,  true,  true);
+    q4_pb_gpu_adapt_init_ex(&fq_adapt, true,  34u, false, true,  true);
+    q4_pb_gpu_adapt_init_ex(&v4_fixed, false, 34u, false, true,  false);
+    CHECK(fq_fixed.frac_cur == 45u && fq_fixed.frac_init == 45u, "FITQ2 PP fixed=45");
+    CHECK(fq_exp.frac_cur   == 50u && fq_exp.frac_init   == 50u, "FITQ2 explicit override=50");
+    CHECK(fq_adapt.enabled && fq_adapt.frac_init == 30u && fq_adapt.max_frac == 65u,
+          "FITQ2 adaptive seed=30 cap=65");
+    CHECK(v4_fixed.frac_cur == 65u && v4_fixed.frac_init == 65u, "V4 legacy PP fixed=65");
+
+    /* 8 GB / <85% UFS-spill auto-disable guard + debug override */
+    const uint64_t tot = 10240ULL;
+    const uint64_t b16 = 9000ULL << 20;
+    const uint64_t b8  = 2800ULL << 20;
+    CHECK(q4_pass_b_gpu_blocked_by_ufs_spill(2800u, b8, 16384.0, 3500ULL, tot, NULL),
+          "8GB ram_budget blocked");
+    CHECK(q4_pass_b_gpu_blocked_by_ufs_spill(0u, b8, 8192.0, 0ULL, 0ULL, NULL),
+          "8GB HW blocked before ecache");
+    CHECK(q4_pass_b_gpu_blocked_by_ufs_spill(0u, b16, 16384.0, 8600ULL, tot, NULL),
+          "16GB 84%% resident blocked");
+    CHECK(!q4_pass_b_gpu_blocked_by_ufs_spill(0u, b16, 16384.0, 8704ULL, tot, NULL),
+          "16GB 85.0%% exact allowed");
+    CHECK(!q4_pass_b_gpu_blocked_by_ufs_spill(0u, b16, 16384.0, 10150ULL, tot, NULL),
+          "16GB 99.12%% 1-slab jitter allowed");
+    CHECK(!q4_pass_b_gpu_blocked_by_ufs_spill(0u, b16, 16384.0, tot, tot, NULL),
+          "16GB 100%% allowed");
+    CHECK(!q4_pass_b_gpu_blocked_by_ufs_spill(2800u, b8, 8192.0, 3000ULL, tot, "1"),
+          "HARMONY_GPU_PASS_B_ALLOW_UFS_SPILL=1 override");
+    return true;
+}
+
+typedef struct mock_csr_ctx {
+    q4_two_pass_arena_t *arena;
+    uint32_t             k_tok;
+    uint32_t             top_k;
+    uint32_t             pass_b_seen;
+    uint16_t            *ref_tok;
+    float               *ref_w;
+    q4_two_pass_csr_t    ref_csr;
+    bool                 csr_exact;
+} mock_csr_ctx_t;
+
+static int mock_csr_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    (void)vctx; (void)tok_off;
+    memset(r_all_dst, 0, (size_t)k_len * Q4_HC_STREAMS * Q4_HIDDEN_SIZE * sizeof(float));
+    return 0;
+}
+
+static int mock_csr_submit_cmd(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    mock_csr_ctx_t *mc = (mock_csr_ctx_t *)vctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+    if (cmd->opcode == Q4_OP_TWO_PASS_DENSE_PRE) {
+        out_cpl->status = Q4_ERR_BAD_OPCODE;
+        return Q4_ERR_BAD_OPCODE;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A) {
+        /* Deterministic synthetic routing for this sub-chunk (pos_start == sub_off for tok_off=0) */
+        const uint32_t sub_off = cmd->pos_start;
+        const uint32_t sub_k   = cmd->batch_k;
+        for (uint32_t t = 0u; t < sub_k; t++) {
+            const uint32_t gt = sub_off + t;
+            if (gt >= mc->k_tok) return Q4_ERR_INVALID_ARG;
+            for (uint32_t r = 0u; r < mc->top_k; r++) {
+                uint16_t eid = (uint16_t)((gt * 17u + r * 31u + cmd->layer_id * 7u) % Q4_NUM_EXPERTS);
+                mc->arena->router_idx[(size_t)gt * mc->top_k + r] = eid;
+                mc->arena->router_w[(size_t)gt * mc->top_k + r]   = 0.125f + 0.01f * (float)r;
+            }
+        }
+    } else if (cmd->opcode == Q4_OP_TWO_PASS_PASS_B) {
+        /* Verify L2-hot CSR scatter in arena->csr_* matches direct reference bit-for-bit! */
+        int brc = 0;
+        if (cmd->layer_id < 2u) {
+            brc = q4_two_pass_build_csr(mc->arena->router_idx, mc->arena->router_w,
+                                        mc->k_tok, mc->top_k, Q4_NUM_EXPERTS,
+                                        mc->ref_tok, mc->ref_w, &mc->ref_csr);
+        } else {
+            brc = q4_two_pass_build_csr_single_tok(mc->arena->router_idx, mc->arena->router_w,
+                                                   mc->k_tok, mc->k_tok - 1u, mc->top_k, Q4_NUM_EXPERTS,
+                                                   mc->ref_tok, mc->ref_w, &mc->ref_csr);
+        }
+        const uint32_t np = mc->ref_csr.total_pairs;
+        if (brc != 0 ||
+            memcmp(mc->arena->csr_offsets, mc->ref_csr.off, (Q4_NUM_EXPERTS + 1u) * sizeof(uint32_t)) != 0 ||
+            memcmp(mc->arena->csr_tok_idx, mc->ref_tok, np * sizeof(uint16_t)) != 0 ||
+            memcmp(mc->arena->csr_weights, mc->ref_w,   np * sizeof(float)) != 0) {
+            mc->csr_exact = false;
+        }
+        mc->pass_b_seen++;
+    }
+    return Q4_OK;
+}
+
+/* Test 7: Q4_MOE_AB_MASK parser, cached sys_mem_total_mb, strict_quran_mode, & L2-hot CSR parity */
+static bool test_moe_ab_mask_strict_quran_and_l2_csr(void) {
+    CHECK(Q4_ACCEL_MOE_AB_WORK6_OVL == (1u << 25), "bit 25");
+    CHECK(Q4_ACCEL_MOE_AB_HMX_NM64_2 == (1u << 26), "bit 26");
+    CHECK(Q4_ACCEL_NO_BF16_RALL == (1u << 28), "bit 28");
+    CHECK((Q4_ACCEL_MOE_AB_MASK_ALLOWED & 0x1Fu) == 0u, "zero collision with bits 0..4");
+    CHECK(q4_parse_moe_ab_mask_env(NULL) == 0u, "NULL");
+    CHECK(q4_parse_moe_ab_mask_env("") == 0u, "empty");
+    CHECK(q4_parse_moe_ab_mask_env("0x2000000") == (1u << 25), "Work6 hex");
+    CHECK(q4_parse_moe_ab_mask_env("0x4000000") == (1u << 26), "nm64_2 hex");
+    CHECK(q4_parse_moe_ab_mask_env("0x6000000") == ((1u << 25) | (1u << 26)), "both hex");
+    CHECK(q4_parse_moe_ab_mask_env("0x10000000") == (1u << 28), "NO_BF16_RALL hex");
+    CHECK(q4_parse_moe_ab_mask_env("0xFFFFFFFF") == Q4_ACCEL_MOE_AB_MASK_ALLOWED,
+          "masks strictly to bits 25..28");
+    CHECK(q4_parse_moe_ab_mask_env("not_a_number") == 0u, "invalid -> 0");
+
+    /* Live cpu-ref engine: cached sys_mem_total_mb + strict_quran_mode getter/setter + auto-detect */
+    q4_engine_config_t cfg;
+    q4_engine_config_default(&cfg);
+    cfg.cpu_ref_mode = true;
+    cfg.max_context  = 256u;
+    cfg.verbose      = false;
+    q4_engine_t *eng = q4_engine_open(&cfg);
+    CHECK(eng != NULL, "q4_engine_open(cpu-ref)");
+    CHECK(q4_engine_sys_mem_total_mb(eng) > 0.0, "cached sys_mem_total_mb > 0");
+    CHECK(!q4_engine_get_strict_quran_mode(eng), "strict_quran_mode default false");
+    q4_engine_set_strict_quran_mode(eng, true);
+    CHECK(q4_engine_get_strict_quran_mode(eng), "strict_quran_mode true");
+    /* Exercise full q4_generate under strict_quran_mode=true (exercises EVICT/trec bypass path cleanly) */
+    {
+        q4_gen_params_t gp;
+        q4_gen_params_default(&gp);
+        gp.max_tokens = 4;
+        gp.spec_mode  = Q4_SPEC_DFLASH2;
+        gp.sample.temperature = 0.0f;
+        int32_t pt[4] = { 10, 20, 30, 40 };
+        q4_turn_timings_t tm;
+        q4_finish_reason_t fr = q4_generate(eng, pt, 4u, &gp, NULL, NULL, NULL, NULL, &tm);
+        CHECK(fr != Q4_FINISH_ERROR && tm.gen_tokens > 0u,
+              "q4_generate under strict_quran_mode=true succeeded (fr=%d gen=%u)",
+              (int)fr, tm.gen_tokens);
+    }
+    q4_engine_set_strict_quran_mode(eng, false);
+    CHECK(!q4_engine_get_strict_quran_mode(eng), "strict_quran_mode false");
+    q4_engine_close(eng);
+
+    /* L2-hot CSR scatter bit-exactness via q4_two_pass_execute_via_cmds */
+    q4_two_pass_arena_t arena;
+    CHECK(q4_two_pass_arena_init_host(&arena, 512u, Q4_TOP_K_EXPERTS) == 0,
+          "init mock host arena");
+
+    const uint32_t k_tok = 192u;
+    const uint32_t np    = k_tok * Q4_TOP_K_EXPERTS;
+    mock_csr_ctx_t mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.arena     = &arena;
+    mc.k_tok     = k_tok;
+    mc.top_k     = Q4_TOP_K_EXPERTS;
+    mc.ref_tok   = (uint16_t *)malloc(np * sizeof(uint16_t));
+    mc.ref_w     = (float    *)malloc(np * sizeof(float));
+    mc.csr_exact = true;
+    CHECK(mc.ref_tok && mc.ref_w, "alloc ref CSR");
+
+    q4_two_pass_dsp_transport_t tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.ctx        = &mc;
+    tr.embed_init = mock_csr_embed_init;
+    tr.submit_cmd = mock_csr_submit_cmd;
+    tr.max_k_super = 512u;
+    q4_two_pass_stats_t st;
+    memset(&st, 0, sizeof(st));
+    bool used_fb = false;
+    int rc = q4_two_pass_execute_via_cmds(&arena, &tr, k_tok, 3u, 64u, NULL, &st, &used_fb);
+    CHECK(rc == 0 && !used_fb && mc.pass_b_seen == 3u && mc.csr_exact,
+          "L2-hot CSR scatter bit-exact across 3 layers (rc=%d fb=%d seen=%u exact=%d)",
+          rc, (int)used_fb, mc.pass_b_seen, (int)mc.csr_exact);
+
+    free(mc.ref_tok);
+    free(mc.ref_w);
+    q4_two_pass_arena_free_host(&arena);
+    return true;
+}
+
 int main(void) {
     struct {
         const char *name;
         bool (*fn)(void);
     } suite[] = {
-        { "embd_bf16_coalesced_0ulp",            test_embd_bf16_coalesced_0ulp },
-        { "embd_int8_2plane_rpp2_and_tail",      test_embd_int8_2plane_rpp2_and_tail },
-        { "embd_hotpin_over_256_tokens",         test_embd_hotpin_over_256_tokens },
-        { "concurrent_ple_windows_and_embd_fifo", test_concurrent_ple_windows_and_embd_fifo },
+        { "embd_bf16_coalesced_0ulp",              test_embd_bf16_coalesced_0ulp },
+        { "embd_int8_2plane_rpp2_and_tail",        test_embd_int8_2plane_rpp2_and_tail },
+        { "embd_hotpin_over_256_tokens",           test_embd_hotpin_over_256_tokens },
+        { "concurrent_ple_windows_and_embd_fifo",  test_concurrent_ple_windows_and_embd_fifo },
+        { "cecar_auto_pdlru_16gb_guard",           test_cecar_auto_pdlru_16gb_guard },
+        { "gpu_pass_b_fitq2_frac45_and_ufs_guard", test_gpu_pass_b_fitq2_frac45_and_ufs_guard },
+        { "moe_ab_mask_strict_quran_and_l2_csr",   test_moe_ab_mask_strict_quran_and_l2_csr },
     };
     const size_t n = sizeof(suite) / sizeof(suite[0]);
     for (size_t i = 0u; i < n; i++) {

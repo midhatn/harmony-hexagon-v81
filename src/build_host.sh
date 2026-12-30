@@ -382,6 +382,14 @@ case "${MODE}" in
                 mv -f "${BUILD_DIR}/test_v421_prefix_anchor_sam.tmp.$$" "${BUILD_DIR}/test_v421_prefix_anchor_sam"
             fi
         fi
+        if [[ -f "${ROOT_DIR}/tests/test_v421_host_prefill.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v421_host_prefill.c" "${MOCK_CFLAGS[@]}"
+            HOST_PF_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v421_host_prefill" "${TEST_CORE_OBJS[@]}" "${HOST_PF_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${HOST_PF_TEST_OBJ}" -o "${BUILD_DIR}/test_v421_host_prefill.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v421_host_prefill.tmp.$$" "${BUILD_DIR}/test_v421_host_prefill"
+            fi
+        fi
         if [[ -f "${ROOT_DIR}/tests/test_v421_cdsp_health_guard.c" ]]; then
             compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v421_cdsp_health_guard.c" "${CFLAGS[@]}"
             CDSP_HG_TEST_OBJ="${COMPILED_OBJ}"

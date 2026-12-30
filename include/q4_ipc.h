@@ -299,6 +299,15 @@ typedef enum q4_region_kind_e {
 #define Q4_ACCEL_GPU_DF_CODEBOOK       (1u << 2) /* Host runs DFlash2 selector on GPU/CPU */
 #define Q4_ACCEL_CPU_SME_COLD_EXP      (1u << 3) /* Host CPU SME computes miss experts while DSP runs hits */
 #define Q4_ACCEL_GPU_PREFILL_MOE       (1u << 4) /* Wave-10 V5: Peel prefill (K>=16) T2 dma40 FITQ experts to Adreno GPU || NPU */
+#define Q4_ACCEL_MOE_AB_WORK6_OVL      (1u << 25)/* v4.2.1 PR-M1: Opt-in A/B Work 6 HMX(down4) || next-expert overlap */
+#define Q4_ACCEL_MOE_AB_HMX_NM64_2     (1u << 26)/* v4.2.1 PR-M1: Opt-in A/B single-shot n_m64=2 stationary HMX path */
+#ifndef Q4_ACCEL_NO_BF16_RALL
+#  define Q4_ACCEL_NO_BF16_RALL        (1u << 28)/* v4.2.1 W3-1: Force strict 0-ULP FP32 R_all during two-pass prefill */
+#endif
+#define Q4_ACCEL_MOE_AB_MASK_ALLOWED   ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 28))
+#ifndef Q4_STEP_FLAG_NO_BF16_RALL
+#  define Q4_STEP_FLAG_NO_BF16_RALL    (1u << 28)/* v4.2.1 W3-1: cmd.flags equivalent of Q4_ACCEL_NO_BF16_RALL */
+#endif
 
 /* KV cache quantization format (q4_state_desc_t.kv_format) */
 #define Q4_KV_FMT_FP16                 0u
