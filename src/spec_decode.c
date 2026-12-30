@@ -4600,11 +4600,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
                 }
                 /* Wave-2 W2-1: Zero-draft-cost (<1 us) Token Recycling k=0 neural-bypass rescue
-                 * gated strictly by EcoSpec/EVICT (admit ONLY if theta(K*) > 1.02 * theta(1)!). */
+                 * gated strictly by EcoSpec/EVICT (admit ONLY if theta(K*) > 1.02 * theta(1)!).
+                 * 0-ULP Two-Regime Invariant: k=0 baseline is K=1 (HVX blk128 I8); cap tr_cap <= 2
+                 * (K <= 3) so k=0 rescue NEVER crosses DSP's batch_k >= 4 W8A16 HMX boundary! */
                 if (actual_dn == 0u && trec && fb_cap >= 1u) {
                     const double k0_hit_pct = (adapt_8gb_hit_pct >= 0.0) ? adapt_8gb_hit_pct : cur_hit_pct;
-                    const uint32_t tr_cap = (fb_cap < Q4_TREE_MAX_NODES - 1u)
-                                          ? fb_cap : (Q4_TREE_MAX_NODES - 1u);
+                    const uint32_t tr_cap = (fb_cap < 2u) ? fb_cap : 2u;
                     q4_trec_draft_t tr_d;
                     if (q4_token_recycling_draft_tree(trec, cur_tok, tr_cap, 4u, 3u, vocab, &tr_d) &&
                         q4_token_recycling_should_admit_k0(&tr_d, true,
@@ -5448,7 +5449,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     float raw_draft_reach[Q4_TREE_MAX_NODES];
                     float cal_draft_reach[Q4_TREE_MAX_NODES];
                     bool  have_cal_reach = false;
-                    float step_cal_eal   = 1.0f;
+                    float step_raw_eal   = 1.0f;
                     for (uint32_t bi = 0u; bi + 1u < step_tree.k_nodes; bi++) {
                         const uint32_t tn  = 1u + bi;
                         const uint32_t dep = step_tree.depth[tn] ? step_tree.depth[tn] : 1u;
@@ -5458,26 +5459,29 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         db_heur_reach[bi]   = pr;
                         raw_draft_reach[bi] = have_astra_reach ? astra_reach[bi] : pr;
                         cal_draft_reach[bi] = pr;
+                        if (have_astra_reach && isfinite(astra_reach[bi]) && astra_reach[bi] > 0.0f) {
+                            step_raw_eal += (astra_reach[bi] <= 1.0f) ? astra_reach[bi] : 1.0f;
+                        }
                     }
                     if (have_astra_reach) {
+                        const uint32_t cal_min_k = (step_tree.k_nodes >= 4u) ? 4u : 2u;
                         q4_evict_tree_prefix_plan_t cal_p;
                         if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
                                                         astra_reach, step_tree.k_nodes,
-                                                        evict_tau, 2u, -1.0f, &cal_p) == 0) {
-                            step_cal_eal = 1.0f;
+                                                        evict_tau, cal_min_k, -1.0f, &cal_p) == 0) {
                             for (uint32_t ri = 0u; ri + 1u < step_tree.k_nodes; ri++) {
                                 cal_draft_reach[ri] = cal_p.cal_reach[1u + ri];
-                                step_cal_eal       += cal_draft_reach[ri];
                             }
                             have_cal_reach = true;
                         }
                     }
-                    /* High-AL protection (CODE2 AL=5.82 vs EN AL=2.91 / AR AL=1.38):
-                     * protects both cold warmup (step_cal_eal >= 4.25) and steady-state
-                     * high-accept turns (al_ewma >= 4.25) from 1-gram trec displacement
-                     * and tail/fork EVICT pruning while keeping 100% of EN/AR/Quran gains! */
-                    bool high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 4.25f) ||
-                                           (have_cal_reach && step_cal_eal >= 4.25f);
+                    /* High-AL & cold-start protection (CODE2 AL=5.82 vs EN AL=2.91 / AR AL=1.38):
+                     * skip trec/EVICT on step 0 (!has_ewma), steady-state high-accept turns
+                     * (al_ewma >= 3.75), or high-confidence trees (raw_eal >= 4.50) so CODE2 stays
+                     * at evict_pruned=0, trec_reanchors=0, mean_forks=0.80, AL=5.82! */
+                    bool high_al_keep_k8 = (!adapt_al.has_ewma) ||
+                                           (adapt_al.al_ewma >= 3.75f) ||
+                                           (have_astra_reach && step_raw_eal >= 4.5f);
                     /* v4.2 DraftBridge (arXiv:2612.23924): bridge DFlash-2 draft prefixes
                      * into Local+Global+FreeLong suffix trie inside the same K<=8 Astra-Tree
                      * using exact v4.2.0 heuristic scale (+0 B DMA, 100% lossless!). */
@@ -5523,13 +5527,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 db_tree.n_forks = nf;
                                 if (q4_tree_validate_general(&db_tree)) {
                                     step_tree = db_tree;
-                                    step_cal_eal = 1.0f;
+                                    step_raw_eal = 1.0f;
                                     for (uint32_t ri = 0u; ri + 1u < dtk && ri < db_out.n_draft; ri++) {
                                         raw_draft_reach[ri] = db_out.probs[ri];
                                         cal_draft_reach[ri] = db_out.probs[ri];
-                                        step_cal_eal       += cal_draft_reach[ri];
+                                        if (isfinite(db_out.probs[ri]) && db_out.probs[ri] > 0.0f) {
+                                            step_raw_eal += (db_out.probs[ri] <= 1.0f) ? db_out.probs[ri] : 1.0f;
+                                        }
                                     }
-                                    if (step_cal_eal >= 4.25f) high_al_keep_k8 = true;
+                                    if (step_raw_eal >= 4.5f) high_al_keep_k8 = true;
                                 }
                             }
                         }
@@ -5542,10 +5548,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                          &step_tree, raw_draft_reach)) {
                         trec_reanchors++;
                         if (have_cal_reach) {
+                            const uint32_t recal_min_k = (step_tree.k_nodes >= 4u) ? 4u : 2u;
                             q4_evict_tree_prefix_plan_t recal_p;
                             if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
                                                             raw_draft_reach, step_tree.k_nodes,
-                                                            evict_tau, 2u, -1.0f, &recal_p) == 0) {
+                                                            evict_tau, recal_min_k, -1.0f, &recal_p) == 0) {
                                 for (uint32_t ri = 0u; ri + 1u < step_tree.k_nodes; ri++) {
                                     cal_draft_reach[ri] = recal_p.cal_reach[1u + ri];
                                 }
@@ -5558,14 +5565,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                     /* Wave-2 W2-1: Exact per-step EVICT/EcoSpec Astra-Tree prefix pruning:
                      * keeps high-confidence Code at K=8 (mean_forks=0.80, AL=5.82) while cutting
-                     * wasted MoE experts/L on low/medium-AL EN/AR/Quran spans! */
+                     * wasted MoE experts/L on low/medium-AL EN/AR/Quran spans!
+                     * 0-ULP Two-Regime Invariant: NEVER prune a K>=4 FITQ2 batch below K=4
+                     * (keeps DSP strictly on W8A16 HMX, 0% HVX blk128 I8 fallback drift!). */
+                    const uint32_t ev_min_k = (step_tree.k_nodes >= 4u) ? 4u : 2u;
                     if (evict_on && have_cal_reach && adapt_al.enabled &&
-                        !high_al_keep_k8 && !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
+                        !high_al_keep_k8 && !adapt_al.k0_reprobe_pending &&
+                        step_tree.k_nodes > ev_min_k) {
                         q4_evict_tree_prefix_plan_t ev_p;
                         if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
                                                         cal_draft_reach, step_tree.k_nodes,
-                                                        1.0f, 2u, -1.0f, &ev_p) == 0 &&
-                            ev_p.trimmed && ev_p.optimal_k >= 2u &&
+                                                        1.0f, ev_min_k, -1.0f, &ev_p) == 0 &&
+                            ev_p.trimmed && ev_p.optimal_k >= ev_min_k &&
                             ev_p.optimal_k < step_tree.k_nodes) {
                             const uint32_t old_k = step_tree.k_nodes;
                             if (spec_evict_prune_tree_prefix(&step_tree, ev_p.optimal_k)) {
@@ -5669,13 +5680,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                      &step_tree) == 0 &&
                         step_tree.k_nodes >= 2u) {
                         /* Wave-2 W2-1: EVICT/EcoSpec prefix pruning on Spine trees too
-                         * (preserve full K=8 on high-accept spans, al_ewma >= 4.25 or step_cal_eal >= 4.25). */
-                        const bool sp_high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 4.25f);
+                         * (preserve full K=8 on cold warmup / high-AL spans and enforce 0-ULP min_k>=4). */
+                        const bool sp_high_al_keep_k8 = (!adapt_al.has_ewma) ||
+                                                        (adapt_al.al_ewma >= 3.75f);
+                        const uint32_t sp_min_k = (step_tree.k_nodes >= 4u) ? 4u : 2u;
                         if (evict_on && adapt_al.enabled && !sp_high_al_keep_k8 &&
-                            !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
+                            !adapt_al.k0_reprobe_pending && step_tree.k_nodes > sp_min_k) {
                             float sp_reach[Q4_TREE_MAX_NODES];
                             float sp_raw[Q4_TREE_MAX_NODES];
                             sp_raw[0] = 1.0f;
+                            float sp_raw_eal = 1.0f;
                             for (uint32_t ti = 1u; ti < step_tree.k_nodes; ti++) {
                                 const uint8_t sl = step_tree.slot_idx[ti];
                                 const float ep = (sl < 7u)
@@ -5683,23 +5697,21 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                : 0.5f;
                                 sp_raw[ti]         = sp_raw[step_tree.parent_idx[ti]] * ep;
                                 sp_reach[ti - 1u]  = sp_raw[ti];
+                                if (isfinite(sp_raw[ti]) && sp_raw[ti] > 0.0f) {
+                                    sp_raw_eal += (sp_raw[ti] <= 1.0f) ? sp_raw[ti] : 1.0f;
+                                }
                             }
                             q4_evict_tree_prefix_plan_t sp_ev;
-                            if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
+                            if (sp_raw_eal < 4.5f &&
+                                q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
                                                             sp_reach, step_tree.k_nodes,
-                                                            evict_tau, 2u, -1.0f, &sp_ev) == 0) {
-                                float sp_cal_eal = 1.0f;
-                                for (uint32_t ti = 1u; ti < step_tree.k_nodes; ti++) {
-                                    sp_cal_eal += sp_ev.cal_reach[ti];
-                                }
-                                if (sp_cal_eal < 4.25f &&
-                                    sp_ev.trimmed && sp_ev.optimal_k >= 2u &&
-                                    sp_ev.optimal_k < step_tree.k_nodes) {
-                                    const uint32_t old_k = step_tree.k_nodes;
-                                    if (spec_evict_prune_tree_prefix(&step_tree, sp_ev.optimal_k)) {
-                                        evict_pruned_steps++;
-                                        evict_pruned_toks += (uint64_t)(old_k - step_tree.k_nodes);
-                                    }
+                                                            evict_tau, sp_min_k, -1.0f, &sp_ev) == 0 &&
+                                sp_ev.trimmed && sp_ev.optimal_k >= sp_min_k &&
+                                sp_ev.optimal_k < step_tree.k_nodes) {
+                                const uint32_t old_k = step_tree.k_nodes;
+                                if (spec_evict_prune_tree_prefix(&step_tree, sp_ev.optimal_k)) {
+                                    evict_pruned_steps++;
+                                    evict_pruned_toks += (uint64_t)(old_k - step_tree.k_nodes);
                                 }
                             }
                         }
@@ -5887,8 +5899,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                     q4_evict_linear_plan_t ev_lin;
                     bool ev_lin_trimmed = false;
-                    if (q4_evict_choose_k_linear(&evict_cm, cal_p, cn, 2u, 1u + cn, &ev_lin) == 0 &&
-                        ev_lin.trimmed && ev_lin.n_keep_draft >= 1u && ev_lin.n_keep_draft < actual_dn) {
+                    /* 0-ULP Two-Regime Invariant: never prune a K>=4 linear verify batch below K=4
+                     * (keeps W8A16 HMX exactness), and skip pruning on cold step 0 / high-AL spans. */
+                    const uint32_t ev_lin_min_k = (1u + cn >= 4u) ? 4u : 2u;
+                    const bool lin_high_al = (adapt_al.enabled &&
+                                              (!adapt_al.has_ewma || adapt_al.al_ewma >= 3.75f));
+                    if (!lin_high_al && (1u + cn) > ev_lin_min_k &&
+                        q4_evict_choose_k_linear(&evict_cm, cal_p, cn, ev_lin_min_k, 1u + cn, &ev_lin) == 0 &&
+                        ev_lin.trimmed && ev_lin.n_keep_draft >= (ev_lin_min_k - 1u) &&
+                        ev_lin.n_keep_draft < actual_dn) {
                         evict_pruned_steps++;
                         evict_pruned_toks += (uint64_t)(actual_dn - ev_lin.n_keep_draft);
                         actual_dn = ev_lin.n_keep_draft;
@@ -5905,6 +5924,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                              q4_engine_supports_spec_commit_and_draft(eng));
                         if (keep_op19_or_inline && st_max_k > Q4_MAX_DRAFT_K) {
                             st_max_k = Q4_MAX_DRAFT_K;
+                        }
+                        /* 0-ULP Two-Regime Invariant: if entering in HVX I8 regime (K<=3),
+                         * never stitch across batch_k>=4 into W8A16 HMX! */
+                        if (1u + actual_dn < 4u && st_max_k > 3u) {
+                            st_max_k = 3u;
                         }
                         if (st_max_k > (uint32_t)max_k) st_max_k = (uint32_t)max_k;
                         if (st_max_k > rem) st_max_k = rem;

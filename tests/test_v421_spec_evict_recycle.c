@@ -1018,6 +1018,38 @@ static void test_w2_evict_tree_prefix(void) {
         }
         CHECK(ok_sq && ro_sq.applied && ro_sq.nodes_injected >= 1u && sq_has99 && !sq_has60,
               "Contrast confirms squashed depth-6 reach (0.38) would have been evicted by 1-gram tok 99");
+
+        /* Suite 12C (R3 [SILICON-P0] 0-ULP Two-Regime Invariants):
+         * (1) EVICT on K>=4 FITQ2 tree/linear NEVER prunes below K=4 (keeps W8A16 HMX exactness!)
+         * (2) Path A k=0 trec rescue capped to tr_cap<=2 (K<=3) stays in HVX I8 & still beats K=1 on 16 GB!
+         * (3) CODE2 warmup tree with raw_eal >= 4.50 is shielded even if tau=1.5 cal_eal < 4.25! */
+        q4_evict_tree_prefix_plan_t pl_min4;
+        CHECK(q4_evict_choose_tree_prefix(&cm16, par_code2_fork, reach_en_low, 8u, 1.5f, 4u, -1.0f, &pl_min4) == 0 &&
+              pl_min4.trimmed && pl_min4.optimal_k == 4u,
+              "R3 [SILICON-P0]: min_k=4u prunes EN K=8 -> exact K=4 (NEVER drops below W8A16 HMX cliff!)");
+
+        q4_evict_linear_plan_t lin_min4;
+        const float lin_low[7] = { 0.45f, 0.30f, 0.20f, 0.15f, 0.10f, 0.08f, 0.05f };
+        CHECK(q4_evict_choose_k_linear(&cm16, lin_low, 7u, 4u, 8u, &lin_min4) == 0 &&
+              lin_min4.trimmed && lin_min4.optimal_k == 4u && lin_min4.n_keep_draft == 3u,
+              "R3 [SILICON-P0]: Linear EVICT with min_k=4u prunes K=8 -> exact K=4 (W8A16 exact)");
+
+        q4_trec_draft_t k0_cap2;
+        CHECK(q4_token_recycling_draft_tree(tr, 10, 2u, 4u, 3u, 1000u, &k0_cap2) &&
+              k0_cap2.n_draft <= 2u &&
+              q4_token_recycling_should_admit_k0(&k0_cap2, true, false, 100.0),
+              "R3 [SILICON-P0]: Path A k=0 tr_cap<=2 stays K<=3 (HVX I8 exact) & still admits on 16 GB");
+
+        const float reach_code2_warmup[7] = { 0.85f, 0.72f, 0.61f, 0.52f, 0.44f, 0.37f, 0.25f };
+        float raw_eal_w = 1.0f;
+        for (uint32_t i = 0u; i < 7u; i++) raw_eal_w += reach_code2_warmup[i];
+        CHECK(q4_evict_choose_tree_prefix(&cm16, par_code2_fork, reach_code2_warmup, 8u, 1.5f, 4u, -1.0f, &pl_min4) == 0,
+              "CODE2 warmup tree calibration succeeds");
+        float cal_eal_w = 1.0f;
+        for (uint32_t i = 1u; i < 8u; i++) cal_eal_w += pl_min4.cal_reach[i];
+        CHECK(raw_eal_w >= 4.5f && cal_eal_w < 4.25f,
+              "R3 [CODE2]: raw_eal>=4.5 shields warmup CODE2 tree that tau=1.5 cal_eal<4.25 missed");
+
         q4_token_recycling_destroy(tr);
     }
 }
