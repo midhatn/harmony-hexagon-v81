@@ -23677,9 +23677,12 @@ typedef struct tp_live_run_ctx {
     float         *ple_all;
     uint32_t       ple_cap_tok;
     int            ple_win_jobs[TP_PLE_MAX_WINS];
+    bool           ple_win_need_sync[TP_PLE_MAX_WINS];
     uint32_t       ple_win_start[TP_PLE_MAX_WINS];
     uint32_t       ple_win_end[TP_PLE_MAX_WINS];
     uint32_t       ple_n_wins;
+    uint32_t       ple_super_tok_off;
+    size_t         ple_full_hist_len;
     uint64_t       sum_pcyc;
     uint64_t       sum_mwait;
     uint32_t       tokens_u32[Q4_TWO_PASS_SUB_CHUNK_MAX];
@@ -23711,6 +23714,7 @@ static void tp_live_drain_ple_wins(tp_live_run_ctx_t *c) {
             (void)q4_engram_wait(c->eng->engram, c->ple_win_jobs[w]);
             c->ple_win_jobs[w] = -1;
         }
+        c->ple_win_need_sync[w] = false;
     }
     c->ple_n_wins = 0u;
 }
@@ -23789,6 +23793,8 @@ static int tp_live_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, floa
         c->hist_tokens && c->ple_all && k_len <= c->ple_cap_tok) {
         static const uint32_t k_cuts[TP_PLE_MAX_WINS - 1u] = { 64u, 256u, 768u };
         const size_t full_hist_len = (size_t)c->start_pos + (size_t)tok_off + (size_t)k_len;
+        c->ple_super_tok_off = tok_off;
+        c->ple_full_hist_len = full_hist_len;
         uint32_t ws = 0u;
         uint32_t nw = 0u;
         while (ws < k_len && nw < TP_PLE_MAX_WINS) {
@@ -23798,11 +23804,13 @@ static int tp_live_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, floa
             }
             c->ple_win_start[nw] = ws;
             c->ple_win_end[nw]   = we;
-            c->ple_win_jobs[nw]  = q4_engram_prefetch_async(
+            int jid = q4_engram_prefetch_async(
                 eng->engram, c->hist_tokens, full_hist_len,
                 (size_t)c->start_pos + (size_t)tok_off + (size_t)ws,
                 (size_t)(we - ws),
                 c->ple_all + (size_t)ws * Q4_PLE_TOTAL_DIM, NULL);
+            c->ple_win_jobs[nw]      = jid;
+            c->ple_win_need_sync[nw] = (jid < 0);
             nw++;
             ws = we;
         }
@@ -23903,10 +23911,12 @@ static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t to
     if (layer_id == Q4_PLE_LAYER_ID && c->ple_n_wins > 0u) {
         const uint32_t sub_end = sub_off + sub_k;
         for (uint32_t w = 0u; w < c->ple_n_wins && w < TP_PLE_MAX_WINS; w++) {
-            if (c->ple_win_jobs[w] >= 0 &&
-                c->ple_win_start[w] < sub_end && c->ple_win_end[w] > sub_off) {
+            if (!(c->ple_win_start[w] < sub_end && c->ple_win_end[w] > sub_off)) {
+                continue;
+            }
+            if (c->ple_win_jobs[w] >= 0) {
                 uint64_t work_ns = 0ULL, wait_ns = 0ULL;
-                (void)q4_engram_wait_ex(eng->engram, c->ple_win_jobs[w], &work_ns, &wait_ns);
+                int wrc = q4_engram_wait_ex(eng->engram, c->ple_win_jobs[w], &work_ns, &wait_ns);
                 eng->ple_wait_ns += wait_ns;
                 eng->ple_wait_calls++;
                 if (work_ns > wait_ns) {
@@ -23914,6 +23924,51 @@ static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t to
                                               memory_order_relaxed);
                 }
                 c->ple_win_jobs[w] = -1;
+                if (wrc != 0) {
+                    tp_live_drain_ple_wins(c);
+                    return -1;
+                }
+            } else if (c->ple_win_need_sync[w]) {
+                /* Fail-closed synchronous recovery if async queue was saturated during embed_init
+                 * (never copy stale persistent eng->tp_ple_all data!). */
+                const uint32_t ws = c->ple_win_start[w];
+                const uint32_t we = c->ple_win_end[w];
+                int sj = q4_engram_prefetch_async(
+                    eng->engram, c->hist_tokens, c->ple_full_hist_len,
+                    (size_t)c->start_pos + (size_t)c->ple_super_tok_off + (size_t)ws,
+                    (size_t)(we - ws),
+                    c->ple_all + (size_t)ws * Q4_PLE_TOTAL_DIM, NULL);
+                if (sj < 0) {
+                    /* Drain any other in-flight PLE windows to reclaim Q4_ENG_MAX_JOBS slots, then retry once. */
+                    for (uint32_t k = 0u; k < c->ple_n_wins && k < TP_PLE_MAX_WINS; k++) {
+                        if (c->ple_win_jobs[k] >= 0) {
+                            int dwrc = q4_engram_wait(eng->engram, c->ple_win_jobs[k]);
+                            c->ple_win_jobs[k] = -1;
+                            if (dwrc != 0) {
+                                tp_live_drain_ple_wins(c);
+                                return -1;
+                            }
+                        }
+                    }
+                    sj = q4_engram_prefetch_async(
+                        eng->engram, c->hist_tokens, c->ple_full_hist_len,
+                        (size_t)c->start_pos + (size_t)c->ple_super_tok_off + (size_t)ws,
+                        (size_t)(we - ws),
+                        c->ple_all + (size_t)ws * Q4_PLE_TOTAL_DIM, NULL);
+                    if (sj < 0) {
+                        tp_live_drain_ple_wins(c);
+                        return -1;
+                    }
+                }
+                uint64_t work_ns = 0ULL, wait_ns = 0ULL;
+                int swrc = q4_engram_wait_ex(eng->engram, sj, &work_ns, &wait_ns);
+                eng->ple_wait_ns += wait_ns;
+                eng->ple_wait_calls++;
+                c->ple_win_need_sync[w] = false;
+                if (swrc != 0) {
+                    tp_live_drain_ple_wins(c);
+                    return -1;
+                }
             }
         }
     }
@@ -28854,13 +28909,14 @@ int q4_engine_run_spec_wave(q4_engine_t *eng,
         if (eng->cfg.dsp_ref_c_kernels) extra_flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       extra_flags |= Q4_STEP_FLAG_NOP_PERTURB;
 
-        q4_cmd_t cmd;
+        q4_cmd_t cmd, cmd_ovl;
         if (q4_engine_spec_wave_build_cmd(eng->wave_shm_dsp_va,
                                           eng->io_scratch_dsp + eng->io_lo.logits_out_off,
                                           eff_k, vocab, ple_va, do_ple, false /* FP32 PLE */,
                                           extra_flags, &cmd) != 0) {
             return -1;
         }
+        const q4_cmd_t *wave_cmd = eng_apply_cmd_accel_overrides(eng, &cmd, &cmd_ovl);
         q4_arm64_dsb_osh();
 
         q4_cpl_t cpl;
@@ -28877,9 +28933,9 @@ int q4_engine_run_spec_wave(q4_engine_t *eng,
             eng->engram, &eng->wave_host_ctx, shm,
             do_ple ? eng_wave_ple_fetch_cb : NULL, &ple_br,
             eng_wave_tokens_proxy_cb, &ple_br,
-            &cmd, &cpl, &eng->abort_flag, loop_exited_ptr, loop_rc_ptr, timeout_ms);
+            wave_cmd, &cpl, &eng->abort_flag, loop_exited_ptr, loop_rc_ptr, timeout_ms);
         if (prc != Q4_OK) {
-            log_dsp_cmd_fail(eng, "Q4_OP_AUTONOMOUS_SPEC_WAVE", &cmd, prc, &cpl);
+            log_dsp_cmd_fail(eng, "Q4_OP_AUTONOMOUS_SPEC_WAVE", wave_cmd, prc, &cpl);
             return -1;
         }
         q4_wave_spsc_entry_t rem_ent[64];

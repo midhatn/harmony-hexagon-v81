@@ -4429,9 +4429,15 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
     }
 
-    /* #643 + W2-3 + W3-1: L0 system+tools boundary anchor & Sacred Quran verbatim 0-ULP latch */
+    /* #643 + W2-3 + W3-1: L0 system+tools boundary anchor & Sacred Quran verbatim 0-ULP latch.
+     * Preserve server-wide --strict / HARMONY_STRICT_QURAN=1 across non-Quran requests, and
+     * strictly restore temporary per-request strict_quran_mode before releasing gen_mu on ALL exits! */
     const bool is_sacred_quran = http_chat_req_is_sacred_quran(&req);
-    q4_engine_set_strict_quran_mode(srv->eng, is_sacred_quran);
+    bool strict_quran_overridden = false;
+    if (is_sacred_quran && !q4_engine_get_strict_quran_mode(srv->eng)) {
+        q4_engine_set_strict_quran_mode(srv->eng, true);
+        strict_quran_overridden = true;
+    }
     {
         uint32_t n_lead_sys = 0u;
         for (size_t i = 0u; i < req.n_msgs; i++) {
@@ -4578,6 +4584,9 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         }
     }
     if (max_ctx_cap > 0u && (uint32_t)n_prompt >= max_ctx_cap) {
+        if (strict_quran_overridden && srv->eng) {
+            q4_engine_set_strict_quran_mode(srv->eng, false);
+        }
         q4_engine_ple_prefetch_clear(srv->eng);
         q4_adpf_hint_end_work(srv->adpf);
         http_unlock_gen_and_drain_deferred(srv);
@@ -4807,6 +4816,10 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         (void)q4_agent_pool_mark_preempted(srv->agent_pool, slot_id, prompt_ids, cur_n_prompt,
                                            have_snap ? &pre_snap : NULL);
         turn_held = false;
+        if (strict_quran_overridden && srv->eng) {
+            q4_engine_set_strict_quran_mode(srv->eng, false);
+            strict_quran_overridden = false;
+        }
         q4_adpf_hint_end_work(srv->adpf);
         http_unlock_gen_and_drain_deferred(srv);
         gen_still_locked = false;
@@ -4822,6 +4835,10 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         if (atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng) {
             fr = Q4_FINISH_ABORT;
             break;
+        }
+        if (is_sacred_quran && !q4_engine_get_strict_quran_mode(srv->eng)) {
+            q4_engine_set_strict_quran_mode(srv->eng, true);
+            strict_quran_overridden = true;
         }
         tok = q4_engine_tokenizer(srv->eng);
         sc.tok  = tok;
@@ -5147,6 +5164,9 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             }
             (void)q4_agent_pool_release_turn(srv->agent_pool, slot_id, keep_hot);
         }
+        if (strict_quran_overridden && srv->eng) {
+            q4_engine_set_strict_quran_mode(srv->eng, false);
+        }
         if (srv->eng) q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_end_work(srv->adpf);
         http_unlock_gen_and_drain_deferred(srv);
@@ -5392,6 +5412,12 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
     http_touch_activity(srv);
     q4_engine_clear_abort(srv->eng);
     q4_engine_touch_activity(srv->eng);
+    const bool pw_is_sacred_quran = http_chat_req_is_sacred_quran(&pr.chat);
+    bool pw_strict_quran_overridden = false;
+    if (pw_is_sacred_quran && !q4_engine_get_strict_quran_mode(srv->eng)) {
+        q4_engine_set_strict_quran_mode(srv->eng, true);
+        pw_strict_quran_overridden = true;
+    }
 
     q4_tokenizer_t *tok = q4_engine_tokenizer(srv->eng);
     int32_t *prompt_ids = NULL;
@@ -5570,6 +5596,9 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
         }
     }
 
+    if (pw_strict_quran_overridden && srv->eng) {
+        q4_engine_set_strict_quran_mode(srv->eng, false);
+    }
     atomic_store_explicit(&srv->prewarm_active, false, memory_order_release);
     http_touch_activity(srv);
     q4_engine_clear_abort(srv->eng);
