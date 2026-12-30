@@ -102,18 +102,42 @@ static inline HVX_Vector tw_vfma_sf(HVX_Vector acc_sf, HVX_Vector a_sf, HVX_Vect
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(a_sf, b_sf), acc_sf));
 }
 
-/* Exact 128-float dot product on two 128B-aligned vectors:
- * 4 parallel vmpy + depth-2 qf32 sum + ONE Q6_Vsf_equals_Vqf32 BEFORE vror
- * (0 qf32->vror [NG-ISA-11 safe], 0 branches!). */
-static __attribute__((noinline)) float tw_dot128_aligned(const float *a, const float *b) {
-    const HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(tw_vload_aligned(a + 0u),  tw_vload_aligned(b + 0u));
-    const HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(tw_vload_aligned(a + 32u), tw_vload_aligned(b + 32u));
-    const HVX_Vector p2 = Q6_Vqf32_vmpy_VsfVsf(tw_vload_aligned(a + 64u), tw_vload_aligned(b + 64u));
-    const HVX_Vector p3 = Q6_Vqf32_vmpy_VsfVsf(tw_vload_aligned(a + 96u), tw_vload_aligned(b + 96u));
+/* Fast 128-float copy (512 B = 4 HVX vecs) — avoids libc scalar memcpy in hot TreeWY loops! */
+static inline void tw_copy128_hvx(float * restrict dst, const float * restrict src) {
+    if ((((uintptr_t)dst | (uintptr_t)src) & 127u) == 0u) {
+        tw_vstore_aligned(dst + 0u,  tw_vload_aligned(src + 0u));
+        tw_vstore_aligned(dst + 32u, tw_vload_aligned(src + 32u));
+        tw_vstore_aligned(dst + 64u, tw_vload_aligned(src + 64u));
+        tw_vstore_aligned(dst + 96u, tw_vload_aligned(src + 96u));
+    } else if (((uintptr_t)dst & 127u) == 0u) {
+        tw_vstore_aligned(dst + 0u,  tw_vload_unaligned(src + 0u));
+        tw_vstore_aligned(dst + 32u, tw_vload_unaligned(src + 32u));
+        tw_vstore_aligned(dst + 64u, tw_vload_unaligned(src + 64u));
+        tw_vstore_aligned(dst + 96u, tw_vload_unaligned(src + 96u));
+    } else if (((uintptr_t)src & 127u) == 0u) {
+        tw_vstore_unaligned(dst + 0u,  tw_vload_aligned(src + 0u));
+        tw_vstore_unaligned(dst + 32u, tw_vload_aligned(src + 32u));
+        tw_vstore_unaligned(dst + 64u, tw_vload_aligned(src + 64u));
+        tw_vstore_unaligned(dst + 96u, tw_vload_aligned(src + 96u));
+    } else {
+        tw_vstore_unaligned(dst + 0u,  tw_vload_unaligned(src + 0u));
+        tw_vstore_unaligned(dst + 32u, tw_vload_unaligned(src + 32u));
+        tw_vstore_unaligned(dst + 64u, tw_vload_unaligned(src + 64u));
+        tw_vstore_unaligned(dst + 96u, tw_vload_unaligned(src + 96u));
+    }
+}
+
+/* Exact 0-BIT DIFF HVX 128-float dot-product reduction helper:
+ * a0..a3 stay register-resident across batched dots (0 qf32 across branches/vror!). */
+static inline float tw_dot128_vecs_hvx(HVX_Vector a0, HVX_Vector a1, HVX_Vector a2, HVX_Vector a3,
+                                       const float *b) {
+    const HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(a0, tw_vload_aligned(b + 0u));
+    const HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(a1, tw_vload_aligned(b + 32u));
+    const HVX_Vector p2 = Q6_Vqf32_vmpy_VsfVsf(a2, tw_vload_aligned(b + 64u));
+    const HVX_Vector p3 = Q6_Vqf32_vmpy_VsfVsf(a3, tw_vload_aligned(b + 96u));
     HVX_Vector acc = Q6_Vsf_equals_Vqf32(
         Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(p0, p1),
                                  Q6_Vqf32_vadd_Vqf32Vqf32(p2, p3)));
-    /* Safe IEEE .sf tree reduction: acc is strictly .sf BEFORE every vror! */
     acc = tw_vadd_sf(acc, Q6_V_vror_VR(acc, 64));
     acc = tw_vadd_sf(acc, Q6_V_vror_VR(acc, 32));
     acc = tw_vadd_sf(acc, Q6_V_vror_VR(acc, 16));
@@ -125,13 +149,38 @@ static __attribute__((noinline)) float tw_dot128_aligned(const float *a, const f
     return out;
 }
 
-/* dst[0..127] = scale * src[0..127] (branchless vmemu -> 0 qf32 branch-PHI risks!). */
-static __attribute__((noinline)) void tw_scale_copy128(float *dst, const float *src, float scale) {
+/* Batched 1-to-N 128-float dot products: loads a[0..127] ONCE into 4 HVX regs and computes
+ * dots[m] = <a, b_mat[idxs[m]]> with literal 0-BIT DIFF vs tw_dot128_aligned! */
+static __attribute__((noinline)) void tw_dot128_batch_aligned(
+        const float * restrict a,
+        const float (* restrict b_mat)[Q4_TREEWY_HEAD_DIM],
+        const uint8_t * restrict idxs,
+        float * restrict out_dots,
+        uint32_t cnt) {
+    const HVX_Vector a0 = tw_vload_aligned(a + 0u);
+    const HVX_Vector a1 = tw_vload_aligned(a + 32u);
+    const HVX_Vector a2 = tw_vload_aligned(a + 64u);
+    const HVX_Vector a3 = tw_vload_aligned(a + 96u);
+    for (uint32_t m = 0u; m < cnt; ++m) {
+        out_dots[m] = tw_dot128_vecs_hvx(a0, a1, a2, a3, b_mat[idxs[m]]);
+        __asm__ volatile("" ::: "memory");
+    }
+}
+
+/* dst[0..127] = scale * src[0..127] (inline fast path for 128B-aligned src; 0 qf32 branch PHIs!). */
+static inline void tw_scale_copy128(float * restrict dst, const float * restrict src, float scale) {
     const HVX_Vector vs = tw_vsplat_f32(scale);
-    tw_vstore_aligned(dst + 0u,  tw_vmul_sf(tw_vload_unaligned(src + 0u),  vs));
-    tw_vstore_aligned(dst + 32u, tw_vmul_sf(tw_vload_unaligned(src + 32u), vs));
-    tw_vstore_aligned(dst + 64u, tw_vmul_sf(tw_vload_unaligned(src + 64u), vs));
-    tw_vstore_aligned(dst + 96u, tw_vmul_sf(tw_vload_unaligned(src + 96u), vs));
+    if (((uintptr_t)src & 127u) == 0u) {
+        tw_vstore_aligned(dst + 0u,  tw_vmul_sf(tw_vload_aligned(src + 0u),  vs));
+        tw_vstore_aligned(dst + 32u, tw_vmul_sf(tw_vload_aligned(src + 32u), vs));
+        tw_vstore_aligned(dst + 64u, tw_vmul_sf(tw_vload_aligned(src + 64u), vs));
+        tw_vstore_aligned(dst + 96u, tw_vmul_sf(tw_vload_aligned(src + 96u), vs));
+    } else {
+        tw_vstore_aligned(dst + 0u,  tw_vmul_sf(tw_vload_unaligned(src + 0u),  vs));
+        tw_vstore_aligned(dst + 32u, tw_vmul_sf(tw_vload_unaligned(src + 32u), vs));
+        tw_vstore_aligned(dst + 64u, tw_vmul_sf(tw_vload_unaligned(src + 64u), vs));
+        tw_vstore_aligned(dst + 96u, tw_vmul_sf(tw_vload_unaligned(src + 96u), vs));
+    }
 }
 
 /* Register-resident multi-AXPY: dst[0..127] += sum_{m=0}^{cnt-1} ws[m] * src[idxs[m]][0..127].
@@ -158,6 +207,50 @@ static __attribute__((noinline)) void tw_axpy_multi128_aligned(
     tw_vstore_aligned(dst + 32u, d1);
     tw_vstore_aligned(dst + 64u, d2);
     tw_vstore_aligned(dst + 96u, d3);
+}
+
+/* Fused paired multi-AXPY for Phase 2 W/U triangular solve: shares vsplat(ws[m]) & loop
+ * overhead across BOTH dst_a (w_mat[i]) and dst_b (v_tilde[i]) -> 0-BIT DIFF, 8 HVX acc regs! */
+static __attribute__((noinline)) void tw_axpy_multi128_pair_aligned(
+        float * restrict dst_a,
+        const float (* restrict src_a)[Q4_TREEWY_HEAD_DIM],
+        float * restrict dst_b,
+        const float (* restrict src_b)[Q4_TREEWY_HEAD_DIM],
+        const uint8_t * restrict idxs,
+        const float * restrict ws,
+        uint32_t cnt) {
+    HVX_Vector a0 = tw_vload_aligned(dst_a + 0u);
+    HVX_Vector a1 = tw_vload_aligned(dst_a + 32u);
+    HVX_Vector a2 = tw_vload_aligned(dst_a + 64u);
+    HVX_Vector a3 = tw_vload_aligned(dst_a + 96u);
+    HVX_Vector b0 = tw_vload_aligned(dst_b + 0u);
+    HVX_Vector b1 = tw_vload_aligned(dst_b + 32u);
+    HVX_Vector b2 = tw_vload_aligned(dst_b + 64u);
+    HVX_Vector b3 = tw_vload_aligned(dst_b + 96u);
+    for (uint32_t m = 0u; m < cnt; ++m) {
+        const uint32_t j = (uint32_t)idxs[m];
+        const float *sa = src_a[j];
+        const float *sb = src_b[j];
+        const HVX_Vector vw = tw_vsplat_f32(ws[m]);
+        a0 = tw_vfma_sf(a0, tw_vload_aligned(sa + 0u),  vw);
+        a1 = tw_vfma_sf(a1, tw_vload_aligned(sa + 32u), vw);
+        a2 = tw_vfma_sf(a2, tw_vload_aligned(sa + 64u), vw);
+        a3 = tw_vfma_sf(a3, tw_vload_aligned(sa + 96u), vw);
+        b0 = tw_vfma_sf(b0, tw_vload_aligned(sb + 0u),  vw);
+        b1 = tw_vfma_sf(b1, tw_vload_aligned(sb + 32u), vw);
+        b2 = tw_vfma_sf(b2, tw_vload_aligned(sb + 64u), vw);
+        b3 = tw_vfma_sf(b3, tw_vload_aligned(sb + 96u), vw);
+        __asm__ volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3),
+                              "+v"(b0), "+v"(b1), "+v"(b2), "+v"(b3));
+    }
+    tw_vstore_aligned(dst_a + 0u,  a0);
+    tw_vstore_aligned(dst_a + 32u, a1);
+    tw_vstore_aligned(dst_a + 64u, a2);
+    tw_vstore_aligned(dst_a + 96u, a3);
+    tw_vstore_aligned(dst_b + 0u,  b0);
+    tw_vstore_aligned(dst_b + 32u, b1);
+    tw_vstore_aligned(dst_b + 64u, b2);
+    tw_vstore_aligned(dst_b + 96u, b3);
 }
 
 /* =========================================================================
@@ -1228,11 +1321,11 @@ int q4_treewy_verify_head_f32(const float *S0,
                             : Q4_TREEWY_SCALE_DEFAULT;
 
     /* 1. Compute exact path-wise multiplicative decays in FP64 (zero Inf-Inf NaN
-     *    even when gamma_u == 0.0f or gamma_u == 1.0f!) and gather aligned K/Q. */
+     *    even when gamma_u == 0.0f or gamma_u == 1.0f!) and gather aligned K/Q.
+     *    Skip 2 KiB memset(dec_ij64): only active ancestor entries are ever read! */
     double dec_root64[Q4_TREEWY_MAX_K];
     double dec_ij64[Q4_TREEWY_MAX_K][Q4_TREEWY_MAX_K];
     float b_val[Q4_TREEWY_MAX_K];
-    memset(dec_ij64, 0, sizeof(dec_ij64));
 
     for (uint32_t i = 0u; i < K; ++i) {
         const float gi = treewy_sanitize_decay(g_exp[(size_t)i * gs]);
@@ -1241,27 +1334,31 @@ int q4_treewy_verify_head_f32(const float *S0,
         if (i == 0u) {
             dec_root64[0] = (double)gi;
             dec_ij64[0][0] = 1.0;
+            scratch->dec_ij[0][0] = 1.0f;
         } else {
             const uint32_t p = (uint32_t)topo->parent[i];
-            dec_root64[i] = dec_root64[p] * (double)gi;
+            const double gd = (double)gi;
+            dec_root64[i] = dec_root64[p] * gd;
             const uint16_t pm = topo->anc_mask[p];
             for (uint32_t j = 0u; j < i; ++j) {
                 if ((pm & (uint16_t)(1u << j)) != 0u) {
-                    dec_ij64[i][j] = dec_ij64[p][j] * (double)gi;
+                    const double dij = dec_ij64[p][j] * gd;
+                    dec_ij64[i][j] = dij;
+                    scratch->dec_ij[i][j] = (float)dij;
+                } else {
+                    scratch->dec_ij[i][j] = 0.0f;
                 }
             }
             dec_ij64[i][i] = 1.0;
+            scratch->dec_ij[i][i] = 1.0f;
         }
-
         scratch->dec_root[i] = (float)dec_root64[i];
-        for (uint32_t j = 0u; j <= i; ++j) {
-            scratch->dec_ij[i][j] = (float)dec_ij64[i][j];
-        }
-        for (uint32_t j = i + 1u; j < K; ++j) {
-            scratch->dec_ij[i][j] = 0.0f;
-        }
 
+#if Q4_TREEWY_USE_HVX
+        tw_copy128_hvx(scratch->k_buf[i], k + (size_t)i * ks);
+#else
         memcpy(scratch->k_buf[i], k + (size_t)i * ks, Q4_TREEWY_HEAD_DIM * sizeof(float));
+#endif
         if (o_out && q) {
             tw_scale_copy128(scratch->q_scaled[i], q + (size_t)i * qs, scratch->dec_root[i] * scale);
         }
@@ -1278,27 +1375,34 @@ int q4_treewy_verify_head_f32(const float *S0,
 
         const uint16_t strict_anc = (uint16_t)(topo->anc_mask[i] & (uint16_t)(~(1u << i)));
 #if Q4_TREEWY_USE_HVX
-        uint8_t nz_idx[Q4_TREEWY_MAX_K];
-        float   nz_w[Q4_TREEWY_MAX_K];
-        uint32_t nz_cnt = 0u;
+        uint8_t anc_idx[Q4_TREEWY_MAX_K];
+        uint32_t anc_cnt = 0u;
         for (uint32_t j = 0u; j < i; ++j) {
-            if ((strict_anc & (uint16_t)(1u << j)) == 0u) {
-                scratch->a_mat[i][j] = 0.0f;
-                continue;
+            if ((strict_anc & (uint16_t)(1u << j)) != 0u) {
+                anc_idx[anc_cnt++] = (uint8_t)j;
             }
-            const float kk = tw_dot128_aligned(scratch->k_buf[i], scratch->k_buf[j]);
-            const float aij = bi * scratch->dec_ij[i][j] * kk;
-            scratch->a_mat[i][j] = aij;
-            if (aij != 0.0f) {
-                nz_idx[nz_cnt] = (uint8_t)j;
-                nz_w[nz_cnt] = -aij;
-                nz_cnt++;
-            }
-            tri_fmas++;
         }
-        if (nz_cnt > 0u) {
-            tw_axpy_multi128_aligned(scratch->w_mat[i], scratch->w_mat, nz_idx, nz_w, nz_cnt);
-            tw_axpy_multi128_aligned(scratch->v_tilde[i], scratch->v_tilde, nz_idx, nz_w, nz_cnt);
+        if (anc_cnt > 0u) {
+            float kk_dots[Q4_TREEWY_MAX_K];
+            uint8_t nz_idx[Q4_TREEWY_MAX_K];
+            float   nz_w[Q4_TREEWY_MAX_K];
+            uint32_t nz_cnt = 0u;
+            tw_dot128_batch_aligned(scratch->k_buf[i], scratch->k_buf, anc_idx, kk_dots, anc_cnt);
+            for (uint32_t m = 0u; m < anc_cnt; ++m) {
+                const uint32_t j = (uint32_t)anc_idx[m];
+                const float aij = bi * scratch->dec_ij[i][j] * kk_dots[m];
+                if (aij != 0.0f) {
+                    nz_idx[nz_cnt] = (uint8_t)j;
+                    nz_w[nz_cnt] = -aij;
+                    nz_cnt++;
+                }
+            }
+            tri_fmas += anc_cnt;
+            if (nz_cnt > 0u) {
+                tw_axpy_multi128_pair_aligned(scratch->w_mat[i], scratch->w_mat,
+                                              scratch->v_tilde[i], scratch->v_tilde,
+                                              nz_idx, nz_w, nz_cnt);
+            }
         }
 #else
         for (uint32_t j = 0u; j < i; ++j) {
@@ -1315,10 +1419,10 @@ int q4_treewy_verify_head_f32(const float *S0,
             }
             tri_fmas++;
         }
-#endif
         for (uint32_t j = i; j < K; ++j) {
             scratch->a_mat[i][j] = 0.0f;
         }
+#endif
     }
 
     /* 3. Single-read, zero-write sweep over S_0 (64 KiB read ONCE, 0 writes!):
@@ -1391,32 +1495,44 @@ int q4_treewy_verify_head_f32(const float *S0,
     /* 4. Exact tree-masked intra-tree attention output (0 reads of S_0!):
      *      o_out[i] = o_buf[i] + sum_{j <=_T i} (dec[i][j] * <q_i, k_j> * scale) * V_tilde[j] */
     if (compute_o) {
-        /* Re-use q_scaled to hold contiguous 128B-aligned raw q[i] for HVX dot products */
         for (uint32_t i = 0u; i < K; ++i) {
-            memcpy(scratch->q_scaled[i], q + (size_t)i * qs, Q4_TREEWY_HEAD_DIM * sizeof(float));
+            const float *qi_src = q + (size_t)i * qs;
             const uint16_t mask_i = topo->anc_mask[i];
 #if Q4_TREEWY_USE_HVX
-            uint8_t nz_idx[Q4_TREEWY_MAX_K];
-            float   nz_w[Q4_TREEWY_MAX_K];
-            uint32_t nz_cnt = 0u;
+            const float *qi_al = qi_src;
+            if (((uintptr_t)qi_src & 127u) != 0u) {
+                tw_copy128_hvx(scratch->q_scaled[i], qi_src);
+                qi_al = scratch->q_scaled[i];
+            }
+            uint8_t anc_idx[Q4_TREEWY_MAX_K];
+            uint32_t anc_cnt = 0u;
             for (uint32_t j = 0u; j <= i; ++j) {
-                if ((mask_i & (uint16_t)(1u << j)) == 0u) {
-                    scratch->qk_w[i][j] = 0.0f;
-                    continue;
-                }
-                const float qk = tw_dot128_aligned(scratch->q_scaled[i], scratch->k_buf[j]);
-                const float w = scratch->dec_ij[i][j] * qk * scale;
-                scratch->qk_w[i][j] = w;
-                if (w != 0.0f) {
-                    nz_idx[nz_cnt] = (uint8_t)j;
-                    nz_w[nz_cnt] = w;
-                    nz_cnt++;
+                if ((mask_i & (uint16_t)(1u << j)) != 0u) {
+                    anc_idx[anc_cnt++] = (uint8_t)j;
                 }
             }
-            if (nz_cnt > 0u) {
-                tw_axpy_multi128_aligned(scratch->o_buf[i], scratch->v_tilde, nz_idx, nz_w, nz_cnt);
+            if (anc_cnt > 0u) {
+                float qk_dots[Q4_TREEWY_MAX_K];
+                uint8_t nz_idx[Q4_TREEWY_MAX_K];
+                float   nz_w[Q4_TREEWY_MAX_K];
+                uint32_t nz_cnt = 0u;
+                tw_dot128_batch_aligned(qi_al, scratch->k_buf, anc_idx, qk_dots, anc_cnt);
+                for (uint32_t m = 0u; m < anc_cnt; ++m) {
+                    const uint32_t j = (uint32_t)anc_idx[m];
+                    const float w = scratch->dec_ij[i][j] * qk_dots[m] * scale;
+                    if (w != 0.0f) {
+                        nz_idx[nz_cnt] = (uint8_t)j;
+                        nz_w[nz_cnt] = w;
+                        nz_cnt++;
+                    }
+                }
+                if (nz_cnt > 0u) {
+                    tw_axpy_multi128_aligned(scratch->o_buf[i], scratch->v_tilde, nz_idx, nz_w, nz_cnt);
+                }
             }
+            tw_copy128_hvx(o_out + (size_t)i * os, scratch->o_buf[i]);
 #else
+            memcpy(scratch->q_scaled[i], qi_src, Q4_TREEWY_HEAD_DIM * sizeof(float));
             for (uint32_t j = 0u; j <= i; ++j) {
                 if ((mask_i & (uint16_t)(1u << j)) == 0u) {
                     scratch->qk_w[i][j] = 0.0f;
@@ -1429,13 +1545,19 @@ int q4_treewy_verify_head_f32(const float *S0,
                     tw_axpy128_aligned(scratch->o_buf[i], scratch->v_tilde[j], w);
                 }
             }
-#endif
             memcpy(o_out + (size_t)i * os, scratch->o_buf[i], Q4_TREEWY_HEAD_DIM * sizeof(float));
+#endif
         }
     }
 
     if (v_tilde_out && v_tilde_out != &scratch->v_tilde[0][0]) {
+#if Q4_TREEWY_USE_HVX
+        for (uint32_t i = 0u; i < K; ++i) {
+            tw_copy128_hvx(v_tilde_out + (size_t)i * Q4_TREEWY_HEAD_DIM, scratch->v_tilde[i]);
+        }
+#else
         memcpy(v_tilde_out, scratch->v_tilde, (size_t)K * Q4_TREEWY_HEAD_DIM * sizeof(float));
+#endif
     }
 
     if (out_stats) {
