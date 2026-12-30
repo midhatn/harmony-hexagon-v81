@@ -4429,8 +4429,9 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
     }
 
-    /* #643 + W2-3: L0 system+tools boundary anchor & Sacred Quran verbatim latch */
+    /* #643 + W2-3 + W3-1: L0 system+tools boundary anchor & Sacred Quran verbatim 0-ULP latch */
     const bool is_sacred_quran = http_chat_req_is_sacred_quran(&req);
+    q4_engine_set_strict_quran_mode(srv->eng, is_sacred_quran);
     {
         uint32_t n_lead_sys = 0u;
         for (size_t i = 0u; i < req.n_msgs; i++) {

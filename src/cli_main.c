@@ -108,6 +108,7 @@ static void print_usage(const char *prog) {
         "  --port <port>               Bind port (default: 8080)\n"
         "  --api-key <key>             Opt-in Bearer API key for /v1/* endpoints (default: open; env HARMONY_API_KEY)\n"
         "  --strict-fastpath           Fail non-zero on unexpected NPU/NEON slow-path fallback (env HARMONY_STRICT_FASTPATH=1)\n"
+        "  --strict                    Force strict 0-ULP Sacred Quran mode (FP32 R_all + bypass EVICT/trec; alias: --strict-quran; env HARMONY_STRICT_QURAN=1)\n"
         "  --v8-reflex-fastpath        Opt-in Harmony V8 Tier-0 bilingual reflex bypass (<1 ms, 0 NPU; def: off)\n"
         "  --auto-effort               Opt-in Harmony V8 bilingual fail-upward auto reasoning_effort (def: off)\n"
         "  --v8-noise-gate             Opt-in Harmony V8 Regime-3 prefill ambient noise filter (def: off)\n"
@@ -698,8 +699,19 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
         cli_stream_ctx_t sc;
         memset(&sc, 0, sizeof(sc));
         sc.use_color = color;
+        const bool turn_sacred_quran =
+            q4_pda_text_is_sacred_quran(line, strlen(line)) ||
+            (sys_prompt && sys_prompt[0] &&
+             q4_pda_text_is_sacred_quran(sys_prompt, strlen(sys_prompt)));
+        const bool prev_strict_q = q4_engine_get_strict_quran_mode(eng);
+        if (turn_sacred_quran && !prev_strict_q) {
+            q4_engine_set_strict_quran_mode(eng, true);
+        }
         q4_turn_timings_t tm;
         q4_finish_reason_t ifr = q4_generate(eng, pids, (uint32_t)np, gp, cli_tok_cb, &sc, NULL, NULL, &tm);
+        if (turn_sacred_quran && !prev_strict_q) {
+            q4_engine_set_strict_quran_mode(eng, false);
+        }
         free(pids);
         if (sc.last_kind == 1) fputs(color ? "\n</think>\033[0m" : "\n</think>", stdout);
         fputc('\n', stdout);
@@ -1057,6 +1069,7 @@ int main(int argc, char **argv) {
     uint16_t port = 8080;
     const char *api_key = NULL;
     bool strict_fastpath = false;
+    bool strict_quran_cli = false;
     bool v8_reflex_explicit = false, v8_reflex_val = false;
     bool v8_auto_effort_explicit = false, v8_auto_effort_val = false;
     bool v8_noise_gate_explicit = false, v8_noise_gate_val = false;
@@ -1100,6 +1113,13 @@ int main(int argc, char **argv) {
         }
         if (q4_perf_strict_from_env()) {
             strict_fastpath = true;
+        }
+        const char *env_strict_q = getenv("HARMONY_STRICT_QURAN");
+        if (env_strict_q && (strcmp(env_strict_q, "1") == 0 ||
+                             strcasecmp(env_strict_q, "true") == 0 ||
+                             strcasecmp(env_strict_q, "on") == 0 ||
+                             strcasecmp(env_strict_q, "yes") == 0)) {
+            strict_quran_cli = true;
         }
         const char *env_lru_mb = getenv("HARMONY_ENGRAM_LRU_MB");
         if (env_lru_mb && env_lru_mb[0]) {
@@ -1665,6 +1685,7 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "--api-key") == 0) { NEED_ARG(); api_key = argv[++i]; }
         else if (strcmp(a, "--strict-fastpath") == 0) { strict_fastpath = true; }
+        else if (strcmp(a, "--strict") == 0 || strcmp(a, "--strict-quran") == 0) { strict_quran_cli = true; }
         else if (strcmp(a, "--v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = true; }
         else if (strcmp(a, "--no-v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = false; }
         else if (strcmp(a, "--auto-effort") == 0) { v8_auto_effort_explicit = true; v8_auto_effort_val = true; }
@@ -1968,6 +1989,9 @@ int main(int argc, char **argv) {
     bool frspec_dropped = false;
     q4_safefit_retry_plan_t sf_plan;
     q4_engine_t *eng = q4_engine_open_with_safefit_retry(&ecfg, &frspec_dropped, &sf_plan);
+    if (eng && strict_quran_cli) {
+        q4_engine_set_strict_quran_mode(eng, true);
+    }
     if (eng && sf_plan.attempted && sf_plan.succeeded) {
         fprintf(stderr,
                 "[q4-npu] info: one-shot safe-fit retry recovered startup "
@@ -2599,6 +2623,11 @@ int main(int argc, char **argv) {
                 sc.tool_det = det;
             }
 
+            const bool prompt_sacred_quran =
+                strict_quran_cli ||
+                (prompt && prompt[0] && q4_pda_text_is_sacred_quran(prompt, strlen(prompt))) ||
+                (sys_prompt && sys_prompt[0] && q4_pda_text_is_sacred_quran(sys_prompt, strlen(sys_prompt)));
+            q4_engine_set_strict_quran_mode(eng, prompt_sacred_quran);
             q4_turn_timings_t tm;
             q4_finish_reason_t pfr = q4_generate(eng, pids, (uint32_t)np, &run_gp, cli_tok_cb, &sc, NULL, NULL, &tm);
             if (det) {

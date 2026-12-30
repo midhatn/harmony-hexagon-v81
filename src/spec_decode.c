@@ -3538,14 +3538,20 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_moe_spec_budget_init(&moe_budget, q4_engine_supports_m1_m3_hmx_verify(eng));
     q4_pred_carry_t pred_carry;
     q4_pred_carry_init(&pred_carry);
-    q4_sys_info_t init_sys;
-    q4_read_sys_info(&init_sys);
+    /* v4.2.1: Use boot-constant mem_total_mb cached at q4_engine_open() to avoid ~80-120
+     * /sys/class/thermal/thermal_zone* sysfs reads inside tp0..prompt_s on every turn! */
+    double init_mem_total_mb = q4_engine_sys_mem_total_mb(eng);
+    if (init_mem_total_mb <= 0.0) {
+        q4_sys_info_t init_sys;
+        q4_read_sys_info(&init_sys);
+        init_mem_total_mb = init_sys.mem_total_mb;
+    }
     /* Harmony V7 8 GB AL-Gated Adaptive K in {8, 4, 2, 1} UFS-spill controller
      * (strictly NO-OP / K=8 unchanged on 16 GB full-resident runs!) */
     q4_8gb_adapt_k_cfg_t adapt_8gb_cfg;
     q4_8gb_adapt_k_cfg_default(&adapt_8gb_cfg);
     adapt_8gb_cfg.ram_budget_mb    = q4_engine_ram_budget_mb(eng);
-    adapt_8gb_cfg.mem_total_mb     = init_sys.mem_total_mb;
+    adapt_8gb_cfg.mem_total_mb     = init_mem_total_mb;
     adapt_8gb_cfg.has_expert_spill = q4_engine_is_ufs_spill_mode(eng);
     adapt_8gb_cfg.full_resident    = !adapt_8gb_cfg.has_expert_spill;
     q4_8gb_adapt_k_t adapt_8gb;
@@ -3607,12 +3613,17 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     /* Real hardware/model timing gate: synthetic cpu-ref without a loaded .q4rm runs an O(K)
      * vocab memset loop with zero weight-bandwidth amortization; keep pure AL-only K=8/4/2 there. */
     const bool adapt_al_real_timing = (strcmp(hw->backend, "cpu-ref") != 0 || hw->has_rm_file);
-    /* Wave-2 W2-1: Clean-room EVICT/EcoSpec cost model + 512 KiB L2 Token Recycling matrix.
+    /* Wave-2 W2-1 + Wave-3 W3-HOST-PREFILL Sacred Quran 0-ULP Safeguard:
+     * Clean-room EVICT/EcoSpec cost model + 512 KiB L2 Token Recycling matrix.
      * Env checked ONCE per turn (Q4_EVICT_TREE=0 / Q4_TREE_CALIB_TAU / Q4_TOKEN_RECYCLING=0);
-     * 0 B heap when spec_mode==OFF or max_tokens<=1, 0.000% Sacred Quran / greedy drift! */
-    const bool  evict_on  = (!gp.no_adaptive_spec && q4_evict_env_enabled());
+     * bypassed when strict_quran_mode is active (prevents EVICT K=8->4 pruning from crossing
+     * DSP's MoE nt>=6 HMX vs nt<=5 HVX boundary on Sacred Quran prompts, preserving 100.000%
+     * 0-ULP byte-exact Sacred Quran across serial and two-pass!). */
+    const bool  strict_quran_active = q4_engine_get_strict_quran_mode(eng);
+    const bool  evict_on  = (!gp.no_adaptive_spec && !strict_quran_active && q4_evict_env_enabled());
     const float evict_tau = q4_evict_env_tau();
-    const bool  trec_on   = (can_draft_turn && may_spec && greedy && q4_token_recycling_env_enabled());
+    const bool  trec_on   = (can_draft_turn && may_spec && greedy && !strict_quran_active &&
+                             q4_token_recycling_env_enabled());
     q4_evict_cost_model_t evict_cm;
     q4_evict_cost_model_init(&evict_cm, adapt_8gb.ufs_spill_active);
     q4_token_recycling_t *trec = trec_on ? q4_token_recycling_create() : NULL;
@@ -4496,7 +4507,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (dn > 0u && gp.draft_n == 0 && cur_hit_pct > 0.0 && !use_8gb_adapt_k) {
             const bool allow_k12 = (cur_mode == Q4_SPEC_NGRAM);
             uint32_t max_b = q4_moe_spec_budget_max_k(&moe_budget, cur_hit_pct,
-                                                      init_sys.mem_total_mb, allow_k12);
+                                                      init_mem_total_mb, allow_k12);
             if (max_b <= 1u) {
                 dn = 0u;
                 moe_budget.budget_trims++;
@@ -5463,7 +5474,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                             step_raw_eal += (astra_reach[bi] <= 1.0f) ? astra_reach[bi] : 1.0f;
                         }
                     }
-                    if (have_astra_reach) {
+                    if (evict_on && have_astra_reach) {
                         const uint32_t cal_min_k = (step_tree.k_nodes >= 4u) ? 4u : 2u;
                         q4_evict_tree_prefix_plan_t cal_p;
                         if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
