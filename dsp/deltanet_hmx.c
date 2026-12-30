@@ -65,8 +65,26 @@ extern int q4_treewy_verify_head_f32(const float *S0, const q4_treewy_topo_t *to
                                      float out_scale, float *o_out, uint32_t o_stride,
                                      float *v_tilde_out, q4_treewy_scratch_t *scratch,
                                      q4_treewy_stats_t *out_stats) __attribute__((weak));
+extern int q4_treewy_commit_path_f32(float *S, const q4_treewy_topo_t *topo,
+                                     const uint8_t *accept_path, uint32_t accept_len,
+                                     const float *k, uint32_t k_stride,
+                                     const float *g_exp, uint32_t g_stride,
+                                     const float *v_tilde,
+                                     q4_treewy_stats_t *out_stats) __attribute__((weak));
 #else
 #define DN_TREEWY_STRONG_LINK 1
+#endif
+
+/* v4.2.1 W3-GDN-B8 Tier 2: Opt-in TreeWY rank-L commit using zero-RAM head-major
+ * v_tilde reuse in ctx->shadow.gdn_kv_norm.
+ * Default OFF (0) for 100.000% 0-ULP bit-exactness across all decode/Sacred Quran/NDGuard
+ * workloads (ABBA #14D proved 99.94% of SM8850 speedup comes from 0-BIT DIFF Tier 1A+1B+1C!).
+ * Opt-in via -DQ4_GDN_TREEWY_COMMIT_DEFAULT=1 + runtime disable Q4_ACCEL_NO_TREEWY_COMMIT (1u<<27). */
+#ifndef Q4_GDN_TREEWY_COMMIT_DEFAULT
+#define Q4_GDN_TREEWY_COMMIT_DEFAULT 0
+#endif
+#ifndef Q4_ACCEL_NO_TREEWY_COMMIT
+#define Q4_ACCEL_NO_TREEWY_COMMIT (1u << 27)
 #endif
 
 static inline int dn_treewy_is_linked(void) {
@@ -80,6 +98,34 @@ static inline int dn_treewy_is_linked(void) {
                                   float *, q4_treewy_scratch_t *, q4_treewy_stats_t *);
     tw_verify_fn_t fn_v = q4_treewy_verify_head_f32;
     return (fn_v != NULL) ? 1 : 0;
+#endif
+}
+
+#if Q4_GDN_TREEWY_COMMIT_DEFAULT
+static inline int dn_treewy_commit_is_linked(void) {
+#if DN_TREEWY_STRONG_LINK
+    return 1;
+#else
+    typedef int (*tw_cmt_fn_t)(float *, const q4_treewy_topo_t *,
+                               const uint8_t *, uint32_t,
+                               const float *, uint32_t,
+                               const float *, uint32_t,
+                               const float *, q4_treewy_stats_t *);
+    tw_cmt_fn_t fn_c = q4_treewy_commit_path_f32;
+    return (fn_c != NULL) ? 1 : 0;
+#endif
+}
+#endif
+
+static inline int dn_treewy_commit_enabled(const q4_engine_ctx_t *ctx) {
+#if Q4_GDN_TREEWY_COMMIT_DEFAULT
+    return (ctx != NULL &&
+            (ctx->moe_accel_mask & Q4_ACCEL_NO_TREEWY_COMMIT) == 0u &&
+            dn_treewy_is_linked() &&
+            dn_treewy_commit_is_linked()) ? 1 : 0;
+#else
+    (void)ctx;
+    return 0;
 #endif
 }
 
@@ -129,6 +175,148 @@ static int dn_treewy_verify_head_safe(const float *S0, const q4_treewy_topo_t *t
                        o_out, o_stride, v_tilde_out, scratch, out_stats)
                 : Q4_TREEWY_ERR_INVALID_ARG;
 #endif
+}
+
+static int dn_treewy_commit_path_safe(float *S, const q4_treewy_topo_t *topo,
+                                      const uint8_t *accept_path, uint32_t accept_len,
+                                      const float *k, uint32_t k_stride,
+                                      const float *g_exp, uint32_t g_stride,
+                                      const float *v_tilde,
+                                      q4_treewy_stats_t *out_stats) {
+#if DN_TREEWY_STRONG_LINK
+    return q4_treewy_commit_path_f32(S, topo, accept_path, accept_len,
+                                     k, k_stride, g_exp, g_stride, v_tilde, out_stats);
+#else
+    typedef int (*tw_cmt_fn_t)(float *, const q4_treewy_topo_t *,
+                               const uint8_t *, uint32_t,
+                               const float *, uint32_t,
+                               const float *, uint32_t,
+                               const float *, q4_treewy_stats_t *);
+    tw_cmt_fn_t fn_c = q4_treewy_commit_path_f32;
+    return fn_c ? fn_c(S, topo, accept_path, accept_len,
+                       k, k_stride, g_exp, g_stride, v_tilde, out_stats)
+                : Q4_TREEWY_ERR_INVALID_ARG;
+#endif
+}
+
+/* Zero-ABI per-context TreeWY v_tilde sideband registry (4 slots, atomic spinlock):
+ * tracks which GDN layers wrote head-major v_tilde[32][max_k][128] + k_norm[max_k][2048]
+ * into ctx->shadow.gdn_kv_norm so q4_deltanet_commit_ex uses 3.21x-3.86x TreeWY rank-L commit! */
+typedef struct {
+    q4_engine_ctx_t       *ctx;
+    const q4_state_desc_t *state;
+    const float           *kv_norm_ptr;
+    uint32_t               vtilde_mask;
+    uint32_t               max_k;
+    q4_treewy_topo_t       topo;
+    uint8_t                active;
+} dn_tw_cmt_entry_t;
+
+static dn_tw_cmt_entry_t g_dn_tw_cmt[4];
+static uint32_t          g_dn_tw_cmt_lock = 0u;
+static uint32_t          g_dn_tw_cmt_cnt  = 0u;
+
+static inline void dn_tw_cmt_lock(void) {
+    while (__atomic_exchange_n(&g_dn_tw_cmt_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#ifdef __hexagon__
+        __asm__ volatile("pause(#4)" ::: "memory");
+#endif
+    }
+}
+
+static inline void dn_tw_cmt_unlock(void) {
+    __atomic_store_n(&g_dn_tw_cmt_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static inline void dn_tw_cmt_refresh_cnt_locked(void) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (g_dn_tw_cmt[i].active && g_dn_tw_cmt[i].vtilde_mask != 0u) n++;
+    }
+    __atomic_store_n(&g_dn_tw_cmt_cnt, n, __ATOMIC_RELEASE);
+}
+
+static void dn_tw_cmt_note_layer(q4_engine_ctx_t *ctx, uint32_t gbit,
+                                 const q4_treewy_topo_t *topo, uint32_t max_k) {
+    if (!ctx || !ctx->state || !ctx->shadow.gdn_kv_norm || !topo || gbit == 0u) return;
+    dn_tw_cmt_lock();
+    dn_tw_cmt_entry_t *slot = NULL;
+    dn_tw_cmt_entry_t *free_slot = NULL;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (g_dn_tw_cmt[i].active && g_dn_tw_cmt[i].ctx == ctx) {
+            slot = &g_dn_tw_cmt[i];
+            break;
+        }
+        if (!g_dn_tw_cmt[i].active && !free_slot) free_slot = &g_dn_tw_cmt[i];
+    }
+    if (!slot) slot = free_slot ? free_slot : &g_dn_tw_cmt[0];
+    const int same_buf = (slot->active && slot->ctx == ctx &&
+                          slot->state == ctx->state &&
+                          slot->kv_norm_ptr == ctx->shadow.gdn_kv_norm &&
+                          slot->max_k == max_k &&
+                          memcmp(&slot->topo, topo, sizeof(*topo)) == 0);
+    if (!same_buf) {
+        memset(slot, 0, sizeof(*slot));
+        slot->ctx         = ctx;
+        slot->state       = ctx->state;
+        slot->kv_norm_ptr = ctx->shadow.gdn_kv_norm;
+        slot->max_k       = max_k;
+        slot->topo        = *topo;
+        slot->active      = 1u;
+    }
+    slot->vtilde_mask |= (gbit & Q4_GDN_LAYER_MASK_ALL);
+    dn_tw_cmt_refresh_cnt_locked();
+    dn_tw_cmt_unlock();
+}
+
+static void dn_tw_cmt_clear_layer(const q4_engine_ctx_t *ctx, uint32_t gbit) {
+    if (!ctx || gbit == 0u ||
+        __atomic_load_n(&g_dn_tw_cmt_cnt, __ATOMIC_ACQUIRE) == 0u) return;
+    dn_tw_cmt_lock();
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (g_dn_tw_cmt[i].active && g_dn_tw_cmt[i].ctx == ctx) {
+            g_dn_tw_cmt[i].vtilde_mask &= ~gbit;
+            if (g_dn_tw_cmt[i].vtilde_mask == 0u) g_dn_tw_cmt[i].active = 0u;
+            break;
+        }
+    }
+    dn_tw_cmt_refresh_cnt_locked();
+    dn_tw_cmt_unlock();
+}
+
+static void dn_tw_cmt_drop_for_state(const q4_state_desc_t *st) {
+    if (!st || __atomic_load_n(&g_dn_tw_cmt_cnt, __ATOMIC_ACQUIRE) == 0u) return;
+    dn_tw_cmt_lock();
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (g_dn_tw_cmt[i].active && g_dn_tw_cmt[i].state == st) {
+            memset(&g_dn_tw_cmt[i], 0, sizeof(g_dn_tw_cmt[i]));
+        }
+    }
+    dn_tw_cmt_refresh_cnt_locked();
+    dn_tw_cmt_unlock();
+}
+
+static uint32_t dn_tw_cmt_take_all(const q4_engine_ctx_t *ctx, q4_treewy_topo_t *topo_out) {
+    if (!ctx || !ctx->state || !ctx->shadow.gdn_kv_norm || !topo_out ||
+        __atomic_load_n(&g_dn_tw_cmt_cnt, __ATOMIC_ACQUIRE) == 0u) return 0u;
+    uint32_t mask = 0u;
+    dn_tw_cmt_lock();
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        dn_tw_cmt_entry_t *e = &g_dn_tw_cmt[i];
+        if (e->active && e->ctx == ctx) {
+            if (e->state == ctx->state &&
+                e->kv_norm_ptr == ctx->shadow.gdn_kv_norm &&
+                e->max_k == ctx->shadow.max_k) {
+                mask = e->vtilde_mask & Q4_GDN_LAYER_MASK_ALL;
+                *topo_out = e->topo;
+            }
+            memset(e, 0, sizeof(*e));
+            break;
+        }
+    }
+    dn_tw_cmt_refresh_cnt_locked();
+    dn_tw_cmt_unlock();
+    return mask;
 }
 
 static void *dn_alloc_aligned_128(size_t bytes) {
@@ -184,7 +372,10 @@ static inline float dn_softplus(float x) {
  *   - C11 atomic spinlock keeps host TSan / multi-context access race-free.
  * ========================================================================= */
 static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
-                                  uint32_t n_keep, const uint8_t *win_path);
+                                  uint32_t n_keep, const uint8_t *win_path,
+                                  int do_conv_commit, uint32_t tw_vtilde_mask,
+                                  const q4_treewy_topo_t *tw_topo,
+                                  const uint8_t *accept_path);
 
 typedef struct {
     const float *kv_norm;
@@ -369,7 +560,8 @@ static int dn_defer_flush_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask) {
         ctx->shadow.gdn_gb == snap.gb &&
         ctx->shadow.max_k == snap.max_k) {
         return dn_commit_eager_layers(ctx, todo, snap.n_keep,
-                                      snap.has_win_path ? snap.win_path : NULL);
+                                      snap.has_win_path ? snap.win_path : NULL,
+                                      0, 0u, NULL, NULL);
     }
     return Q4_OK;
 }
@@ -577,6 +769,7 @@ int q4_deltanet_state_save(const q4_state_desc_t *st, void *ckpt_dst) {
 int q4_deltanet_state_restore(q4_state_desc_t *st, const void *ckpt_src) {
     if (!st || !ckpt_src) return Q4_ERR_INVALID_ARG;
     dn_defer_drop_for_state(st);
+    dn_tw_cmt_drop_for_state(st);
     const uint8_t *src = (const uint8_t *)ckpt_src;
     size_t ssm_b  = q4_gdn_ssm_bytes(st);
     size_t conv_b = q4_gdn_conv_bytes();
@@ -884,14 +1077,47 @@ static void dn_commit_conv_hist_path(float *chist, const float *qkv,
     if (n_keep >= 3u) {
         const uint32_t off = n_keep - 3u;
         for (uint32_t i = 0u; i < 3u; i++) {
-            memcpy(chist + (size_t)i * C, qkv + (size_t)win_path[off + i] * C, C * sizeof(float));
+            float *dst       = chist + (size_t)i * C;
+            const float *src = qkv + (size_t)win_path[off + i] * C;
+#ifdef __hexagon__
+            if ((((uintptr_t)dst | (uintptr_t)src) & 127u) == 0u) {
+                q4_hvx_copy_vecs_v81(dst, src, (C * (uint32_t)sizeof(float)) >> 7);
+                continue;
+            }
+#endif
+            memcpy(dst, src, C * sizeof(float));
         }
     } else {
         const uint32_t keep = 3u - n_keep;
         memmove(chist, chist + (size_t)n_keep * C, (size_t)keep * C * sizeof(float));
         for (uint32_t i = 0u; i < n_keep; i++) {
-            memcpy(chist + (size_t)(keep + i) * C, qkv + (size_t)win_path[i] * C, C * sizeof(float));
+            float *dst       = chist + (size_t)(keep + i) * C;
+            const float *src = qkv + (size_t)win_path[i] * C;
+#ifdef __hexagon__
+            if ((((uintptr_t)dst | (uintptr_t)src) & 127u) == 0u) {
+                q4_hvx_copy_vecs_v81(dst, src, (C * (uint32_t)sizeof(float)) >> 7);
+                continue;
+            }
+#endif
+            memcpy(dst, src, C * sizeof(float));
         }
+    }
+}
+
+typedef struct {
+    float         *conv_base;
+    const float   *qkv_base;
+    uint32_t       max_k;
+    uint32_t       n_keep;
+    const uint8_t *win_path;
+} dn_commit_conv_job_t;
+
+static void dn_commit_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const dn_commit_conv_job_t *j = (const dn_commit_conv_job_t *)arg;
+    for (uint32_t gslot = wid; gslot < Q4_GDN_LAYERS; gslot += nw) {
+        float *chist     = j->conv_base + (size_t)gslot * 3u * Q4_GDN_QKV_DIM;
+        const float *qkv = j->qkv_base  + (size_t)gslot * j->max_k * 8192u;
+        dn_commit_conv_hist_path(chist, qkv, j->n_keep, j->win_path);
     }
 }
 
@@ -922,7 +1148,10 @@ typedef struct {
     uint8_t                *tw_scratch_pool;/* [tw_scratch_slots, tw_scratch_stride] 128B-aligned */
     uint32_t                tw_scratch_stride;
     uint32_t                tw_scratch_slots;
+    float                  *tw_vtilde_base; /* [32, tw_vtilde_max_k, 128] head-major v_tilde dst or NULL */
+    uint32_t                tw_vtilde_max_k;
     int32_t                 tw_err;
+    uint32_t                tw_any_fallback;
     uint32_t                bf16_written_mask;
     uint32_t                f16_overflow;
 } dn_rec_job_t;
@@ -1333,7 +1562,44 @@ static __attribute__((noinline)) int dn_head_verify_topo_seq_fallback_f32(
  *      triangular solve overflow).
  *   5. On ANY check failure (or use_ref != 0), fails closed cleanly to exact sequential
  *      deltanet_hmx (`dn_head_verify_topo_seq_fallback_f32`) with S0 100% untouched. */
-static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
+#ifdef __hexagon__
+/* Exact IEEE-754 branchless HVX finite check over K x 128 floats (4 vecs/row -> ~60x faster
+ * than scalar loop; noinline keeps <= 6 HVX regs live -> 0 inner-loop stack spills!). */
+static __attribute__((noinline)) int dn_hvx_rows_finite_128(const float *base, size_t stride, uint32_t K) {
+    const HVX_Vector vmask = Q6_V_vsplat_R(0x7F800000);
+    HVX_VectorPred q_bad = Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), Q6_V_vzero());
+    const int aligned = ((((uintptr_t)base | (stride * sizeof(float))) & 127u) == 0u) ? 1 : 0;
+    for (uint32_t t = 0u; t < K; ++t) {
+        const float *p = base + (size_t)t * stride;
+        HVX_Vector v0, v1, v2, v3;
+        if (aligned) {
+            v0 = *(const HVX_Vector *)(p + 0u);
+            v1 = *(const HVX_Vector *)(p + 32u);
+            v2 = *(const HVX_Vector *)(p + 64u);
+            v3 = *(const HVX_Vector *)(p + 96u);
+        } else {
+            v0 = *(const HVX_UVector *)(p + 0u);
+            v1 = *(const HVX_UVector *)(p + 32u);
+            v2 = *(const HVX_UVector *)(p + 64u);
+            v3 = *(const HVX_UVector *)(p + 96u);
+        }
+        HVX_VectorPred q0 = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v0, vmask), vmask);
+        HVX_VectorPred q1 = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v1, vmask), vmask);
+        HVX_VectorPred q2 = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v2, vmask), vmask);
+        HVX_VectorPred q3 = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v3, vmask), vmask);
+        q_bad = Q6_Q_or_QQ(q_bad, Q6_Q_or_QQ(Q6_Q_or_QQ(q0, q1), Q6_Q_or_QQ(q2, q3)));
+    }
+    HVX_Vector vbad = Q6_V_vmux_QVV(q_bad, Q6_V_vsplat_R(1), Q6_V_vzero());
+    vbad = Q6_V_vor_VV(vbad, Q6_V_vror_VR(vbad, 64));
+    vbad = Q6_V_vor_VV(vbad, Q6_V_vror_VR(vbad, 32));
+    vbad = Q6_V_vor_VV(vbad, Q6_V_vror_VR(vbad, 16));
+    vbad = Q6_V_vor_VV(vbad, Q6_V_vror_VR(vbad, 8));
+    vbad = Q6_V_vor_VV(vbad, Q6_V_vror_VR(vbad, 4));
+    return (Q6_R_vextract_VR(vbad, 0) == 0) ? 1 : 0;
+}
+#endif
+
+static __attribute__((noinline)) int dn_head_verify_treewy_checked_ex_f32(
         const float *S0, float *S_cur_opt,
         const q4_treewy_topo_t *topo,
         const float *h_norm, size_t tok_stride,
@@ -1341,8 +1607,10 @@ static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
         const float *g_exp, uint32_t g_stride, uint32_t g_off,
         const float *beta, uint32_t b_stride, uint32_t b_off,
         float *o_out, size_t o_stride, uint32_t o_off,
+        float *v_tilde_out, int *did_treewy_out,
         q4_treewy_scratch_t *scratch, size_t scratch_bytes,
         int use_ref, q4_deltanet_treewy_diag_t *diag) {
+    if (did_treewy_out) *did_treewy_out = 0;
     if (!S0 || !topo || !h_norm || !g_exp || !beta ||
         topo->k == 0u || topo->k > Q4_TREEWY_MAX_K) {
         return Q4_ERR_INVALID_ARG;
@@ -1370,8 +1638,25 @@ static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
             o_out, o_stride, o_off, use_ref);
     }
 
-    /* Pre-call fail-closed NaN/Inf & decay-domain validation (zero silent NaN->0 clamping!). */
+    /* Pre-call fail-closed NaN/Inf & decay-domain validation (exact IEEE semantics!). */
     int inputs_ok = 1;
+#ifdef __hexagon__
+    for (uint32_t t = 0u; t < K; ++t) {
+        const float gt = g_exp[(size_t)t * g_stride + g_off];
+        const float bt = beta[(size_t)t * b_stride + b_off];
+        if (!isfinite(gt) || gt < 0.0f || gt > 1.0f || !isfinite(bt)) {
+            inputs_ok = 0;
+            break;
+        }
+    }
+    if (inputs_ok) {
+        if (!dn_hvx_rows_finite_128(h_norm + k_off, tok_stride, K) ||
+            !dn_hvx_rows_finite_128(h_norm + v_off, tok_stride, K) ||
+            (o_out && !dn_hvx_rows_finite_128(h_norm + q_off, tok_stride, K))) {
+            inputs_ok = 0;
+        }
+    }
+#else
     for (uint32_t t = 0u; t < K && inputs_ok; ++t) {
         const float gt = g_exp[(size_t)t * g_stride + g_off];
         const float bt = beta[(size_t)t * b_stride + b_off];
@@ -1390,6 +1675,7 @@ static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
             }
         }
     }
+#endif
     if (!inputs_ok) {
         if (diag) {
             diag->nonfinite_in++;
@@ -1414,6 +1700,12 @@ static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
 
     int outputs_ok = (tw_rc == Q4_TREEWY_OK) ? 1 : 0;
     if (outputs_ok) {
+#ifdef __hexagon__
+        if (!dn_hvx_rows_finite_128(&scratch->v_tilde[0][0], Q4_TREEWY_HEAD_DIM, K) ||
+            (o_out && !dn_hvx_rows_finite_128(o_out + o_off, o_stride, K))) {
+            outputs_ok = 0;
+        }
+#else
         for (uint32_t t = 0u; t < K && outputs_ok; ++t) {
             const float *vtr = scratch->v_tilde[t];
             const float *otr = o_out ? (o_out + (size_t)t * o_stride + o_off) : NULL;
@@ -1424,6 +1716,7 @@ static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
                 }
             }
         }
+#endif
     }
     if (!outputs_ok) {
         if (diag) {
@@ -1436,11 +1729,39 @@ static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
             o_out, o_stride, o_off, 1);
     }
 
+    if (v_tilde_out != NULL) {
+#ifdef __hexagon__
+        if (((uintptr_t)v_tilde_out & 127u) == 0u) {
+            q4_hvx_copy_vecs_v81(v_tilde_out, scratch->v_tilde, K * 4u);
+        } else
+#endif
+        {
+            memcpy(v_tilde_out, scratch->v_tilde, (size_t)K * 128u * sizeof(float));
+        }
+    }
+    if (did_treewy_out) *did_treewy_out = 1;
     if (diag) {
         diag->heads_treewy++;
         diag->scratch_bytes = (uint32_t)dn_treewy_scratch_stride_bytes();
     }
     return Q4_OK;
+}
+
+static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
+        const float *S0, float *S_cur_opt,
+        const q4_treewy_topo_t *topo,
+        const float *h_norm, size_t tok_stride,
+        uint32_t q_off, uint32_t k_off, uint32_t v_off,
+        const float *g_exp, uint32_t g_stride, uint32_t g_off,
+        const float *beta, uint32_t b_stride, uint32_t b_off,
+        float *o_out, size_t o_stride, uint32_t o_off,
+        q4_treewy_scratch_t *scratch, size_t scratch_bytes,
+        int use_ref, q4_deltanet_treewy_diag_t *diag) {
+    return dn_head_verify_treewy_checked_ex_f32(
+        S0, S_cur_opt, topo, h_norm, tok_stride, q_off, k_off, v_off,
+        g_exp, g_stride, g_off, beta, b_stride, b_off,
+        o_out, o_stride, o_off, NULL, NULL,
+        scratch, scratch_bytes, use_ref, diag);
 }
 
 int q4_deltanet_treewy_verify_heads_f32(const float *S_heads,
@@ -2094,15 +2415,22 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
                 dn_load_head_s_ctx(j->ctx, st, j->gslot, vh, s_dec);
                 S0 = s_dec;
             }
-            int tw_rc = dn_head_verify_treewy_checked_f32(
+            float *vt_dst = j->tw_vtilde_base
+                          ? (j->tw_vtilde_base + (size_t)vh * j->tw_vtilde_max_k * 128u) : NULL;
+            int did_tw = 0;
+            int tw_rc = dn_head_verify_treewy_checked_ex_f32(
                 S0, NULL, j->tw_topo,
                 j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
                 j->g_exp, 32u, vh, j->beta, 32u, vh,
                 j->o_out, 4096u, vh * 128u,
+                vt_dst, &did_tw,
                 tw_sc, tw_sc ? j->tw_scratch_stride : 0u, j->use_ref, NULL);
             if (tw_rc != Q4_OK) {
                 __atomic_store_n(&j->tw_err, tw_rc, __ATOMIC_RELEASE);
                 return;
+            }
+            if (vt_dst && !did_tw) {
+                __atomic_store_n(&j->tw_any_fallback, 1u, __ATOMIC_RELEASE);
             }
         }
         return;
@@ -2199,6 +2527,8 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t                *tw_scratch_pool; /* 128B-aligned L1D/L2-hot DDR (0 scalar VTCM!) */
     uint32_t                tw_scratch_stride;
     uint32_t                tw_scratch_slots;
+    float                  *tw_vtilde_base;  /* [32, tw_vtilde_max_k, 128] head-major v_tilde or NULL */
+    uint32_t                tw_vtilde_max_k;
     const float            *defer_kv_norm;
     const float            *defer_gb;
     const uint8_t          *defer_win_path;
@@ -2224,8 +2554,25 @@ typedef struct __attribute__((aligned(64))) {
     int                     promoted_bf16;
     int                     cur_wave_written;
     int32_t                 tw_err;
+    uint32_t                tw_any_fallback;
     uint32_t                f16_overflow;
     uint64_t                dma_wait_cyc;
+    /* Optional Tier 1C L1D-hot fused per-head gated RMSNorm + sigmoid_mul inside wave loop! */
+    int                     fuse_gnorm_in_wave;
+    float                  *gn_o_dst;
+    const float            *gn_z;
+    uint32_t                gn_z_stride;
+    const float            *gn_nw_eff;
+    float                   gn_eps;
+    int                     gn_do_quant_wout; /* 0, 1 (TILE32), or 2 (FITQ2 blk128 rot<=128) */
+    uint16_t                gn_wout_fwht_blk;
+    uint32_t                gn_wout_tflags;
+    uint32_t                gn_wout_fwht_seed;
+    uint16_t                gn_fitq2_rot_in;
+    const uint8_t          *gn_fitq2_in_signs;
+    int8_t                 *gn_xq;
+    float                  *gn_xd;
+    int32_t                *gn_xs;
     uint32_t                wave_overflow __attribute__((aligned(64)));
     uint32_t                go_seq        __attribute__((aligned(64)));
     uint32_t                done_cnt      __attribute__((aligned(64)));
@@ -2335,15 +2682,22 @@ static __attribute__((noinline)) void dn_rec_wave_pipe_worker_f32(void *arg, uin
                                            ? (q4_treewy_scratch_t *)(void *)(p->tw_scratch_pool
                                                  + (size_t)wid * p->tw_scratch_stride)
                                            : NULL;
-                int tw_rc = dn_head_verify_treewy_checked_f32(
+                float *vt_dst = p->tw_vtilde_base
+                              ? (p->tw_vtilde_base + (size_t)vh * p->tw_vtilde_max_k * 128u) : NULL;
+                int did_tw = 0;
+                int tw_rc = dn_head_verify_treewy_checked_ex_f32(
                     S, NULL, p->tw_topo,
                     p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
                     p->g_exp, 32u, vh, p->beta, 32u, vh,
                     p->o_out, 4096u, vh * 128u,
+                    vt_dst, &did_tw,
                     tw_sc, tw_sc ? p->tw_scratch_stride : 0u, 0, NULL);
                 if (tw_rc != Q4_OK) {
                     __atomic_store_n(&p->tw_err, tw_rc, __ATOMIC_RELEASE);
                     break;
+                }
+                if (vt_dst && !did_tw) {
+                    __atomic_store_n(&p->tw_any_fallback, 1u, __ATOMIC_RELEASE);
                 }
             } else if (is_tree) {
                 float *fs0 = (float *)p->fork_slot[0] + (size_t)hi * (128u * 128u);
@@ -2357,6 +2711,37 @@ static __attribute__((noinline)) void dn_rec_wave_pipe_worker_f32(void *arg, uin
                                      p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
                                      p->g_exp, 32u, vh, p->beta, 32u, vh,
                                      p->o_out, 4096u, vh * 128u, 0);
+            }
+            if (p->fuse_gnorm_in_wave) {
+                /* Tier 1C: L1D-hot per-head gated RMSNorm + sigmoid_mul (+ optional head-local quant)
+                 * right after wave recurrence produces o_out[0..batch_k-1, vh] — 0-BIT DIFF! */
+                for (uint32_t t = 0u; t < p->batch_k; ++t) {
+                    const float *oh = p->o_out    + (size_t)t * 4096u + (size_t)vh * 128u;
+                    float       *od = p->gn_o_dst + (size_t)t * 4096u + (size_t)vh * 128u;
+                    const float *zh = p->gn_z     + (size_t)t * p->gn_z_stride + (size_t)vh * 128u;
+                    q4_hvx_gdn_norm_sigmul_f32_128_v81(od, oh, zh, p->gn_nw_eff, p->gn_eps);
+                    if (p->gn_do_quant_wout == 1) {
+                        if (p->gn_wout_fwht_blk == 64u) {
+                            q4_fwht64_apply_hvx(od, 128u, p->gn_wout_tflags, p->gn_wout_fwht_seed);
+                        }
+                        const uint32_t g_idx = t * 64u + vh * 2u;
+                        q4_hvx_quant_q8_g64_v81(od, 128u,
+                                                p->gn_xq + (size_t)g_idx * 64u,
+                                                p->gn_xd + g_idx,
+                                                p->gn_xs + g_idx);
+                    } else if (p->gn_do_quant_wout == 2) {
+                        const uint8_t *ins_h = p->gn_fitq2_in_signs
+                                             ? (p->gn_fitq2_in_signs + (size_t)vh * 16u) : NULL;
+                        if (p->gn_fitq2_rot_in > 1u || ins_h != NULL) {
+                            q4_fitq_rot_in_inplace(od, 128u, p->gn_fitq2_rot_in, ins_h);
+                        }
+                        q4_fitq2_quant_blk128_i8_sum(
+                            od, 1u,
+                            p->gn_xq + (size_t)t * 4096u + (size_t)vh * 128u,
+                            p->gn_xd + (size_t)t * 32u + vh,
+                            p->gn_xs + (size_t)t * 32u + vh);
+                    }
+                }
             }
         }
 
@@ -2737,7 +3122,8 @@ typedef struct {
     int                     do_l2_norm;
     const int8_t          (*tree_anc3)[3];   /* K<=16 ancestor lags (0..2) for tree-causal conv1d */
     float                  *shadow_qkv;      /* Wave 3C-2 (D1c): optional [batch_k, 8192] */
-    float                  *shadow_kv_norm;  /* Wave 3C-2 (D1c): optional [batch_k, 6144] */
+    float                  *shadow_kv_norm;  /* Wave 3C-2 (D1c): optional [batch_k, 6144] or [batch_k, 2048] if k_only */
+    int                     shadow_kv_k_only;/* Tier 2: 1 => copy ONLY k_norm[2048..4095] at stride 2048 (skip raw v!) */
 } dn_conv_job_t;
 
 static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -2822,14 +3208,18 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
         if (j->shadow_kv_norm && c1 > 2048u) {
-            const uint32_t lo     = (c0 > 2048u) ? c0 : 2048u;
-            const float   *sk_src = ht + lo;
-            float         *sk_dst = j->shadow_kv_norm + (size_t)t * 6144u + (lo - 2048u);
-            const uint32_t sk_b   = (c1 - lo) * (uint32_t)sizeof(float);
-            if ((((uintptr_t)sk_src | (uintptr_t)sk_dst) & 127u) == 0u && (sk_b & 127u) == 0u) {
-                q4_hvx_copy_vecs_v81(sk_dst, sk_src, sk_b >> 7);
-            } else {
-                memcpy(sk_dst, sk_src, sk_b);
+            const uint32_t lo = (c0 > 2048u) ? c0 : 2048u;
+            const uint32_t hi = (j->shadow_kv_k_only && c1 > 4096u) ? 4096u : c1;
+            if (hi > lo) {
+                const uint32_t stride = j->shadow_kv_k_only ? 2048u : 6144u;
+                const float   *sk_src = ht + lo;
+                float         *sk_dst = j->shadow_kv_norm + (size_t)t * stride + (lo - 2048u);
+                const uint32_t sk_b   = (hi - lo) * (uint32_t)sizeof(float);
+                if ((((uintptr_t)sk_src | (uintptr_t)sk_dst) & 127u) == 0u && (sk_b & 127u) == 0u) {
+                    q4_hvx_copy_vecs_v81(sk_dst, sk_src, sk_b >> 7);
+                } else {
+                    memcpy(sk_dst, sk_src, sk_b);
+                }
             }
         }
     }
@@ -2962,6 +3352,102 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
     }
 }
+
+#ifdef __hexagon__
+static __attribute__((noinline)) void dn_hvx_gate_log_exp_vec32(
+    float * restrict gl_dst, float * restrict ge_dst,
+    const float * restrict at, const float * restrict dt, const float * restrict a);
+
+/* v4.2.1 W3-GDN-B8 Tier 1C: Single-dispatch B=1..15 GDN Decode Sub-Megakernel!
+ * Collapses 4 separate q4_pool_dispatch wakeups/layer (dn_ba_f16 + dn_conv + dn_rec_wave_pipe +
+ * dn_gnorm) into ONE persistent 8T dispatch (-1,980 pool wakeups on 128t CODE2 DF2!), overlaps
+ * S-wave-0 uDMA across BOTH ba_f16 AND conv1d/l2norm (data-independent -> 0 barrier between them!),
+ * and fuses L1D-hot per-head gated RMSNorm+sigmoid_mul directly into each recurrence wave (0-BIT DIFF!). */
+typedef struct __attribute__((aligned(64))) {
+    dn_ba_f16_job_t    bj;
+    dn_conv_job_t      cj;
+    dn_wave_pipe_t     wp;
+    dn_gnorm_job_t     gj;
+    float             *ba_buf;
+    float             *gate_log;
+    float             *g_exp;
+    float             *beta_v;
+    const float       *ssm_a_v;
+    const float       *ssm_dt_v;
+    float             *buf_hc_u;
+    int                has_hcu_a;
+    int                all_a_nonpos;
+    uint32_t           batch_k;
+    int                write_shadow_gb;
+    float             *shadow_gb;
+    int                commit_chist;
+    float             *chist;
+    const float       *qkv_rd;
+    int                run_gnorm_stage4;
+    q4_submk_barrier_t bar;
+} dn_decode_submk_job_t;
+
+static __attribute__((noinline)) void dn_decode_submk_worker(void *arg, uint32_t wid, uint32_t nw) {
+    dn_decode_submk_job_t *sk = (dn_decode_submk_job_t *)arg;
+    if (nw == 0u || wid >= nw) return;
+
+    /* Stage 1 (overlapped with S-wave-0 uDMA already primed!): ba_f16 + conv1d/l2norm/shadow
+     * are 100% data-independent -> zero barrier between them! */
+    dn_ba_f16_worker(&sk->bj, wid, nw);
+    dn_conv_worker(&sk->cj, wid, nw);
+
+    uint32_t bseq = 0u;
+    if (nw > 1u && q4_submk_barrier(&sk->bar, wid, nw - 1u, &bseq) != Q4_OK) return;
+
+    /* Stage 2 (wid==0): tiny gate_log/g_exp/beta_v + shadow_gb (or chist update) BEFORE
+     * dn_rec_wave_pipe_worker_f32 waits on Wave-0 uDMA and releases wp.go_seq=1! */
+    if (wid == 0u) {
+        const float *ssm_a_v  = sk->ssm_a_v;
+        const float *ssm_dt_v = sk->ssm_dt_v;
+        for (uint32_t t = 0u; t < sk->batch_k; t++) {
+            const float *bt = sk->ba_buf   + (size_t)t * 64u;
+            const float *at = bt + 32u;
+            float *gl_dst   = sk->gate_log + (size_t)t * 32u;
+            float *ge_dst   = sk->g_exp    + (size_t)t * 32u;
+            float *b_dst    = sk->beta_v   + (size_t)t * 32u;
+            if (sk->all_a_nonpos && sk->has_hcu_a &&
+                (((uintptr_t)at | (uintptr_t)gl_dst | (uintptr_t)ge_dst) & 127u) == 0u) {
+                dn_hvx_gate_log_exp_vec32(gl_dst, ge_dst, at, sk->buf_hc_u + 32u, sk->buf_hc_u);
+            } else {
+                for (uint32_t vh = 0u; vh < 32u; vh++) {
+                    float gl = ssm_a_v[vh] * dn_softplus(at[vh] + ssm_dt_v[vh]);
+                    gl_dst[vh] = gl;
+                    ge_dst[vh] = isnan(gl) ? gl : expf(gl);
+                }
+            }
+            if (((uintptr_t)bt & 127u) == 0u && ((uintptr_t)b_dst & 127u) == 0u) {
+                q4_hvx_sigmoid_f32_v81(b_dst, bt, 32u);
+            } else {
+                for (uint32_t vh = 0u; vh < 32u; vh++) b_dst[vh] = dn_sigmoid(bt[vh]);
+            }
+        }
+        if (sk->write_shadow_gb && sk->shadow_gb) {
+            for (uint32_t t = 0u; t < sk->batch_k; t++) {
+                memcpy(sk->shadow_gb + (size_t)t * 64u,       sk->g_exp  + (size_t)t * 32u, 32u * sizeof(float));
+                memcpy(sk->shadow_gb + (size_t)t * 64u + 32u, sk->beta_v + (size_t)t * 32u, 32u * sizeof(float));
+            }
+        } else if (sk->commit_chist && sk->chist) {
+            dn_commit_conv_hist(sk->chist, sk->qkv_rd, sk->batch_k);
+        }
+    }
+
+    /* Stage 3: 4-wave VTCM S-state recurrence (+ L1D-hot per-head gnorm when fuse_gnorm_in_wave=1!). */
+    dn_rec_wave_pipe_worker_f32(&sk->wp, wid, nw);
+
+    /* Stage 4 (only when whole-token 1c / rot_in>128 couldn't fuse per-head inside Stage 3): */
+    if (sk->run_gnorm_stage4) {
+        if (nw > 1u && q4_submk_barrier(&sk->bar, wid, nw - 1u, &bseq) != Q4_OK) return;
+        if (__atomic_load_n(&sk->wp.tw_err, __ATOMIC_ACQUIRE) == Q4_OK) {
+            dn_gnorm_worker(&sk->gj, wid, nw);
+        }
+    }
+}
+#endif
 
 /* v4.2.1 PR-G1 (1c): Standalone pre-quantized FITQ2 SSM_OUT forward preserving full
  * srcbypass=1 uDMA VTCM ping-pong (vtcm->moe.expert_buf[0..1]) & zero-malloc L1D worker_dq! */
@@ -8606,6 +9092,350 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                          : ((uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr + (size_t)gslot * layer_stride_b);
     int s_wave0_primed = 0;
 
+    /* Prepare persistent 128B-aligned L1D/L2-hot DDR TreeWY per-worker scratch pool early
+     * so BOTH the single-dispatch Tier 1C decode Sub-MK and legacy path share it! */
+    const uint32_t nw = q4_session_n_workers(ctx->sess);
+    const uint32_t tw_stride = (uint32_t)dn_treewy_scratch_stride_bytes();
+    uint32_t tw_slots = (nw > 0u) ? nw : 1u;
+    uint8_t *tw_scratch_pool = NULL;
+    if (use_treewy_early) {
+        const size_t need_tw = (size_t)tw_slots * tw_stride;
+        if (!ctx->buf_gdn_wy_scalar ||
+            ctx->buf_gdn_wy_scalar_bytes < need_tw ||
+            (((uintptr_t)ctx->buf_gdn_wy_scalar & 127u) != 0u)) {
+            free(ctx->buf_gdn_wy_scalar);
+            ctx->buf_gdn_wy_scalar = (float *)dn_alloc_aligned_128(need_tw);
+            ctx->buf_gdn_wy_scalar_bytes = ctx->buf_gdn_wy_scalar ? need_tw : 0u;
+        }
+        if (ctx->buf_gdn_wy_scalar &&
+            ctx->buf_gdn_wy_scalar_bytes >= need_tw &&
+            (((uintptr_t)ctx->buf_gdn_wy_scalar & 127u) == 0u)) {
+            tw_scratch_pool = (uint8_t *)ctx->buf_gdn_wy_scalar;
+        }
+    }
+    const int use_treewy_now = (use_treewy_early && tw_scratch_pool != NULL) ? 1 : 0;
+
+    /* Tier 2 eligibility: store head-major v_tilde[32][max_k][128] + k_norm[max_k][2048]
+     * in ctx->shadow.gdn_kv_norm (+0 B RAM!) for 3.21x-3.86x TreeWY rank-L commit! */
+    const int can_save_vtilde = (dn_treewy_commit_enabled(ctx) &&
+                                 use_treewy_now &&
+                                 nomut && !loop_ro && !has_defer_early &&
+                                 !in_f16_early && !dn_allow_f16_s_pack(ctx, 0u) &&
+                                 !ctx->dbg.on_tensor && !ctx->dbg.buf &&
+                                 ctx->state->gdn_state_dtype == 0u &&
+                                 ctx->loop_core_s_override == NULL &&
+                                 ctx->loop_rt.bound == 0 &&
+                                 ctx->shadow.active &&
+                                 ctx->shadow.gdn_kv_norm != NULL &&
+                                 batch_k >= 2u && batch_k <= Q4_TREEWY_MAX_K &&
+                                 batch_k <= ctx->shadow.max_k) ? 1 : 0;
+    float *tw_vtilde_base = can_save_vtilde
+                          ? (ctx->shadow.gdn_kv_norm
+                             + (size_t)gslot * ctx->shadow.max_k * 6144u
+                             + (size_t)ctx->shadow.max_k * 2048u)
+                          : NULL;
+
+    float *o_buf = ctx->buf_qkvz; /* [K, 4096] (reuse buf_qkvz) */
+    int wb3_inflight = 0;
+    q4_dma_ctx_t *dma_wb3 = NULL;
+    int wout_prequant = 0;
+    uint32_t wout_fitq2_b_a8 = 0u;
+    int ran_decode_submk = 0;
+
+#ifdef __hexagon__
+    /* Tier 1C: Single-dispatch B=1..15 Decode Sub-MK (ba_f16 + conv1d + gate/beta +
+     * 4-wave S rec + L1D-hot gnorm in ONE q4_pool_dispatch -> 4 -> 1 wakeups/layer!). */
+    if (!pre_qkv && !use_ref && nw > 1u && !want_wy_early && !has_defer_early &&
+        !in_f16_early && !out_f16_early && !ctx->dbg.on_tensor && !ctx->dbg.buf &&
+        !ctx->dma_busy_moe && !o_gated_out &&
+        batch_k < 16u && batch_k <= ctx->max_batch_k &&
+        w_beta->data && w_alp->data &&
+        (w_beta->qtype == Q4_QT_F16 || w_beta->qtype == Q4_QT_BF16) &&
+        (w_alp->qtype  == Q4_QT_F16 || w_alp->qtype  == Q4_QT_BF16) &&
+        w_beta->layout_mode == Q4_LAYOUT_ROW_MAJOR &&
+        w_alp->layout_mode  == Q4_LAYOUT_ROW_MAJOR &&
+        w_beta->fwht_block_size == 0u && w_alp->fwht_block_size == 0u &&
+        w_beta->k_cols == 2048u && w_alp->k_cols == 2048u &&
+        (((uintptr_t)w_beta->data | (uintptr_t)w_alp->data | (uintptr_t)x_in) & 127u) == 0u &&
+        w_conv->data && w_conv->qtype == Q4_QT_F32 &&
+        (((uintptr_t)o_buf | (uintptr_t)z_rd) & 127u) == 0u &&
+        (loop_ro || ctx->state->gdn_state_dtype == 0u) &&
+        (use_treewy_now || ext_topo == NULL)) {
+        const uint32_t cpw_chk = (((8192u + nw - 1u) / nw) + 127u) & ~127u;
+        q4_vtcm_arena_t *vtcm_s = q4_session_vtcm(ctx->sess);
+        q4_dma_ctx_t    *dma_s  = q4_session_dma(ctx->sess);
+        const int tree_only_s   = (tree_early && !use_treewy_now) ? 1 : 0;
+        int use_2slot_s         = 0;
+        const uint32_t need_s_b = dn_wave_pipe_vtcm_need(
+            use_treewy_now, tree_only_s, write_s_early, 0, 0, &use_2slot_s);
+        if ((cpw_chk & 127u) == 0u && vtcm_s && dma_s && dma_s->udma_enabled &&
+            vtcm_s->gdn.s_tile && vtcm_s->gdn.s_tile_bytes >= need_s_b &&
+            ((uintptr_t)vtcm_s->gdn.s_tile & 127u) == 0u &&
+            ((uintptr_t)layer_s_ptr & 63u) == 0u) {
+            /* Prepare tiny scalar params + ssm_a/ssm_dt/nw_eff on main thread. */
+            float ssm_a_stk[32], ssm_dt_stk[32];
+            const int has_hcu_a = (ctx->buf_hc_u != NULL && ((uintptr_t)ctx->buf_hc_u & 127u) == 0u);
+            float *ssm_a_v  = has_hcu_a ? (ctx->buf_hc_u +  0u) : ssm_a_stk;
+            float *ssm_dt_v = has_hcu_a ? (ctx->buf_hc_u + 32u) : ssm_dt_stk;
+            q4_tensor_load_f32(w_a,  ssm_a_v,  32u);
+            q4_tensor_load_f32(w_dt, ssm_dt_v, 32u);
+            int all_a_nonpos = 1;
+            for (uint32_t vh = 0u; vh < 32u; vh++) {
+                if (!a_neg) ssm_a_v[vh] = -expf(ssm_a_v[vh]);
+                if (!(ssm_a_v[vh] <= 0.0f)) all_a_nonpos = 0;
+            }
+            float ssm_nw_s[128] __attribute__((aligned(128)));
+            float nw_eff_s[128] __attribute__((aligned(128)));
+            q4_tensor_load_f32(w_norm, ssm_nw_s, 128u);
+            const int np1_s = ((w_norm->flags & Q4_TFLAG_NORM_PLUS_ONE) ||
+                               (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_NORM_PLUS_ONE))) ? 1 : 0;
+            for (uint32_t d = 0u; d < 128u; d++) nw_eff_s[d] = np1_s ? (1.0f + ssm_nw_s[d]) : ssm_nw_s[d];
+
+            /* Check w_out prequant eligibility (same exact criteria as Step 6!). */
+            int fuse_mode_s = 0;
+            uint32_t f2_ba8_s = 0u;
+            uint16_t f2_rot_s = 0u;
+            const uint8_t *f2_ins_s = NULL;
+            if (batch_k <= ctx->act_q8_cap_k &&
+                ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
+                w_out->data && w_out->k_cols == 4096u) {
+                if (w_out->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
+                    (w_out->fwht_block_size == 0u || w_out->fwht_block_size == 64u)) {
+                    fuse_mode_s = 1;
+                } else if (w_out->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 &&
+                           w_out->n_rows == Q4_HIDDEN_SIZE &&
+                           batch_k <= 8u &&
+                           (batch_k < 4u || !(step_flags & Q4_STEP_FLAG_USE_HMX)) &&
+                           ctx->worker_dq != NULL && ((uintptr_t)ctx->worker_dq & 127u) == 0u &&
+                           nw <= Q4_DSP_MAX_WORKERS) {
+                    const uint32_t f2_cap = (w_out->desc && w_out->desc->byte_size > 0ULL &&
+                                             w_out->desc->byte_size <= 0x7FFFFFFFULL)
+                                          ? (uint32_t)w_out->desc->byte_size : 0x40000000u;
+                    q4_fitq2_mat_hdr_t f2_hdr __attribute__((aligned(128)));
+                    if (q4_fitq2_read_validate_hdr(w_out->data, f2_cap, w_out->qtype,
+                                                   w_out->n_rows, w_out->k_cols, &f2_hdr) == Q4_OK) {
+                        const uint32_t b_a8 = q4_fitq2_eff_a8_block(4096u, f2_hdr.a8_block_size);
+                        if (f2_hdr.code_id != 15u &&
+                            (f2_hdr.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) == 0u &&
+                            f2_hdr.rot_in <= 512u &&
+                            (b_a8 == 128u || b_a8 == 4096u)) {
+                            fuse_mode_s = 2;
+                            f2_ba8_s    = b_a8;
+                            f2_rot_s    = f2_hdr.rot_in;
+                            f2_ins_s    = (f2_hdr.flags & Q4_FITQ2_FLAG_IN_SIGNS)
+                                        ? (w_out->data + f2_hdr.insign_off) : NULL;
+                        }
+                    }
+                }
+            }
+            const int can_gn_in_wave = (fuse_mode_s == 0 || fuse_mode_s == 1 ||
+                                        (fuse_mode_s == 2 && f2_ba8_s == 128u && f2_rot_s <= 128u)) ? 1 : 0;
+
+            /* Prime S-wave-0 uDMA NOW so it overlaps BOTH ba_f16 AND conv1d/l2norm! */
+            if (!loop_ro && (ctx->gdn_s_l2_dirty & gbit_early)) {
+                q4_dcache_flush_inv(layer_s_ptr, active_in_s_b);
+                ctx->gdn_s_l2_dirty &= ~gbit_early;
+            }
+            const uint32_t f32_hb_s = 128u * 128u * 4u;
+            const uint32_t f32_wb_s = Q4_DN_WAVE_HEADS * f32_hb_s;
+            uint8_t *st_base_s      = vtcm_s->gdn.s_tile;
+            if (q4_dma_copy_async_1d(dma_s, 0u, st_base_s, layer_s_ptr,
+                                     dn_wave_heads(0u) * f32_hb_s, 1) == Q4_OK) {
+                dn_decode_submk_job_t sk;
+                memset(&sk, 0, sizeof(sk));
+                q4_submk_barrier_init(&sk.bar);
+
+                sk.bj.wb       = (const uint16_t *)w_beta->data;
+                sk.bj.wa       = (const uint16_t *)w_alp->data;
+                sk.bj.x_in     = x_in;
+                sk.bj.ba_out   = ba_buf;
+                sk.bj.batch_k  = batch_k;
+                sk.bj.qt_b     = w_beta->qtype;
+                sk.bj.qt_a     = w_alp->qtype;
+                sk.bj.inv_sh_b = (w_beta->scale_exp_bias == 0) ? 1.0f : ldexpf(1.0f, -(int)w_beta->scale_exp_bias);
+                sk.bj.inv_sh_a = (w_alp->scale_exp_bias  == 0) ? 1.0f : ldexpf(1.0f, -(int)w_alp->scale_exp_bias);
+
+                float *chist_s = loop_ro
+                               ? ctx->loop_core_conv_override
+                               : ((float *)(uintptr_t)ctx->state->gdn_conv_vaddr
+                                  + (size_t)gslot * 3u * Q4_GDN_QKV_DIM);
+                const int want_sh_s = (nomut && !loop_ro && ctx->shadow.gdn_qkv &&
+                                       ctx->shadow.gdn_kv_norm && ctx->shadow.gdn_gb &&
+                                       batch_k <= ctx->shadow.max_k) ? 1 : 0;
+                sk.cj.chist            = chist_s;
+                sk.cj.qkv              = qkv_rd;
+                sk.cj.cw               = (const float *)w_conv->data;
+                sk.cj.h                = ctx->buf_tmp_b;
+                sk.cj.batch_k          = batch_k;
+                sk.cj.eps              = eps;
+                sk.cj.do_l2_norm       = 1;
+                sk.cj.tree_anc3        = has_branch_conv_anc ? (const int8_t (*)[3])tree_anc3 : NULL;
+                sk.cj.shadow_qkv       = want_sh_s ? (ctx->shadow.gdn_qkv     + (size_t)gslot * ctx->shadow.max_k * 8192u) : NULL;
+                sk.cj.shadow_kv_norm   = want_sh_s ? (ctx->shadow.gdn_kv_norm + (size_t)gslot * ctx->shadow.max_k * 6144u) : NULL;
+                sk.cj.shadow_kv_k_only = (want_sh_s && can_save_vtilde) ? 1 : 0;
+
+                sk.ba_buf          = ba_buf;
+                sk.gate_log        = gate_log;
+                sk.g_exp           = g_exp;
+                sk.beta_v          = beta_v;
+                sk.ssm_a_v         = ssm_a_v;
+                sk.ssm_dt_v        = ssm_dt_v;
+                sk.buf_hc_u        = ctx->buf_hc_u;
+                sk.has_hcu_a       = has_hcu_a;
+                sk.all_a_nonpos    = all_a_nonpos;
+                sk.batch_k         = batch_k;
+                sk.write_shadow_gb = want_sh_s;
+                sk.shadow_gb       = want_sh_s ? (ctx->shadow.gdn_gb + (size_t)gslot * ctx->shadow.max_k * 64u) : NULL;
+                sk.commit_chist    = (!eff_nomut) ? 1 : 0;
+                sk.chist           = chist_s;
+                sk.qkv_rd          = qkv_rd;
+
+                sk.wp.dma          = dma_s;
+                sk.wp.use_2slot    = use_2slot_s;
+                if (use_treewy_now) {
+                    sk.wp.use_treewy        = 1;
+                    sk.wp.tw_topo           = &tw_topo_local;
+                    sk.wp.tw_scratch_pool   = tw_scratch_pool;
+                    sk.wp.tw_scratch_stride = tw_stride;
+                    sk.wp.tw_scratch_slots  = tw_slots;
+                    sk.wp.tw_vtilde_base    = tw_vtilde_base;
+                    sk.wp.tw_vtilde_max_k   = ctx->shadow.max_k;
+                }
+                if (use_treewy_now && !write_s_early) {
+                    sk.wp.vslot_rd[0] = st_base_s;
+                    sk.wp.vslot_rd[1] = st_base_s + f32_wb_s;
+                    sk.wp.vslot_rd[2] = st_base_s;
+                } else if (tree_only_s) {
+                    sk.wp.vslot_rd[0]  = st_base_s;
+                    sk.wp.vslot_rd[1]  = st_base_s + f32_wb_s;
+                    sk.wp.vslot_rd[2]  = st_base_s;
+                    sk.wp.fork_slot[0] = st_base_s + 2u * f32_wb_s;
+                    sk.wp.fork_slot[1] = st_base_s + 3u * f32_wb_s;
+                } else {
+                    sk.wp.vslot_rd[0] = sk.wp.vslot_wr[0] = st_base_s;
+                    sk.wp.vslot_rd[1] = sk.wp.vslot_wr[1] = st_base_s + f32_wb_s;
+                    sk.wp.vslot_rd[2] = sk.wp.vslot_wr[2] = st_base_s + 2u * f32_wb_s;
+                }
+                sk.wp.layer_s_ptr    = layer_s_ptr;
+                sk.wp.in_wave_bytes  = f32_wb_s;
+                sk.wp.out_wave_bytes = f32_wb_s;
+                sk.wp.in_head_bytes  = f32_hb_s;
+                sk.wp.out_head_bytes = f32_hb_s;
+                sk.wp.batch_k        = batch_k;
+                sk.wp.h_norm         = ctx->buf_tmp_b;
+                sk.wp.g_exp          = g_exp;
+                sk.wp.beta           = beta_v;
+                sk.wp.o_out          = o_buf;
+                sk.wp.tree           = tree_only_s ? &ctx->tree : NULL;
+                sk.wp.grouped        = grouped;
+                sk.wp.nomut          = eff_nomut;
+                sk.wp.write_s        = write_s_early;
+                sk.wp.defer_wb3      = write_s_early;
+                sk.wp.gslot          = gslot;
+
+                if (can_gn_in_wave) {
+                    sk.wp.fuse_gnorm_in_wave = 1;
+                    sk.wp.gn_o_dst           = o_buf;
+                    sk.wp.gn_z               = z_rd;
+                    sk.wp.gn_z_stride        = z_str;
+                    sk.wp.gn_nw_eff          = nw_eff_s;
+                    sk.wp.gn_eps             = eps;
+                    sk.wp.gn_do_quant_wout   = fuse_mode_s;
+                    sk.wp.gn_wout_fwht_blk   = w_out->fwht_block_size;
+                    sk.wp.gn_wout_tflags     = w_out->flags;
+                    sk.wp.gn_wout_fwht_seed  = w_out->fwht_seed;
+                    sk.wp.gn_fitq2_rot_in    = f2_rot_s;
+                    sk.wp.gn_fitq2_in_signs  = f2_ins_s;
+                    sk.wp.gn_xq              = ctx->act_q8_buf;
+                    sk.wp.gn_xd              = ctx->act_d_buf;
+                    sk.wp.gn_xs              = ctx->act_sum_buf;
+                    sk.run_gnorm_stage4      = 0;
+                } else {
+                    sk.run_gnorm_stage4  = 1;
+                    sk.gj.o_buf          = o_buf;
+                    sk.gj.o_dst          = o_buf;
+                    sk.gj.z              = z_rd;
+                    sk.gj.z_stride       = z_str;
+                    sk.gj.ssm_nw         = ssm_nw_s;
+                    sk.gj.nw_eff         = nw_eff_s;
+                    sk.gj.batch_k        = batch_k;
+                    sk.gj.eps            = eps;
+                    sk.gj.np1            = np1_s;
+                    sk.gj.use_ref        = 0;
+                    sk.gj.do_quant_wout  = fuse_mode_s;
+                    sk.gj.wout_fwht_blk  = w_out->fwht_block_size;
+                    sk.gj.wout_tflags    = w_out->flags;
+                    sk.gj.wout_fwht_seed = w_out->fwht_seed;
+                    sk.gj.fitq2_rot_in   = f2_rot_s;
+                    sk.gj.fitq2_b_a8     = f2_ba8_s;
+                    sk.gj.fitq2_in_signs = f2_ins_s;
+                    sk.gj.xq             = ctx->act_q8_buf;
+                    sk.gj.xd             = ctx->act_d_buf;
+                    sk.gj.xs             = ctx->act_sum_buf;
+                    if (fuse_mode_s == 2 && f2_ba8_s == 4096u) {
+                        sk.gj.xrot_pool = ctx->worker_dq;
+                        q4_submk_barrier_init(&sk.gj.bar);
+                    }
+                }
+
+                uint64_t sc0 = q4_read_pcycles();
+                q4_pool_dispatch(ctx->sess, dn_decode_submk_worker, &sk);
+                if (prof) {
+                    prof->gdn_rec_pcycles  += q4_read_pcycles() - sc0;
+                    prof->dma_wait_pcycles += sk.wp.dma_wait_cyc;
+                }
+                if (sk.wp.wb3_inflight) {
+                    wb3_inflight = 1;
+                    dma_wb3      = dma_s;
+                }
+                const int berr1 = __atomic_load_n(&sk.bar.err_code, __ATOMIC_ACQUIRE);
+                const int berr2 = (sk.run_gnorm_stage4 && fuse_mode_s == 2 && f2_ba8_s == 4096u)
+                                ? __atomic_load_n(&sk.gj.bar.err_code, __ATOMIC_ACQUIRE) : Q4_OK;
+                const int err_sub = (berr1 != Q4_OK) ? berr1
+                                  : ((sk.wp.tw_err != Q4_OK) ? sk.wp.tw_err : berr2);
+                if (err_sub != Q4_OK) {
+                    if (wb3_inflight && dma_wb3) {
+                        (void)q4_dma_wait_all(dma_wb3);
+                        wb3_inflight = 0;
+                    } else {
+                        (void)q4_dma_wait_all(dma_s);
+                    }
+                    dn_tw_cmt_clear_layer(ctx, gbit_early);
+                    if (berr1 != Q4_OK || berr2 != Q4_OK) q4_ctx_record_submk_err(ctx, err_sub);
+                    if (gb_owned) free(gb_alloc);
+                    return err_sub;
+                }
+                if (sk.wp.write_s) {
+                    ctx->gdn_s_dma_written |= gbit_early;
+                    ctx->gdn_s_f16_packed  &= ~gbit_early;
+                }
+                if (want_sh_s) {
+                    if (can_save_vtilde && sk.wp.tw_any_fallback == 0u) {
+                        dn_tw_cmt_note_layer(ctx, gbit_early, &tw_topo_local, ctx->shadow.max_k);
+                    } else {
+                        if (can_save_vtilde) {
+                            /* Fail-closed NaN fallback: restore legacy [max_k, 6144] k+v layout! */
+                            float *kv_dst = ctx->shadow.gdn_kv_norm + (size_t)gslot * ctx->shadow.max_k * 6144u;
+                            for (uint32_t t = 0u; t < batch_k; t++) {
+                                memcpy(kv_dst + (size_t)t * 6144u,
+                                       ctx->buf_tmp_b + (size_t)t * 8192u + 2048u,
+                                       6144u * sizeof(float));
+                            }
+                        }
+                        dn_tw_cmt_clear_layer(ctx, gbit_early);
+                    }
+                }
+                wout_prequant   = fuse_mode_s;
+                wout_fitq2_b_a8 = f2_ba8_s;
+                if (gb_owned) free(gb_alloc);
+                ran_decode_submk = 1;
+            }
+        }
+    }
+#endif
+
+    if (!ran_decode_submk) {
+
     if (pre_qkv) {
         /* G2: Extract ONLY ba[K, 64] (32 KiB vs 8.89 GB pre_qkv+z copy eliminated!). */
         for (uint32_t t = 0u; t < batch_k; t++) {
@@ -8845,7 +9675,8 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                         strip_ch, strip_qkv, vtcm_cw,
                         h + (size_t)ts * Q4_GDN_QKV_DIM, cnt, eps, 1, NULL,
                         sh_qkv_base ? (sh_qkv_base + (size_t)ts * 8192u) : NULL,
-                        sh_kv_base  ? (sh_kv_base  + (size_t)ts * 6144u) : NULL
+                        sh_kv_base  ? (sh_kv_base  + (size_t)ts * (can_save_vtilde ? 2048u : 6144u)) : NULL,
+                        can_save_vtilde
                     };
                     q4_pool_dispatch(ctx->sess, dn_conv_worker, &cj);
                 }
@@ -8857,7 +9688,7 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         if (!ran_vtcm_conv) {
             dn_conv_job_t cj = { chist, qkv_rd, cw, h, batch_k, eps, can_l2,
                                  has_branch_conv_anc ? (const int8_t (*)[3])tree_anc3 : NULL,
-                                 sh_qkv_base, sh_kv_base };
+                                 sh_qkv_base, sh_kv_base, can_save_vtilde };
             q4_pool_dispatch(ctx->sess, dn_conv_worker, &cj);
             did_fused_l2 = can_l2;
             shadow_fused = want_fuse_shadow;
@@ -8936,9 +9767,16 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 size_t qkv_off = (size_t)gslot * ctx->shadow.max_k * 8192u;
                 size_t kv_off  = (size_t)gslot * ctx->shadow.max_k * 6144u;
                 memcpy(ctx->shadow.gdn_qkv + qkv_off, qkv_rd, (size_t)batch_k * 8192u * sizeof(float));
-                for (uint32_t t = 0u; t < batch_k; t++) {
-                    memcpy(ctx->shadow.gdn_kv_norm + kv_off + (size_t)t * 6144u,
-                           h + (size_t)t * 8192u + 2048u, 6144u * sizeof(float));
+                if (can_save_vtilde) {
+                    for (uint32_t t = 0u; t < batch_k; t++) {
+                        memcpy(ctx->shadow.gdn_kv_norm + kv_off + (size_t)t * 2048u,
+                               h + (size_t)t * 8192u + 2048u, 2048u * sizeof(float));
+                    }
+                } else {
+                    for (uint32_t t = 0u; t < batch_k; t++) {
+                        memcpy(ctx->shadow.gdn_kv_norm + kv_off + (size_t)t * 6144u,
+                               h + (size_t)t * 8192u + 2048u, 6144u * sizeof(float));
+                    }
                 }
             }
             for (uint32_t t = 0u; t < batch_k; t++) {
@@ -8955,36 +9793,10 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
     /* 5. Delta-rule recurrence across 32 value heads (parallel!) */
     c0 = q4_read_pcycles();
-    float *o_buf = ctx->buf_qkvz; /* [K, 4096] (reuse buf_qkvz) */
-    const uint32_t nw = q4_session_n_workers(ctx->sess);
     const int want_wy = want_wy_early;
     const uint32_t gbit = gbit_early;
     int did_vtcm_dma = 0;
-    int wb3_inflight = 0;
-    q4_dma_ctx_t *dma_wb3 = NULL;
-
-    /* Prepare persistent 128B-aligned L1D/L2-hot DDR TreeWY per-worker scratch pool
-     * (reuses ctx->buf_gdn_wy_scalar -> 0 per-layer malloc/free, 0 scalar-VTCM stalls,
-     * and eliminates 1.0 MiB fork_slot[0..1] VTCM!). */
-    const uint32_t tw_stride = (uint32_t)dn_treewy_scratch_stride_bytes();
-    uint32_t tw_slots = (nw > 0u) ? nw : 1u;
-    uint8_t *tw_scratch_pool = NULL;
-    if (use_treewy_early) {
-        const size_t need_tw = (size_t)tw_slots * tw_stride;
-        if (!ctx->buf_gdn_wy_scalar ||
-            ctx->buf_gdn_wy_scalar_bytes < need_tw ||
-            (((uintptr_t)ctx->buf_gdn_wy_scalar & 127u) != 0u)) {
-            free(ctx->buf_gdn_wy_scalar);
-            ctx->buf_gdn_wy_scalar = (float *)dn_alloc_aligned_128(need_tw);
-            ctx->buf_gdn_wy_scalar_bytes = ctx->buf_gdn_wy_scalar ? need_tw : 0u;
-        }
-        if (ctx->buf_gdn_wy_scalar &&
-            ctx->buf_gdn_wy_scalar_bytes >= need_tw &&
-            (((uintptr_t)ctx->buf_gdn_wy_scalar & 127u) == 0u)) {
-            tw_scratch_pool = (uint8_t *)ctx->buf_gdn_wy_scalar;
-        }
-    }
-    const int use_treewy_now = (use_treewy_early && tw_scratch_pool != NULL) ? 1 : 0;
+    uint32_t tw_any_fb = 0u;
 
 #ifdef __hexagon__
     if (has_defer_early && eff_nomut && !use_treewy_now) {
@@ -9050,6 +9862,10 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 wp.tw_scratch_pool   = tw_scratch_pool;
                 wp.tw_scratch_stride = tw_stride;
                 wp.tw_scratch_slots  = tw_slots;
+                if (!in_f16_now && !out_f16_now && !has_defer_early) {
+                    wp.tw_vtilde_base  = tw_vtilde_base;
+                    wp.tw_vtilde_max_k = ctx->shadow.max_k;
+                }
             }
             if (use_treewy_now && !write_s_now) {
                 wp.vslot_rd[0] = st_base;
@@ -9134,8 +9950,10 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
             }
             if (!wp.in_f16 && !wp.out_f16 && !wp.has_defer) {
                 q4_pool_dispatch(ctx->sess, dn_rec_wave_pipe_worker_f32, &wp);
+                tw_any_fb = wp.tw_any_fallback;
             } else {
                 q4_pool_dispatch(ctx->sess, dn_rec_wave_pipe_worker, &wp);
+                tw_any_fb = 1u;
             }
             if (prof) prof->dma_wait_pcycles += wp.dma_wait_cyc;
             if (wp.wb3_inflight) {
@@ -9292,12 +10110,15 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         rjob.tw_scratch_pool   = use_treewy_now ? tw_scratch_pool : NULL;
         rjob.tw_scratch_stride = tw_stride;
         rjob.tw_scratch_slots  = tw_slots;
+        rjob.tw_vtilde_base    = rjob_tw_active ? tw_vtilde_base : NULL;
+        rjob.tw_vtilde_max_k   = ctx->shadow.max_k;
         q4_pool_dispatch(ctx->sess, dn_rec_worker, &rjob);
         free(s_tmp_pool);
         if (rjob.tw_err != Q4_OK) {
             if (gb_owned) free(gb_alloc);
             return rjob.tw_err;
         }
+        tw_any_fb = rjob_tw_active ? rjob.tw_any_fallback : 1u;
         if (!eff_nomut && ctx->state->gdn_state_dtype == 1u && rjob.f16_overflow != 0u) {
             /* Convert clean FP16 heads in this layer in-place to BF16 (overflowing heads already BF16!). */
             for (uint32_t vh = 0u; vh < Q4_GDN_HEADS_V; ++vh) {
@@ -9325,6 +10146,21 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                    beta_v + (size_t)t * 32u, 32u * sizeof(float));
         }
         dn_defer_note_shadow_written(ctx, gbit);
+        dn_tw_cmt_clear_layer(ctx, gbit);
+    } else if (nomut && !loop_ro && ctx->shadow.gdn_kv_norm && batch_k <= ctx->shadow.max_k) {
+        if (can_save_vtilde && tw_any_fb == 0u) {
+            dn_tw_cmt_note_layer(ctx, gbit, &tw_topo_local, ctx->shadow.max_k);
+        } else {
+            if (can_save_vtilde) {
+                /* Fail-closed: restore legacy [max_k, 6144] k+v layout when any head fell back! */
+                float *kv_dst = ctx->shadow.gdn_kv_norm + (size_t)gslot * ctx->shadow.max_k * 6144u;
+                for (uint32_t t = 0u; t < batch_k; t++) {
+                    memcpy(kv_dst + (size_t)t * 6144u,
+                           h + (size_t)t * 8192u + 2048u, 6144u * sizeof(float));
+                }
+            }
+            dn_tw_cmt_clear_layer(ctx, gbit);
+        }
     }
     if (gb_owned) free(gb_alloc);
     (void)s_wave0_primed;
@@ -9364,8 +10200,6 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     const uintptr_t zr_hi = zr_lo + (size_t)batch_k * z_str * sizeof(float);
     const int direct_out  = (o_gated_out != NULL && (og_hi <= zr_lo || og_lo >= zr_hi)) ? 1 : 0;
     float *o_dst          = direct_out ? o_gated_out : o_buf;
-    int wout_prequant = 0;
-    uint32_t wout_fitq2_b_a8 = 0u;
     {
         int fuse_mode = 0;
         uint16_t f2_rot_in = 0u;
@@ -9482,6 +10316,23 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     }
     if (prof) prof->gdn_norm_gate_pcycles += q4_read_pcycles() - c0;
 
+    /* Wave-13C/G2 causal-only return: direct write into o_gated_out (copy only if aliased w/ z_rd!). */
+    if (o_gated_out != NULL) {
+#ifdef __hexagon__
+        if (wb3_inflight && dma_wb3) {
+            uint64_t dw0 = q4_read_pcycles();
+            (void)q4_dma_wait_all(dma_wb3);
+            if (prof) prof->dma_wait_pcycles += q4_read_pcycles() - dw0;
+            wb3_inflight = 0;
+        }
+#endif
+        if (o_dst != o_gated_out) {
+            memcpy(o_gated_out, o_dst, (size_t)batch_k * 4096u * sizeof(float));
+        }
+        return Q4_OK;
+    }
+    } /* !ran_decode_submk */
+
     /* Drain deferred S-wave-3 write-back uDMA BEFORE w_out uses VTCM/uDMA! */
 #ifdef __hexagon__
     if (wb3_inflight && dma_wb3) {
@@ -9494,14 +10345,6 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     (void)wb3_inflight;
     (void)dma_wb3;
 #endif
-
-    /* Wave-13C/G2 causal-only return: direct write into o_gated_out (copy only if aliased w/ z_rd!). */
-    if (o_gated_out != NULL) {
-        if (o_dst != o_gated_out) {
-            memcpy(o_gated_out, o_dst, (size_t)batch_k * 4096u * sizeof(float));
-        }
-        return Q4_OK;
-    }
 
     /* 7. Output projection: y_out[K, 2048] = ssm_out @ y_norm */
     c0 = q4_read_pcycles();
@@ -9660,6 +10503,9 @@ typedef struct {
     const uint8_t   *win_path;
     int              grouped;
     float           *s_tmp_pool; /* [nw, 128*128] only when gdn_state_dtype == 1 (FP16/BF16) */
+    uint32_t         tw_vtilde_mask;
+    q4_treewy_topo_t tw_topo;
+    uint8_t          accept_path[Q4_TREEWY_MAX_K];
     uint32_t         bf16_written_mask;
     uint32_t         f16_overflow;
 } dn_commit_job_t;
@@ -9674,6 +10520,8 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
     const size_t kv_base = (size_t)j->gslot * j->ctx->shadow.max_k * 6144u;
     const size_t gb_base = (size_t)j->gslot * j->ctx->shadow.max_k * 64u;
     float *s_loc = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * 128u * 128u) : NULL;
+    const int use_tw_cmt = (st->gdn_state_dtype == 0u &&
+                            ((j->tw_vtilde_mask >> j->gslot) & 1u) != 0u) ? 1 : 0;
 
     for (uint32_t vh = h0; vh < h1; vh++) {
         uint32_t qh = j->grouped ? (vh >> 1) : (vh & 15u);
@@ -9688,12 +10536,22 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
         const int commit_use_ref = 1;
 #endif
         if (st->gdn_state_dtype == 1u) dn_load_head_s_ctx(j->ctx, st, j->gslot, vh, S);
-        dn_head_step_path_f32(S, j->n_keep, j->win_path,
-                              j->ctx->shadow.gdn_kv_norm + kv_base, 6144u,
-                              qh * 128u, 2048u + vh * 128u,
-                              j->ctx->shadow.gdn_gb + gb_base, 64u, vh,
-                              j->ctx->shadow.gdn_gb + gb_base, 64u, 32u + vh,
-                              commit_use_ref);
+        if (use_tw_cmt) {
+            const float *k_base  = j->ctx->shadow.gdn_kv_norm + kv_base;
+            const float *vt_head = k_base + (size_t)j->ctx->shadow.max_k * 2048u
+                                   + (size_t)vh * j->ctx->shadow.max_k * 128u;
+            (void)dn_treewy_commit_path_safe(S, &j->tw_topo, j->accept_path, j->n_keep,
+                                             k_base + (size_t)qh * 128u, 2048u,
+                                             j->ctx->shadow.gdn_gb + gb_base + vh, 64u,
+                                             vt_head, NULL);
+        } else {
+            dn_head_step_path_f32(S, j->n_keep, j->win_path,
+                                  j->ctx->shadow.gdn_kv_norm + kv_base, 6144u,
+                                  qh * 128u, 2048u + vh * 128u,
+                                  j->ctx->shadow.gdn_gb + gb_base, 64u, vh,
+                                  j->ctx->shadow.gdn_gb + gb_base, 64u, 32u + vh,
+                                  commit_use_ref);
+        }
         if (st->gdn_state_dtype == 1u) {
             int p_bf = 0;
             dn_store_head_s_ctx(j->ctx, st, j->gslot, vh, S, &p_bf);
@@ -9733,6 +10591,14 @@ typedef struct __attribute__((aligned(64))) {
     int             dtype_is_f16;
     int             check_overflow;
     int             grouped;
+    /* Tier 1B: Overlapped 8T conv_hist commit while Wave-0 S-state uDMA is in flight! */
+    float          *conv_base;
+    const float    *qkv_base;
+    int             do_conv_commit;
+    /* Tier 2: Per-layer TreeWY rank-L commit (3.21x-3.86x) using zero-RAM v_tilde reuse! */
+    uint32_t        tw_vtilde_mask;
+    q4_treewy_topo_t tw_topo;
+    uint8_t         accept_path[Q4_TREEWY_MAX_K];
     uint32_t        bf16_head_mask[Q4_GDN_LAYERS];
     uint8_t         layer_promoted_f32[Q4_GDN_LAYERS];
     int             cur_wave_written;
@@ -9774,6 +10640,16 @@ static __attribute__((noinline)) void dn_commit_wave_pipe_worker_f32(void *arg, 
     const uint32_t nw_tot  = p->n_waves;
     const uint32_t ch      = p->commit_heads;
     const uint32_t wb      = ch * 128u * 128u * 4u;
+
+    /* Tier 1B: 8T parallel 30-layer conv1d history commit overlapped with Wave-0 S-state uDMA!
+     * conv_base/qkv_base are 100% disjoint from gdn_s_base -> zero barrier before Wave 0! */
+    if (p->do_conv_commit && p->conv_base && p->qkv_base) {
+        for (uint32_t g = wid; g < Q4_GDN_LAYERS; g += nw) {
+            float *chist     = p->conv_base + (size_t)g * 3u * Q4_GDN_QKV_DIM;
+            const float *qkv = p->qkv_base  + (size_t)g * p->max_k * 8192u;
+            dn_commit_conv_hist_path(chist, qkv, p->n_keep, p->win_path);
+        }
+    }
 
     for (uint32_t wi = 0u; wi < nw_tot; wi++) {
         const uint32_t seq      = wi + 1u;
@@ -9818,11 +10694,21 @@ static __attribute__((noinline)) void dn_commit_wave_pipe_worker_f32(void *arg, 
             const size_t   kv_base = (size_t)gslot * p->max_k * 6144u;
             const size_t   gb_base = (size_t)gslot * p->max_k * 64u;
             float *S = (float *)p->vslot_rd[cur_slot] + (size_t)hi * (128u * 128u);
-            dn_head_step_path_f32(S, p->n_keep, p->win_path,
-                                  p->kv_norm + kv_base, 6144u,
-                                  qh * 128u, 2048u + vh * 128u,
-                                  p->gb + gb_base, 64u, vh,
-                                  p->gb + gb_base, 64u, 32u + vh, 0);
+            if (((p->tw_vtilde_mask >> gslot) & 1u) != 0u) {
+                const float *k_base  = p->kv_norm + kv_base;
+                const float *vt_head = k_base + (size_t)p->max_k * 2048u
+                                       + (size_t)vh * p->max_k * 128u;
+                (void)dn_treewy_commit_path_safe(S, &p->tw_topo, p->accept_path, p->n_keep,
+                                                 k_base + (size_t)qh * 128u, 2048u,
+                                                 p->gb + gb_base + vh, 64u,
+                                                 vt_head, NULL);
+            } else {
+                dn_head_step_path_f32(S, p->n_keep, p->win_path,
+                                      p->kv_norm + kv_base, 6144u,
+                                      qh * 128u, 2048u + vh * 128u,
+                                      p->gb + gb_base, 64u, vh,
+                                      p->gb + gb_base, 64u, 32u + vh, 0);
+            }
         }
 
         if (n_other > 0u) {
@@ -9921,11 +10807,20 @@ static __attribute__((noinline)) void dn_commit_wave_pipe_worker(void *arg, uint
             } else {
                 S = (float *)p->vslot_rd[cur_slot] + (size_t)hi * (128u * 128u);
             }
-            dn_head_step_path_f32(S, p->n_keep, p->win_path,
-                                  p->kv_norm + kv_base, 6144u,
-                                  qh * 128u, 2048u + vh * 128u,
-                                  p->gb + gb_base, 64u, vh,
-                                  p->gb + gb_base, 64u, 32u + vh, 0);
+            if (((p->tw_vtilde_mask >> gslot) & 1u) != 0u) {
+                const float *k_src  = p->kv_norm + kv_base + (size_t)qh * 128u;
+                const float *vt_src = p->kv_norm + kv_base + (size_t)p->max_k * 2048u
+                                    + (size_t)vh * p->max_k * 128u;
+                (void)dn_treewy_commit_path_safe(
+                    S, &p->tw_topo, p->accept_path, p->n_keep,
+                    k_src, 2048u, p->gb + gb_base + vh, 64u, vt_src, NULL);
+            } else {
+                dn_head_step_path_f32(S, p->n_keep, p->win_path,
+                                      p->kv_norm + kv_base, 6144u,
+                                      qh * 128u, 2048u + vh * 128u,
+                                      p->gb + gb_base, 64u, vh,
+                                      p->gb + gb_base, 64u, 32u + vh, 0);
+            }
             if (out_f16 && !w_prom) {
                 uint16_t *dst16 = (uint16_t *)p->vslot_wr[cur_slot] + (size_t)hi * (128u * 128u);
                 if (out_bf16) {
@@ -10005,15 +10900,37 @@ static __attribute__((noinline)) void dn_commit_wave_pipe_worker(void *arg, uint
 }
 #endif
 
-/* Eager S-state commit for the layers specified in `layer_mask` (chist already committed). */
+/* Eager S-state commit for the layers specified in `layer_mask` (fuses 8T conv_hist when do_conv_commit!=0). */
+static void dn_commit_conv_hist_all_parallel(q4_engine_ctx_t *ctx, uint32_t n_keep,
+                                             const uint8_t *win_path) {
+    if (!ctx || !ctx->state || !ctx->state->gdn_conv_vaddr || !ctx->shadow.gdn_qkv || n_keep == 0u) return;
+    dn_commit_conv_job_t ccj;
+    ccj.conv_base = (float *)(uintptr_t)ctx->state->gdn_conv_vaddr;
+    ccj.qkv_base  = ctx->shadow.gdn_qkv;
+    ccj.max_k     = ctx->shadow.max_k;
+    ccj.n_keep    = n_keep;
+    ccj.win_path  = win_path;
+    const uint32_t nw = q4_session_n_workers(ctx->sess);
+    if (nw > 1u) {
+        q4_pool_dispatch(ctx->sess, dn_commit_conv_worker, &ccj);
+    } else {
+        dn_commit_conv_worker(&ccj, 0u, 1u);
+    }
+}
+
 static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
-                                  uint32_t n_keep, const uint8_t *win_path) {
+                                  uint32_t n_keep, const uint8_t *win_path,
+                                  int do_conv_commit, uint32_t tw_vtilde_mask,
+                                  const q4_treewy_topo_t *tw_topo,
+                                  const uint8_t *accept_path) {
     layer_mask &= Q4_GDN_LAYER_MASK_ALL;
     if (!ctx || !ctx->state || layer_mask == 0u || n_keep == 0u) return Q4_OK;
     const int grouped = (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_GDN_PAIR_GROUPED)) ? 1 : 0;
     const size_t layer_stride_b = (ctx->state->gdn_state_dtype == 1u)
                                 ? ((size_t)Q4_GDN_HEADS_V * 128u * 128u * sizeof(uint16_t))
                                 : ((size_t)Q4_GDN_HEADS_V * 128u * 128u * sizeof(float));
+    const uint32_t eff_tw_mask = (ctx->state->gdn_state_dtype == 0u && tw_topo && accept_path)
+                               ? (tw_vtilde_mask & layer_mask) : 0u;
 
 #ifdef __hexagon__
     if (ctx->state->gdn_state_dtype <= 1u && !ctx->shadow_was_ref && !ctx->dma_busy_moe &&
@@ -10122,6 +11039,17 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
             cp.dtype_is_f16   = (ctx->state->gdn_state_dtype == 1u) ? 1 : 0;
             cp.check_overflow = ((out_mask & ~bf_mask) != 0u) ? 1 : 0;
             cp.grouped        = grouped;
+            if (cp.waves_per_layer == 0u &&
+                do_conv_commit && ctx->state->gdn_conv_vaddr && ctx->shadow.gdn_qkv) {
+                cp.conv_base      = (float *)(uintptr_t)ctx->state->gdn_conv_vaddr;
+                cp.qkv_base       = ctx->shadow.gdn_qkv;
+                cp.do_conv_commit = 1;
+            }
+            if (eff_tw_mask != 0u) {
+                cp.tw_vtilde_mask = eff_tw_mask;
+                cp.tw_topo        = *tw_topo;
+                memcpy(cp.accept_path, accept_path, n_keep);
+            }
 
             uint8_t *w0_addr = NULL;
             uint32_t w0_b    = 0u;
@@ -10130,6 +11058,7 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
                 if (cp.waves_per_layer == 0u) {
                     q4_pool_dispatch(ctx->sess, dn_commit_wave_pipe_worker_f32, &cp);
                 } else {
+                    if (do_conv_commit) dn_commit_conv_hist_all_parallel(ctx, n_keep, win_path);
                     q4_pool_dispatch(ctx->sess, dn_commit_wave_pipe_worker, &cp);
                 }
                 ctx->gdn_s_dma_written |= layer_mask;
@@ -10160,6 +11089,9 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
     }
 #endif
 
+    if (do_conv_commit) {
+        dn_commit_conv_hist_all_parallel(ctx, n_keep, win_path);
+    }
     if ((ctx->gdn_s_f16_packed & layer_mask) != 0u) {
         q4_deltanet_materialize_s_f32(ctx, layer_mask);
     }
@@ -10181,7 +11113,19 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
             q4_dcache_invalidate(lp, layer_stride_b);
             ctx->gdn_s_dma_written &= ~gbit;
         }
-        dn_commit_job_t cj = { ctx, gslot, n_keep, win_path, grouped, s_tmp_pool, 0u, 0u };
+        dn_commit_job_t cj;
+        memset(&cj, 0, sizeof(cj));
+        cj.ctx            = ctx;
+        cj.gslot          = gslot;
+        cj.n_keep         = n_keep;
+        cj.win_path       = win_path;
+        cj.grouped        = grouped;
+        cj.s_tmp_pool     = s_tmp_pool;
+        cj.tw_vtilde_mask = eff_tw_mask;
+        if (eff_tw_mask != 0u) {
+            cj.tw_topo = *tw_topo;
+            memcpy(cj.accept_path, accept_path, n_keep);
+        }
         q4_pool_dispatch(ctx->sess, dn_commit_worker, &cj);
         if (ctx->state->gdn_state_dtype == 1u && cj.f16_overflow != 0u) {
             uint16_t *lp16 = (uint16_t *)((uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr
@@ -10205,20 +11149,40 @@ int q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *
     if (!ctx || !ctx->state || !ctx->shadow.active || n_keep > ctx->shadow.batch_k) {
         return Q4_ERR_INVALID_ARG;
     }
+    q4_treewy_topo_t tw_topo_cmt;
+    memset(&tw_topo_cmt, 0, sizeof(tw_topo_cmt));
+    uint32_t tw_vtilde_mask = dn_tw_cmt_take_all(ctx, &tw_topo_cmt);
     if (n_keep == 0u) return Q4_OK;
+
+    /* Validate accept_path against saved TreeWY topology before enabling Tier 2 rank-L commit.
+     * Note: once verify stored head-major v_tilde in ctx->shadow.gdn_kv_norm (tw_vtilde_mask != 0),
+     * we MUST commit via TreeWY (never silently reinterpret v_tilde as raw v), and invalid paths
+     * fail closed with Q4_ERR_INVALID_ARG! */
+    uint8_t accept_path[Q4_TREEWY_MAX_K];
+    memset(accept_path, 0, sizeof(accept_path));
+    if (tw_vtilde_mask != 0u) {
+        int path_ok = (ctx->state->gdn_state_dtype == 0u &&
+                       n_keep <= (uint32_t)tw_topo_cmt.k &&
+                       n_keep <= Q4_TREEWY_MAX_K) ? 1 : 0;
+        if (path_ok) {
+            for (uint32_t s = 0u; s < n_keep; ++s) {
+                accept_path[s] = win_path ? win_path[s] : (uint8_t)s;
+            }
+            if (accept_path[0] != 0u) path_ok = 0;
+            for (uint32_t s = 1u; s < n_keep && path_ok; ++s) {
+                if (accept_path[s] >= tw_topo_cmt.k ||
+                    tw_topo_cmt.parent[accept_path[s]] != accept_path[s - 1u]) {
+                    path_ok = 0;
+                }
+            }
+        }
+        if (!path_ok) return Q4_ERR_INVALID_ARG;
+    }
 
     /* Flush any stale deferred layers from an earlier cycle before updating shadow/commit state. */
     if (dn_defer_has_pending_ctx(ctx)) {
         int frc = dn_defer_flush_layers(ctx, Q4_GDN_LAYER_MASK_ALL);
         if (frc != Q4_OK) return frc;
-    }
-
-    /* Always commit causal conv1d history synchronously (30 x 96 KiB L2-hot memcpy). */
-    for (uint32_t gslot = 0u; gslot < Q4_GDN_LAYERS; gslot++) {
-        float *chist = (float *)(uintptr_t)ctx->state->gdn_conv_vaddr
-                       + (size_t)gslot * 3u * Q4_GDN_QKV_DIM;
-        const float *qkv = ctx->shadow.gdn_qkv + (size_t)gslot * ctx->shadow.max_k * 8192u;
-        dn_commit_conv_hist_path(chist, qkv, n_keep, win_path);
     }
 
 #ifdef __hexagon__
@@ -10238,6 +11202,7 @@ int q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *
                              ctx->dbg.buf == NULL &&
                              n_keep <= Q4_TREEWY_MAX_K) ? 1 : 0;
     if (can_defer_s) {
+        dn_commit_conv_hist_all_parallel(ctx, n_keep, win_path);
         /* If another context holds a pending deferred commit aliasing this same state/slab,
          * flush it first so two contexts never alias uncommitted deferred state! */
         int alias_busy = 0;
@@ -10285,10 +11250,13 @@ int q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *
         }
         dn_defer_unlock();
         /* All 4 deferred slots hold live pending commits -> fail-closed eager commit below! */
+        return dn_commit_eager_layers(ctx, Q4_GDN_LAYER_MASK_ALL, n_keep, win_path,
+                                      0, tw_vtilde_mask, &tw_topo_cmt, accept_path);
     }
 #endif
 
-    return dn_commit_eager_layers(ctx, Q4_GDN_LAYER_MASK_ALL, n_keep, win_path);
+    return dn_commit_eager_layers(ctx, Q4_GDN_LAYER_MASK_ALL, n_keep, win_path,
+                                  1, tw_vtilde_mask, &tw_topo_cmt, accept_path);
 }
 
 int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
