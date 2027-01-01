@@ -253,49 +253,192 @@ void q4_img_parallel_run(uint32_t n_tasks, q4_img_par_fn fn, void *arg) {
  * 3. Row Dequantizers (Exact Match to dsp_img/img_gemm.c & pack_image_q4img.py)
  * ========================================================================= */
 
+static inline bool q4_img_mul_u64_ok(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0ULL && b > UINT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool q4_img_add_u64_ok(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > UINT64_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
+static inline bool q4_img_align128_u64_ok(uint64_t v, uint64_t *out) {
+    if (v > UINT64_MAX - 127ULL) return false;
+    *out = (v + 127ULL) & ~127ULL;
+    return true;
+}
+
+/* Compute exact minimum valid byte size for non-CROTON_V2 2D weight tensors.
+ * Returns false on invalid/unknown qtype, zero dimensions, or 64-bit overflow. */
+static bool q4_img_td_min_bytes(const q4_img_tensor_desc_t *td, uint64_t *out_min_bytes) {
+    if (!td || !out_min_bytes) return false;
+    const uint64_t N = (uint64_t)td->dims[0];
+    const uint64_t K = (uint64_t)td->dims[1];
+    if (N == 0ULL || K == 0ULL) return false;
+
+    if (td->qtype == (uint16_t)Q4_QT_F32) {
+        uint64_t nk = 0ULL, tot = 0ULL;
+        if (!q4_img_mul_u64_ok(N, K, &nk) || !q4_img_mul_u64_ok(nk, (uint64_t)sizeof(float), &tot)) {
+            return false;
+        }
+        *out_min_bytes = tot;
+        return true;
+    }
+    if (td->qtype == (uint16_t)Q4_QT_BF16) {
+        uint64_t nk = 0ULL, tot = 0ULL;
+        if (!q4_img_mul_u64_ok(N, K, &nk) || !q4_img_mul_u64_ok(nk, (uint64_t)sizeof(uint16_t), &tot)) {
+            return false;
+        }
+        *out_min_bytes = tot;
+        return true;
+    }
+    if (td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
+        (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 && td->layout_mode == (uint8_t)Q4_LAYOUT_ROW_MAJOR)) {
+        uint64_t q_bytes = 0ULL, scale_off = 0ULL, s_cnt = 0ULL, s_bytes = 0ULL, s_end = 0ULL;
+        if (!q4_img_mul_u64_ok(N, K, &q_bytes)) return false;
+        if (td->plane_off[1] != 0u) {
+            scale_off = (uint64_t)td->plane_off[1];
+        } else {
+            if (!q4_img_align128_u64_ok(q_bytes, &scale_off)) return false;
+        }
+        if (td->plane_off[2] == 64u) {
+            const uint64_t ng = (K + 63ULL) >> 6;
+            if (!q4_img_mul_u64_ok(N, ng, &s_cnt)) return false;
+        } else {
+            s_cnt = N;
+        }
+        if (!q4_img_mul_u64_ok(s_cnt, (uint64_t)sizeof(float), &s_bytes) ||
+            !q4_img_add_u64_ok(scale_off, s_bytes, &s_end)) {
+            return false;
+        }
+        *out_min_bytes = (s_end > q_bytes) ? s_end : q_bytes;
+        return true;
+    }
+    if (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64) {
+        const uint64_t ng       = (K + 63ULL) >> 6;
+        const uint64_t tile_q_b = 32ULL * K;
+        const uint64_t tile_s_b = 32ULL * ng * 2ULL;
+        uint64_t tile_b = 0ULL, last_tile_off = 0ULL, sr_base = 0ULL, sr_end = 0ULL;
+        if (!q4_img_add_u64_ok(tile_q_b, tile_s_b, &tile_b)) return false;
+        const uint64_t last_tile = (N - 1ULL) >> 5;
+        const uint64_t last_r1   = ((N - 1ULL) & 31ULL) + 1ULL;
+        if (!q4_img_mul_u64_ok(last_tile, tile_b, &last_tile_off) ||
+            !q4_img_add_u64_ok(last_tile_off, tile_q_b, &sr_base) ||
+            !q4_img_add_u64_ok(sr_base, last_r1 * ng * 2ULL, &sr_end)) {
+            return false;
+        }
+        *out_min_bytes = sr_end;
+        return true;
+    }
+    if (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64) {
+        const uint64_t ng       = (K + 63ULL) >> 6;
+        const uint64_t row_q_b  = (K + 1ULL) >> 1;
+        const uint64_t tile_q_b = 32ULL * row_q_b;
+        const uint64_t tile_s_b = 32ULL * ng * 2ULL;
+        uint64_t tile_b = 0ULL, last_tile_off = 0ULL, sr_base = 0ULL, sr_end = 0ULL;
+        if (!q4_img_add_u64_ok(tile_q_b, tile_s_b, &tile_b)) return false;
+        const uint64_t last_tile = (N - 1ULL) >> 5;
+        const uint64_t last_r1   = ((N - 1ULL) & 31ULL) + 1ULL;
+        if (!q4_img_mul_u64_ok(last_tile, tile_b, &last_tile_off) ||
+            !q4_img_add_u64_ok(last_tile_off, tile_q_b, &sr_base) ||
+            !q4_img_add_u64_ok(sr_base, last_r1 * ng * 2ULL, &sr_end)) {
+            return false;
+        }
+        *out_min_bytes = sr_end;
+        return true;
+    }
+    return false;
+}
+
 void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
                                const uint8_t *w_bytes,
                                uint32_t row,
                                float *out_row) {
     if (!td || !w_bytes || !out_row || td->dims[1] == 0u) return;
     const uint32_t K = td->dims[1];
+    /* Fail closed on zero/overflowing byte_size or out-of-range row (never widen 0 -> SIZE_MAX). */
+    if (td->byte_size == 0ULL || td->byte_size > (uint64_t)SIZE_MAX ||
+        (td->dims[0] > 0u && row >= td->dims[0])) {
+        memset(out_row, 0, (size_t)K * sizeof(float));
+        return;
+    }
     const float inv_sh = exp2_neg_bias(td->scale_exp_bias);
-    const size_t max_bytes = (td->byte_size > 0ULL) ? (size_t)td->byte_size : SIZE_MAX;
+    const size_t max_bytes = (size_t)td->byte_size;
 
     if (td->qtype == (uint16_t)Q4_QT_F32) {
-        memcpy(out_row, w_bytes + (size_t)row * K * sizeof(float), (size_t)K * sizeof(float));
+        const uint64_t row_b = (uint64_t)K * (uint64_t)sizeof(float);
+        uint64_t off = 0ULL;
+        if (!q4_img_mul_u64_ok((uint64_t)row, row_b, &off) ||
+            off > (uint64_t)max_bytes || row_b > (uint64_t)max_bytes - off) {
+            memset(out_row, 0, (size_t)K * sizeof(float));
+            return;
+        }
+        memcpy(out_row, w_bytes + (size_t)off, (size_t)row_b);
         return;
     }
     if (td->qtype == (uint16_t)Q4_QT_BF16) {
-        const uint16_t *src = (const uint16_t *)(w_bytes + (size_t)row * K * sizeof(uint16_t));
+        const uint64_t row_b = (uint64_t)K * (uint64_t)sizeof(uint16_t);
+        uint64_t off = 0ULL;
+        if (!q4_img_mul_u64_ok((uint64_t)row, row_b, &off) ||
+            off > (uint64_t)max_bytes || row_b > (uint64_t)max_bytes - off) {
+            memset(out_row, 0, (size_t)K * sizeof(float));
+            return;
+        }
+        const uint16_t *src = (const uint16_t *)(w_bytes + (size_t)off);
         for (uint32_t k = 0u; k < K; k++) out_row[k] = q4_img_bf16_to_f32(src[k]);
         return;
     }
     if (td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3) {
-        const uint8_t *qrow = w_bytes + (size_t)row * K;
-        const size_t scale_off = td->plane_off[1]
-            ? (size_t)td->plane_off[1]
-            : ((((size_t)td->dims[0] * K) + 127u) & ~(size_t)127u);
+        uint64_t q_off = 0ULL;
+        if (!q4_img_mul_u64_ok((uint64_t)row, (uint64_t)K, &q_off) ||
+            q_off > (uint64_t)max_bytes || (uint64_t)K > (uint64_t)max_bytes - q_off) {
+            memset(out_row, 0, (size_t)K * sizeof(float));
+            return;
+        }
+        const uint8_t *qrow = w_bytes + (size_t)q_off;
+        uint64_t scale_off = 0ULL;
+        if (td->plane_off[1] != 0u) {
+            scale_off = (uint64_t)td->plane_off[1];
+        } else {
+            uint64_t nk = 0ULL;
+            if (!q4_img_mul_u64_ok((uint64_t)td->dims[0], (uint64_t)K, &nk) ||
+                !q4_img_align128_u64_ok(nk, &scale_off)) {
+                memset(out_row, 0, (size_t)K * sizeof(float));
+                return;
+            }
+        }
         const uint32_t sg = td->plane_off[2];
         if (sg == 64u) {
-            const uint32_t ng = (K + 63u) >> 6;
-            const size_t sr_off = scale_off + (size_t)row * ng * sizeof(float);
+            const uint32_t ng = (uint32_t)(((uint64_t)K + 63ULL) >> 6);
+            uint64_t row_s_b = 0ULL, sr_off = 0ULL;
+            if (!q4_img_mul_u64_ok((uint64_t)row, (uint64_t)ng * (uint64_t)sizeof(float), &row_s_b) ||
+                !q4_img_add_u64_ok(scale_off, row_s_b, &sr_off)) {
+                memset(out_row, 0, (size_t)K * sizeof(float));
+                return;
+            }
             for (uint32_t g = 0u; g < ng; g++) {
                 const uint32_t c0  = g * 64u;
                 const uint32_t rem = K - c0;
                 const uint32_t cnt = (rem < 64u) ? rem : 64u;
-                const size_t s_pos = sr_off + (size_t)g * sizeof(float);
-                if (s_pos + sizeof(float) <= max_bytes) {
-                    const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+                uint64_t s_pos = 0ULL;
+                if (q4_img_add_u64_ok(sr_off, (uint64_t)g * (uint64_t)sizeof(float), &s_pos) &&
+                    s_pos <= (uint64_t)max_bytes &&
+                    (uint64_t)sizeof(float) <= (uint64_t)max_bytes - s_pos) {
+                    const float s = rd_f32_le(w_bytes + (size_t)s_pos) * inv_sh;
                     q4_arm64_fp8_e4m3_unpack_f32(qrow + c0, out_row + c0, cnt, s);
                 } else {
                     memset(out_row + c0, 0, (size_t)cnt * sizeof(float));
                 }
             }
         } else {
-            const size_t s_pos = scale_off + (size_t)row * sizeof(float);
-            if (s_pos + sizeof(float) <= max_bytes) {
-                const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+            uint64_t s_pos = 0ULL;
+            if (q4_img_add_u64_ok(scale_off, (uint64_t)row * (uint64_t)sizeof(float), &s_pos) &&
+                s_pos <= (uint64_t)max_bytes &&
+                (uint64_t)sizeof(float) <= (uint64_t)max_bytes - s_pos) {
+                const float s = rd_f32_le(w_bytes + (size_t)s_pos) * inv_sh;
                 q4_arm64_fp8_e4m3_unpack_f32(qrow, out_row, K, s);
             } else {
                 memset(out_row, 0, (size_t)K * sizeof(float));
@@ -307,21 +450,42 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
         if (td->layout_mode == (uint8_t)Q4_LAYOUT_ROW_MAJOR) {
             /* #1199/#1200 Chained-K Q8_ROW (+ optional FWHT-64):
              * int8_t[N, K] at plane_off[0]=0, float32 scales at plane_off[1]=align128(N*K) */
-            const int8_t *qrow = (const int8_t *)(w_bytes + (size_t)row * K);
-            const size_t scale_off = td->plane_off[1]
-                ? (size_t)td->plane_off[1]
-                : ((((size_t)td->dims[0] * K) + 127u) & ~(size_t)127u);
+            uint64_t q_off = 0ULL;
+            if (!q4_img_mul_u64_ok((uint64_t)row, (uint64_t)K, &q_off) ||
+                q_off > (uint64_t)max_bytes || (uint64_t)K > (uint64_t)max_bytes - q_off) {
+                memset(out_row, 0, (size_t)K * sizeof(float));
+                return;
+            }
+            const int8_t *qrow = (const int8_t *)(w_bytes + (size_t)q_off);
+            uint64_t scale_off = 0ULL;
+            if (td->plane_off[1] != 0u) {
+                scale_off = (uint64_t)td->plane_off[1];
+            } else {
+                uint64_t nk = 0ULL;
+                if (!q4_img_mul_u64_ok((uint64_t)td->dims[0], (uint64_t)K, &nk) ||
+                    !q4_img_align128_u64_ok(nk, &scale_off)) {
+                    memset(out_row, 0, (size_t)K * sizeof(float));
+                    return;
+                }
+            }
             const uint32_t sg = td->plane_off[2];
             if (sg == 64u) {
-                const uint32_t ng = (K + 63u) >> 6;
-                const size_t sr_off = scale_off + (size_t)row * ng * sizeof(float);
+                const uint32_t ng = (uint32_t)(((uint64_t)K + 63ULL) >> 6);
+                uint64_t row_s_b = 0ULL, sr_off = 0ULL;
+                if (!q4_img_mul_u64_ok((uint64_t)row, (uint64_t)ng * (uint64_t)sizeof(float), &row_s_b) ||
+                    !q4_img_add_u64_ok(scale_off, row_s_b, &sr_off)) {
+                    memset(out_row, 0, (size_t)K * sizeof(float));
+                    return;
+                }
                 for (uint32_t g = 0u; g < ng; g++) {
                     const uint32_t c0  = g * 64u;
                     const uint32_t rem = K - c0;
                     const uint32_t cnt = (rem < 64u) ? rem : 64u;
-                    const size_t s_pos = sr_off + (size_t)g * sizeof(float);
-                    if (s_pos + sizeof(float) <= max_bytes) {
-                        const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+                    uint64_t s_pos = 0ULL;
+                    if (q4_img_add_u64_ok(sr_off, (uint64_t)g * (uint64_t)sizeof(float), &s_pos) &&
+                        s_pos <= (uint64_t)max_bytes &&
+                        (uint64_t)sizeof(float) <= (uint64_t)max_bytes - s_pos) {
+                        const float s = rd_f32_le(w_bytes + (size_t)s_pos) * inv_sh;
                         const int8_t *qg = qrow + c0;
                         float *og = out_row + c0;
                         for (uint32_t i = 0u; i < cnt; i++) og[i] = (float)qg[i] * s;
@@ -330,9 +494,11 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
                     }
                 }
             } else {
-                const size_t s_pos = scale_off + (size_t)row * sizeof(float);
-                if (s_pos + sizeof(float) <= max_bytes) {
-                    const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+                uint64_t s_pos = 0ULL;
+                if (q4_img_add_u64_ok(scale_off, (uint64_t)row * (uint64_t)sizeof(float), &s_pos) &&
+                    s_pos <= (uint64_t)max_bytes &&
+                    (uint64_t)sizeof(float) <= (uint64_t)max_bytes - s_pos) {
+                    const float s = rd_f32_le(w_bytes + (size_t)s_pos) * inv_sh;
                     for (uint32_t k = 0u; k < K; k++) out_row[k] = (float)qrow[k] * s;
                 } else {
                     memset(out_row, 0, (size_t)K * sizeof(float));
@@ -342,23 +508,31 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
         }
         const uint32_t tile_idx = row >> 5;
         const uint32_t r        = row & 31u;
-        const uint32_t ng       = (K + 63u) >> 6;
-        const size_t   tile_q_b = (size_t)32u * K;
-        const size_t   tile_s_b = (size_t)32u * ng * 2u;
-        const size_t   tile_b   = tile_q_b + tile_s_b;
-        const size_t   tile_off = (size_t)tile_idx * tile_b;
-        const size_t   qr_off   = tile_off + (size_t)r * K;
-        const size_t   sr_off   = tile_off + tile_q_b + (size_t)r * ng * 2u;
+        const uint64_t ng64     = ((uint64_t)K + 63ULL) >> 6;
+        const uint32_t ng       = (uint32_t)ng64;
+        const uint64_t tile_q_b = 32ULL * (uint64_t)K;
+        const uint64_t tile_s_b = 32ULL * ng64 * 2ULL;
+        uint64_t tile_b = 0ULL, tile_off = 0ULL, qr_off = 0ULL, sr_off = 0ULL;
         memset(out_row, 0, (size_t)K * sizeof(float));
+        if (!q4_img_add_u64_ok(tile_q_b, tile_s_b, &tile_b) ||
+            !q4_img_mul_u64_ok((uint64_t)tile_idx, tile_b, &tile_off) ||
+            !q4_img_add_u64_ok(tile_off, (uint64_t)r * (uint64_t)K, &qr_off) ||
+            !q4_img_add_u64_ok(tile_off, tile_q_b + (uint64_t)r * ng64 * 2ULL, &sr_off)) {
+            return;
+        }
         for (uint32_t g = 0u; g < ng; g++) {
             const uint32_t c0  = g * 64u;
             const uint32_t rem = K - c0;
             const uint32_t cnt = (rem < 64u) ? rem : 64u;
-            const size_t s_pos = sr_off + (size_t)g * 2u;
-            const size_t q_pos = qr_off + c0;
-            if (s_pos + 2u > max_bytes || q_pos + cnt > max_bytes) continue;
-            const float s = q4_img_fp16_to_f32(rd_u16_le(w_bytes + s_pos)) * inv_sh;
-            const int8_t *qg = (const int8_t *)(w_bytes + q_pos);
+            uint64_t s_pos = 0ULL, q_pos = 0ULL;
+            if (!q4_img_add_u64_ok(sr_off, (uint64_t)g * 2ULL, &s_pos) ||
+                !q4_img_add_u64_ok(qr_off, (uint64_t)c0, &q_pos) ||
+                s_pos > (uint64_t)max_bytes || 2ULL > (uint64_t)max_bytes - s_pos ||
+                q_pos > (uint64_t)max_bytes || (uint64_t)cnt > (uint64_t)max_bytes - q_pos) {
+                continue;
+            }
+            const float s = q4_img_fp16_to_f32(rd_u16_le(w_bytes + (size_t)s_pos)) * inv_sh;
+            const int8_t *qg = (const int8_t *)(w_bytes + (size_t)q_pos);
             float *og = out_row + c0;
             for (uint32_t i = 0u; i < cnt; i++) og[i] = (float)qg[i] * s;
         }
@@ -367,33 +541,40 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
     if (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64) {
         const uint32_t tile_idx = row >> 5;
         const uint32_t r        = row & 31u;
-        const uint32_t ng       = (K + 63u) >> 6;
-        const size_t   row_q_b  = (size_t)((K + 1u) >> 1);
-        const size_t   tile_q_b = (size_t)32u * row_q_b;
-        const size_t   tile_s_b = (size_t)32u * ng * 2u;
-        const size_t   tile_b   = tile_q_b + tile_s_b;
-        const size_t   tile_off = (size_t)tile_idx * tile_b;
-        const size_t   qr_off   = tile_off + (size_t)r * row_q_b;
-        const size_t   sr_off   = tile_off + tile_q_b + (size_t)r * ng * 2u;
+        const uint64_t ng64     = ((uint64_t)K + 63ULL) >> 6;
+        const uint32_t ng       = (uint32_t)ng64;
+        const uint64_t row_q_b  = ((uint64_t)K + 1ULL) >> 1;
+        const uint64_t tile_q_b = 32ULL * row_q_b;
+        const uint64_t tile_s_b = 32ULL * ng64 * 2ULL;
+        uint64_t tile_b = 0ULL, tile_off = 0ULL, qr_off = 0ULL, sr_off = 0ULL;
         memset(out_row, 0, (size_t)K * sizeof(float));
+        if (!q4_img_add_u64_ok(tile_q_b, tile_s_b, &tile_b) ||
+            !q4_img_mul_u64_ok((uint64_t)tile_idx, tile_b, &tile_off) ||
+            !q4_img_add_u64_ok(tile_off, (uint64_t)r * row_q_b, &qr_off) ||
+            !q4_img_add_u64_ok(tile_off, tile_q_b + (uint64_t)r * ng64 * 2ULL, &sr_off) ||
+            qr_off >= (uint64_t)max_bytes) {
+            return;
+        }
+        const uint64_t avail_row_b = (uint64_t)max_bytes - qr_off;
+        const uint64_t row_end = qr_off + ((row_q_b < avail_row_b) ? row_q_b : avail_row_b);
         for (uint32_t c = 0u; c < K; c += 256u) {
             const uint32_t g0      = c >> 6;
-            const size_t   blk_off = qr_off + (size_t)(c >> 1);
-            const size_t   row_end = (qr_off + row_q_b < max_bytes) ? (qr_off + row_q_b) : max_bytes;
+            const uint64_t blk_off = qr_off + (uint64_t)(c >> 1);
             if (blk_off >= row_end) break;
-            const size_t rem_b = row_end - blk_off;
+            const size_t rem_b = (size_t)(row_end - blk_off);
 
             float sc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             for (uint32_t j = 0u; j < 4u; j++) {
                 if (g0 + j < ng) {
-                    const size_t s_pos = sr_off + (size_t)(g0 + j) * 2u;
-                    if (s_pos + 2u <= max_bytes) {
-                        sc[j] = q4_img_fp16_to_f32(rd_u16_le(w_bytes + s_pos)) * inv_sh;
+                    uint64_t s_pos = 0ULL;
+                    if (q4_img_add_u64_ok(sr_off, (uint64_t)(g0 + j) * 2ULL, &s_pos) &&
+                        s_pos <= (uint64_t)max_bytes && 2ULL <= (uint64_t)max_bytes - s_pos) {
+                        sc[j] = q4_img_fp16_to_f32(rd_u16_le(w_bytes + (size_t)s_pos)) * inv_sh;
                     }
                 }
             }
 
-            const uint8_t *blk = w_bytes + blk_off;
+            const uint8_t *blk = w_bytes + (size_t)blk_off;
             if (c + 256u <= K && rem_b >= 128u) {
                 for (uint32_t i = 0u; i < 64u; i++) {
                     const uint8_t b0 = blk[i];
@@ -1360,6 +1541,17 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
                                          X + (size_t)m_done * K,
                                          Y + (size_t)m_done * y_stride,
                                          M - m_done, y_stride, accum);
+    }
+
+    /* Fail-closed weight payload bounds validation for all non-CROTON_V2 weights
+     * (protects both DSP dispatch, M<=4 NEON fast paths, and row-dequant GEMM workers). */
+    {
+        uint64_t min_w_bytes = 0ULL;
+        if (!q4_img_td_min_bytes(td, &min_w_bytes) ||
+            td->byte_size < min_w_bytes ||
+            td->byte_size > (uint64_t)SIZE_MAX) {
+            return Q4_IMG_ERR_FORMAT;
+        }
     }
 
     /* Tiny M<=4 W4_G64 MoE experts & M<=4 BF16 projections (e.g. M=1 adaLN_w 15360x256)

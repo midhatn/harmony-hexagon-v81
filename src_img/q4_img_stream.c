@@ -8,14 +8,20 @@
  * across Hexagon v81 dma40 (or v79 pinned T1) ping-pong buffers.
  */
 
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+_Static_assert(sizeof(off_t) >= 8, "q4_img_stream requires 64-bit off_t for >2 GiB .q4img containers");
 
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
@@ -71,8 +77,11 @@ struct q4_img_stream {
     bool              dma40_active;
 };
 
-static size_t align_up_sz(size_t v, size_t a) {
-    return (v + (a - 1u)) & ~(a - 1u);
+static bool align_up_sz_checked(size_t v, size_t a, size_t *out) {
+    if (a == 0u || (a & (a - 1u)) != 0u || !out) return false;
+    if (v > SIZE_MAX - (a - 1u)) return false;
+    *out = (v + (a - 1u)) & ~(a - 1u);
+    return true;
 }
 
 static void slot_free_storage_locked(q4_img_stream_t *st, stream_slot_t *sl) {
@@ -98,16 +107,24 @@ static void slot_free_storage_locked(q4_img_stream_t *st, stream_slot_t *sl) {
 }
 
 static int slot_ensure_storage_locked(q4_img_stream_t *st, stream_slot_t *sl, size_t need_bytes) {
+    size_t need_aligned = 0u;
+    if (!align_up_sz_checked(need_bytes, Q4_IMG_STREAM_ALIGN_BYTES, &need_aligned)) {
+        return Q4_IMG_ERR_OOM;
+    }
     size_t target = (need_bytes > st->default_slot_bytes) ? need_bytes : st->default_slot_bytes;
-    size_t aligned = align_up_sz(target, Q4_IMG_STREAM_ALIGN_BYTES);
+    size_t aligned = 0u;
+    if (!align_up_sz_checked(target, Q4_IMG_STREAM_ALIGN_BYTES, &aligned)) {
+        return Q4_IMG_ERR_OOM;
+    }
     if (aligned == 0u) aligned = Q4_IMG_STREAM_ALIGN_BYTES;
-    if (sl->host_ptr && sl->cap_bytes >= align_up_sz(need_bytes, Q4_IMG_STREAM_ALIGN_BYTES)) {
+    if (sl->host_ptr && sl->cap_bytes >= need_aligned) {
         return Q4_IMG_OK;
     }
 
     if (sl->host_ptr) slot_free_storage_locked(st, sl);
 
-    if (st->active_staging_bytes + (uint64_t)aligned > Q4_IMG_STREAM_MAX_RAM_BYTES) {
+    if ((uint64_t)aligned > Q4_IMG_STREAM_MAX_RAM_BYTES ||
+        st->active_staging_bytes > Q4_IMG_STREAM_MAX_RAM_BYTES - (uint64_t)aligned) {
         return Q4_IMG_ERR_OOM;
     }
 
@@ -305,12 +322,22 @@ q4_img_stream_t *q4_img_stream_create(q4_img_fastrpc_t *rpc,
     q4_img_stream_t *st = (q4_img_stream_t *)calloc(1u, sizeof(*st));
     if (!st) return NULL;
     st->rpc = rpc;
-    st->default_slot_bytes = (slot_bytes >= Q4_IMG_STREAM_ALIGN_BYTES)
-                           ? align_up_sz(slot_bytes, Q4_IMG_STREAM_ALIGN_BYTES)
-                           : (16u * 1024u * 1024u);
-    st->chunk_bytes = (chunk_bytes >= Q4_IMG_STREAM_ALIGN_BYTES)
-                    ? align_up_sz(chunk_bytes, Q4_IMG_STREAM_ALIGN_BYTES)
-                    : Q4_IMG_STREAM_CHUNK_BYTES;
+    if (slot_bytes >= Q4_IMG_STREAM_ALIGN_BYTES) {
+        if (!align_up_sz_checked(slot_bytes, Q4_IMG_STREAM_ALIGN_BYTES, &st->default_slot_bytes)) {
+            free(st);
+            return NULL;
+        }
+    } else {
+        st->default_slot_bytes = 16u * 1024u * 1024u;
+    }
+    if (chunk_bytes >= Q4_IMG_STREAM_ALIGN_BYTES) {
+        if (!align_up_sz_checked(chunk_bytes, Q4_IMG_STREAM_ALIGN_BYTES, &st->chunk_bytes)) {
+            free(st);
+            return NULL;
+        }
+    } else {
+        st->chunk_bytes = Q4_IMG_STREAM_CHUNK_BYTES;
+    }
     st->slots[0].dmabuf_fd = -1;
     st->slots[1].dmabuf_fd = -1;
     pthread_mutex_init(&st->mu, NULL);

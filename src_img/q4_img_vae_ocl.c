@@ -3099,6 +3099,7 @@ struct q4_img_vae_ocl_cache {
     uint32_t            n_recs;
     bool                rec_valid;
     bool                rec_capturing;
+    bool                rec_open;
     uint32_t            rec_chunk_dispatches;
     ocl_rec_key_t       rec_key;
 
@@ -3111,8 +3112,22 @@ struct q4_img_vae_ocl_cache {
     ocl_flux2_weights_t flux2;
 };
 
+static bool ocl_cache_end_open_recording(q4_img_vae_ocl_cache_t *c) {
+    if (!c || !c->rec_open) return true;
+    c->rec_open = false;
+    if (!c->ctx_ready || !c->o.cl.EndRecordingQCOM ||
+        c->n_recs == 0u || c->n_recs > Q4_OCL_MAX_RECS) {
+        return false;
+    }
+    ocl_recording_qcom rec = c->recs[c->n_recs - 1u];
+    if (!rec) return false;
+    return (c->o.cl.EndRecordingQCOM(rec) == OCL_SUCCESS);
+}
+
 static void ocl_cache_clear_recordings(q4_img_vae_ocl_cache_t *c) {
     if (!c) return;
+    /* Always close any active recording before clReleaseRecordingQCOM (prevents open q_rec). */
+    (void)ocl_cache_end_open_recording(c);
     if (c->ctx_ready && c->o.cl.ReleaseRecordingQCOM) {
         for (uint32_t i = 0u; i < c->n_recs && i < Q4_OCL_MAX_RECS; i++) {
             if (c->recs[i]) {
@@ -3124,6 +3139,7 @@ static void ocl_cache_clear_recordings(q4_img_vae_ocl_cache_t *c) {
     c->n_recs               = 0u;
     c->rec_valid            = false;
     c->rec_capturing        = false;
+    c->rec_open             = false;
     c->rec_chunk_dispatches = 0u;
     memset(&c->rec_key, 0, sizeof(c->rec_key));
 }
@@ -3392,15 +3408,16 @@ static bool ocl_ndrange(q4_img_vae_ocl_cache_t *c, ocl_kernel k,
                         ocl_uint dim, const size_t *g, const size_t *l) {
     ocl_vae_ctx_t *o = &c->o;
     if (c->rec_capturing) {
-        if (c->n_recs == 0u || c->rec_chunk_dispatches >= o->rec_max_size) {
-            if (c->n_recs > 0u) {
-                if (o->cl.EndRecordingQCOM(c->recs[c->n_recs - 1u]) != OCL_SUCCESS) return false;
+        if (!c->rec_open || c->rec_chunk_dispatches >= o->rec_max_size) {
+            if (c->rec_open) {
+                if (!ocl_cache_end_open_recording(c)) return false;
             }
             if (c->n_recs >= Q4_OCL_MAX_RECS) return false;
             ocl_int rerr = OCL_SUCCESS;
             ocl_recording_qcom rec = o->cl.NewRecordingQCOM(o->q_rec, &rerr);
             if (!rec || rerr != OCL_SUCCESS) return false;
             c->recs[c->n_recs++]    = rec;
+            c->rec_open             = true;
             c->rec_chunk_dispatches = 0u;
         }
         if (o->cl.EnqueueNDRangeKernel(o->q_rec, k, dim, NULL, g, l, 0u, NULL, NULL) != OCL_SUCCESS) {
@@ -3584,6 +3601,7 @@ static bool ocl_enq_conv(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *cw,
     bool ok = true;
 
     if (cw->k_h == 1u) {
+        if (x_is_img2d || cw->w_f16 == NULL) return false;
         const uint32_t sp = H * W;
         ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 0, sizeof(ocl_mem),  &x_in)      == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 1, sizeof(ocl_mem),  &cw->w_f16) == OCL_SUCCESS);
@@ -3624,6 +3642,9 @@ static bool ocl_enq_conv(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *cw,
         size_t l[3] = { 16u, 4u, 1u };
         return ok && ocl_ndrange(c, k, 3u, g, l);
     }
+
+    /* Fail closed: never pass CL_MEM_OBJECT_IMAGE2D handle to buffer-backed __global half4* kernels. */
+    if (x_is_img2d) return false;
 
     if (cw->w_img != NULL && !x_is_img2d && o->k_conv3x3_bufx_wimg_2x4) {
         ocl_kernel k = o->k_conv3x3_bufx_wimg_2x4;
@@ -4019,13 +4040,12 @@ static int wan_vae_decode_ocl_locked(q4_img_vae_ocl_cache_t *c,
                     bool rok = wan_vae_enqueue_graph(c, h_lat, w_lat, divide_by_scaling_factor,
                                                      clamp_neg1_pos1, use_img2d_act, use_fused_up2x, &t_prof);
                     c->rec_capturing = false;
-                    if (rok && c->n_recs > 0u) {
-                        if (o->cl.EndRecordingQCOM(c->recs[c->n_recs - 1u]) == OCL_SUCCESS) {
-                            c->rec_valid = true;
-                            c->rec_key   = want_key;
-                        } else {
-                            rok = false;
-                        }
+                    const bool end_ok = ocl_cache_end_open_recording(c);
+                    if (rok && end_ok && c->n_recs > 0u) {
+                        c->rec_valid = true;
+                        c->rec_key   = want_key;
+                    } else {
+                        rok = false;
                     }
                     if (!rok) {
                         ocl_cache_clear_recordings(c);
@@ -4445,13 +4465,12 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                     bool rok = flux2_vae_enqueue_graph(c, H0, W0, clamp_neg1_pos1,
                                                        use_img2d_act, use_fused_up2x, &t_prof);
                     c->rec_capturing = false;
-                    if (rok && c->n_recs > 0u) {
-                        if (o->cl.EndRecordingQCOM(c->recs[c->n_recs - 1u]) == OCL_SUCCESS) {
-                            c->rec_valid = true;
-                            c->rec_key   = want_key;
-                        } else {
-                            rok = false;
-                        }
+                    const bool end_ok = ocl_cache_end_open_recording(c);
+                    if (rok && end_ok && c->n_recs > 0u) {
+                        c->rec_valid = true;
+                        c->rec_key   = want_key;
+                    } else {
+                        rok = false;
                     }
                     if (!rok) {
                         ocl_cache_clear_recordings(c);

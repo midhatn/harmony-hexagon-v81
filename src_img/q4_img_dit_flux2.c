@@ -492,16 +492,39 @@ static void f2_bind_arena_views(q4_img_flux2_dit_t *d, q4_img_flux2_arena_pool_t
     }
 }
 
+static void f2_unbind_arena_views(q4_img_flux2_dit_t *d) {
+    if (!d) return;
+    for (uint32_t cid = 0u; cid < FLUX2_DIT_CACHE_SLOTS; cid++) {
+        if (d->dma_cache[cid].is_arena_view) {
+            if (d->dma_cache_loaded[cid] && d->cached_blocks > 0u) d->cached_blocks--;
+            d->dma_cache_loaded[cid] = false;
+            f2_slab_init(&d->dma_cache[cid]);
+        }
+    }
+}
+
 static void f2_update_peak_staging(q4_img_flux2_dit_t *d);
 
 /* Pre-map 2-4 large dma40 arenas (<=512 MiB each) ONCE before Step 0 instead of 25 separate
  * main-thread fastrpc_mmap + map_fd_va stalls! Reused across generations when attached to engine. */
 static void f2_ensure_premapped_arenas(q4_img_flux2_dit_t *d, bool can_dma_cache) {
-    if (!d || !can_dma_cache || d->cache_budget_mb < 0 || d->dma_cache_exhausted) return;
-    if (q4_img_should_auto_path_a_strict(d->init_mem_total_bytes, d->init_mem_avail_bytes,
-                                         d->cache_budget_mb)) {
+    if (!d) return;
+    q4_img_flux2_arena_pool_t *existing_p = d->arena_pool ? d->arena_pool : d->local_arena_pool;
+    const bool strict_path_a = q4_img_should_auto_path_a_strict(d->init_mem_total_bytes,
+                                                                d->init_mem_avail_bytes,
+                                                                d->cache_budget_mb);
+    /* Restrict multi-block shared arena packing strictly to IO-coherent nosync devices:
+     * on non-coherent devices, async prefetch of block idx+1 issues DMA_BUF_IOCTL_SYNC on
+     * the shared arena FD concurrently while CDSP reads block idx from the same FD. */
+    const bool iocoh_nosync = q4_img_fastrpc_is_iocoherent_nosync(d->rpc);
+    if (!can_dma_cache || d->cache_budget_mb < 0 || strict_path_a || !iocoh_nosync) {
+        if (existing_p && existing_p->n_arenas > 0u) {
+            f2_unbind_arena_views(d);
+            q4_img_flux2_arena_pool_trim(existing_p, d->rpc);
+        }
         return;
     }
+    if (d->dma_cache_exhausted) return;
 
     q4_img_flux2_arena_pool_t *p = d->arena_pool;
     if (!p) {
@@ -510,21 +533,20 @@ static void f2_ensure_premapped_arenas(q4_img_flux2_dit_t *d, bool can_dma_cache
     }
     if (!p) return;
 
-    if (f2_arena_pool_matches_file(p, d->file)) {
+    const uint64_t explicit_cap = (d->cache_budget_mb > 0)
+                                ? ((uint64_t)d->cache_budget_mb * 1024ULL * 1024ULL)
+                                : UINT64_MAX;
+    if (f2_arena_pool_matches_file(p, d->file) && p->total_bytes <= explicit_cap) {
         f2_bind_arena_views(d, p);
         f2_update_peak_staging(d);
         return;
     }
 
+    f2_unbind_arena_views(d);
     q4_img_flux2_arena_pool_trim(p, d->rpc);
 
-    const uint64_t single_cap = q4_img_fastrpc_is_iocoherent_nosync(d->rpc)
-                              ? FLUX2_DIT_ARENA_MAX_B
-                              : FLUX2_DIT_ARENA_NC_MAX_B;
-    uint64_t budget_cap = UINT64_MAX;
-    if (d->cache_budget_mb > 0) {
-        budget_cap = (uint64_t)d->cache_budget_mb * 1024ULL * 1024ULL;
-    }
+    const uint64_t single_cap = FLUX2_DIT_ARENA_MAX_B;
+    uint64_t budget_cap = explicit_cap;
     const uint64_t avail = q4_img_mem_available_bytes();
     const uint64_t t1_res = (d->dsp_t1_io_buf && d->dsp_t1_scr_buf) ? 0ULL : (280ULL * 1024ULL * 1024ULL);
     if (avail > 0ULL) {
@@ -1732,19 +1754,29 @@ int q4_img_flux2_dit_prepare_caption(q4_img_flux2_dit_t *d,
             const q4_img_tensor_desc_t *td = &d->file->tensors[d->idx_txt_in];
             const size_t txt_bytes = (size_t)td->byte_size;
             flux2_slab_t *slab = NULL;
-            /* Reuse dma_cache[0] ONLY if not already holding a persistent loaded arena block! */
+            /* Reuse dma_cache[0] ONLY if not already holding a valid persistent loaded arena block! */
+            const uint64_t explicit_cap = (d->cache_budget_mb > 0)
+                                        ? ((uint64_t)d->cache_budget_mb * 1024ULL * 1024ULL)
+                                        : UINT64_MAX;
             const bool arena0_warm = (d->arena_pool &&
+                                      d->cache_budget_mb >= 0 &&
+                                      q4_img_fastrpc_is_iocoherent_nosync(d->rpc) &&
+                                      !q4_img_should_auto_path_a_strict(d->init_mem_total_bytes,
+                                                                        d->init_mem_avail_bytes,
+                                                                        d->cache_budget_mb) &&
                                       f2_arena_pool_matches_file(d->arena_pool, d->file) &&
+                                      d->arena_pool->total_bytes <= explicit_cap &&
                                       d->arena_pool->blk_arena[0] >= 0 &&
                                       d->arena_pool->blk_loaded[0]);
-            if (!arena0_warm && caps.dma40_supported && d->cache_budget_mb >= 0 && !d->dma_cache_exhausted) {
-                f2_ensure_premapped_arenas(d, true);
+            if (!arena0_warm && caps.dma40_supported && !d->dma_cache_exhausted) {
+                f2_ensure_premapped_arenas(d, d->cache_budget_mb >= 0);
                 const size_t need0 = (d->dbl[0].span_bytes > txt_bytes) ? d->dbl[0].span_bytes : txt_bytes;
-                if (d->dma_cache[0].host && d->dma_cache[0].mapped && d->dma_cache[0].cap >= need0 &&
+                if (d->cache_budget_mb >= 0 &&
+                    d->dma_cache[0].host && d->dma_cache[0].mapped && d->dma_cache[0].cap >= need0 &&
                     !d->dma_cache_loaded[0]) {
                     slab = &d->dma_cache[0];
                     d->dma_cache_loaded[0] = false;
-                } else if (!d->dma_cache[0].host && f2_can_alloc_dma_slot(d, 0, need0)) {
+                } else if (d->cache_budget_mb >= 0 && !d->dma_cache[0].host && f2_can_alloc_dma_slot(d, 0, need0)) {
                     if (f2_slab_ensure(d, &d->dma_cache[0], need0) == Q4_IMG_OK &&
                         d->dma_cache[0].host && d->dma_cache[0].is_va40) {
                         d->cache_bytes_used += (uint64_t)d->dma_cache[0].cap;
