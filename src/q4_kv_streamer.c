@@ -493,6 +493,9 @@ static int cmp_u32_asc(const void *pa, const void *pb) {
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
+/* Hard upper context cap (16M tokens) preventing uint32_t wraparound & zero-size bitset (#373 #8 / #419). */
+#define Q4_KV_STREAMER_MAX_CTX (16u * 1024u * 1024u)
+
 q4_kv_streamer_t *q4_kv_streamer_create(const q4_kv_streamer_config_t *cfg) {
     q4_kv_streamer_config_t local;
     if (cfg) local = *cfg;
@@ -502,9 +505,23 @@ q4_kv_streamer_t *q4_kv_streamer_create(const q4_kv_streamer_config_t *cfg) {
         local.n_qsa_layers = Q4_KV_STREAMER_QSA_LAYERS;
     }
     if (local.max_ctx == 0u) local.max_ctx = Q4_KV_STREAMER_DEFAULT_CTX;
+    if (local.max_ctx > Q4_KV_STREAMER_MAX_CTX) return NULL;
     if (local.n_workers == 0u) local.n_workers = 2u;
     if (local.n_workers > Q4_KV_STREAMER_MAX_WORKERS) local.n_workers = Q4_KV_STREAMER_MAX_WORKERS;
     if (local.stage_cap_tokens == 0u) local.stage_cap_tokens = Q4_QSA_TOP_K_TOKENS;
+
+    const uint32_t blocks_per_layer       = ((local.max_ctx - 1u) / Q4_KV_STREAMER_BLOCK_TOKENS) + 1u;
+    const uint32_t bitset_words_per_layer = ((blocks_per_layer - 1u) >> 6u) + 1u;
+    if (blocks_per_layer == 0u || bitset_words_per_layer == 0u ||
+        (size_t)local.n_qsa_layers > SIZE_MAX / (size_t)bitset_words_per_layer) {
+        return NULL;
+    }
+    const size_t total_words = (size_t)local.n_qsa_layers * (size_t)bitset_words_per_layer;
+    if (total_words == 0u ||
+        total_words > SIZE_MAX / sizeof(_Atomic uint64_t) ||
+        total_words > SIZE_MAX / sizeof(uint64_t)) {
+        return NULL;
+    }
 
     q4_kv_streamer_t *ks = (q4_kv_streamer_t *)calloc(1u, sizeof(*ks));
     if (!ks) return NULL;
@@ -516,8 +533,8 @@ q4_kv_streamer_t *q4_kv_streamer_create(const q4_kv_streamer_config_t *cfg) {
     ks->r4_bytes           = 4u * ks->tok_bytes;
     ks->blk8_payload_bytes = Q4_KV_STREAMER_BLOCK_TOKENS * ks->tok_bytes;
     ks->blk8_disk_bytes    = q4_align_up_u32(ks->blk8_payload_bytes, 4096u);
-    ks->blocks_per_layer   = (ks->max_ctx + Q4_KV_STREAMER_BLOCK_TOKENS - 1u) / Q4_KV_STREAMER_BLOCK_TOKENS;
-    ks->bitset_words_per_layer = (ks->blocks_per_layer + 63u) >> 6u;
+    ks->blocks_per_layer   = blocks_per_layer;
+    ks->bitset_words_per_layer = bitset_words_per_layer;
     ks->stage_cap_tokens   = local.stage_cap_tokens;
     ks->n_workers          = local.n_workers;
     ks->want_o_direct      = local.use_o_direct;
@@ -529,7 +546,6 @@ q4_kv_streamer_t *q4_kv_streamer_create(const q4_kv_streamer_config_t *cfg) {
         ks->owns_backing_file = false;
     }
 
-    const size_t total_words = (size_t)ks->n_qsa_layers * (size_t)ks->bitset_words_per_layer;
     ks->alloc_bits    = (_Atomic uint64_t *)calloc(total_words, sizeof(_Atomic uint64_t));
     ks->resident_bits = (uint64_t *)calloc(total_words, sizeof(uint64_t));
     ks->dirty_bits    = (uint64_t *)calloc(total_words, sizeof(uint64_t));

@@ -934,6 +934,19 @@ static int kvs_load_file_verified_cb(q4_kv_snapshot_store_t *store,
         return rc;
     }
 
+    /* Fail closed (#373 #5): reject plaintext downgrade when AEAD is enforced/active. */
+    {
+        q4_aead_file_hooks_t ah;
+        bool has_ah = false;
+        kvs_aead_hooks_snap(store, &ah, &has_ah);
+        const bool aead_required = has_ah && ah.is_active && ah.is_active(ah.ctx);
+        kvs_aead_hooks_release(&ah, has_ah);
+        if (aead_required) {
+            close(fd);
+            return -1;
+        }
+    }
+
     if (st.st_size < (off_t)sizeof(q4_ks_hdr_t)) {
         close(fd);
         return -1;
@@ -1048,8 +1061,11 @@ static int kvs_load_file_verified(q4_kv_snapshot_store_t *store,
     }
 
     uint8_t magic4[4] = {0, 0, 0, 0};
-    if (kvs_pread_exact(fd, magic4, 4u, 0ULL) == 0 &&
-        kvs_rd_u32_le(magic4) == Q4_AEAD_MAGIC_LE) {
+    if (kvs_pread_exact(fd, magic4, 4u, 0ULL) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (kvs_rd_u32_le(magic4) == Q4_AEAD_MAGIC_LE) {
         close(fd);
         q4_aead_file_hooks_t ah;
         bool has_ah = false;
@@ -1131,6 +1147,19 @@ static int kvs_load_file_verified(q4_kv_snapshot_store_t *store,
         kvs_secure_zero(pt, pt_len);
         free(pt);
         return rc;
+    }
+
+    /* Fail closed (#373 #5): reject plaintext downgrade when AEAD is enforced/active. */
+    {
+        q4_aead_file_hooks_t ah;
+        bool has_ah = false;
+        kvs_aead_hooks_snap(store, &ah, &has_ah);
+        const bool aead_required = has_ah && ah.is_active && ah.is_active(ah.ctx);
+        kvs_aead_hooks_release(&ah, has_ah);
+        if (aead_required) {
+            close(fd);
+            return -1;
+        }
     }
 
     if (st.st_size < (off_t)sizeof(q4_ks_hdr_t)) {

@@ -592,10 +592,27 @@ q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
     kv->block_disk_bytes   = q4_align_up_u32(kv->block_bytes, 4096u);
     kv->page_payload_bytes = kv->tok_bytes * Q4_KV_PAGE_TOKS;
     kv->page_disk_bytes    = Q4_KV_BLOCKS_PER_PG * kv->block_disk_bytes;
-    kv->pages_per_layer    = (max_ctx + Q4_KV_PAGE_TOKS - 1u) / Q4_KV_PAGE_TOKS;
-    kv->total_pages        = kv->n_layers * kv->pages_per_layer;
-    kv->max_ram_slots      = kv->n_layers * ((resident_toks + Q4_KV_PAGE_TOKS - 1u) / Q4_KV_PAGE_TOKS);
-    if (kv->max_ram_slots < kv->n_layers) kv->max_ram_slots = kv->n_layers;
+    const uint32_t pages_per_layer = ((max_ctx - 1u) / Q4_KV_PAGE_TOKS) + 1u;
+    const uint32_t ram_per_layer   = ((resident_toks - 1u) / Q4_KV_PAGE_TOKS) + 1u;
+    if (n_layers > UINT32_MAX / pages_per_layer ||
+        n_layers > UINT32_MAX / ram_per_layer) {
+        free(kv);
+        return NULL;
+    }
+    const uint32_t total_pages = n_layers * pages_per_layer;
+    uint32_t max_ram_slots     = n_layers * ram_per_layer;
+    if (max_ram_slots < n_layers) max_ram_slots = n_layers;
+    const size_t total_pages_sz   = (size_t)total_pages;
+    const size_t max_ram_slots_sz = (size_t)max_ram_slots;
+    if (total_pages_sz > SIZE_MAX / sizeof(kv_page_meta_t) ||
+        max_ram_slots_sz > SIZE_MAX / sizeof(uint8_t *) ||
+        max_ram_slots_sz > SIZE_MAX / sizeof(uint32_t)) {
+        free(kv);
+        return NULL;
+    }
+    kv->pages_per_layer    = pages_per_layer;
+    kv->total_pages        = total_pages;
+    kv->max_ram_slots      = max_ram_slots;
     kv->spill_fd           = -1;
     kv->lru_head           = Q4_KV_INVALID_U32;
     kv->lru_tail           = Q4_KV_INVALID_U32;
@@ -1378,7 +1395,8 @@ void q4_kv_elastic_reclaim(q4_kv_cache_t *kv) {
 
 static int kv_ensure_tq_page8_table_locked(q4_kv_cache_t *kv) {
     if (kv->tq_page8_disk_off) return 0;
-    const uint32_t p8_per_l = (kv->max_ctx + Q4_KV_TQ_PAGE8_TOKENS - 1u) / Q4_KV_TQ_PAGE8_TOKENS;
+    if (kv->max_ctx == 0u) return -1;
+    const uint32_t p8_per_l = ((kv->max_ctx - 1u) / Q4_KV_TQ_PAGE8_TOKENS) + 1u;
     if (p8_per_l == 0u || (size_t)kv->n_layers > SIZE_MAX / (size_t)p8_per_l) return -1;
     const size_t total_p8 = (size_t)kv->n_layers * (size_t)p8_per_l;
     if (total_p8 > SIZE_MAX / sizeof(uint64_t)) return -1;
@@ -1408,8 +1426,8 @@ int q4_kv_spill_write_page4k_tq(q4_kv_cache_t *kv,
                                 uint32_t layer,
                                 uint32_t page8_id,
                                 const void *page_4k_aligned) {
-    if (!kv || !page_4k_aligned || layer >= kv->n_layers) return -1;
-    const uint32_t max_p8 = (kv->max_ctx + Q4_KV_TQ_PAGE8_TOKENS - 1u) / Q4_KV_TQ_PAGE8_TOKENS;
+    if (!kv || !page_4k_aligned || layer >= kv->n_layers || kv->max_ctx == 0u) return -1;
+    const uint32_t max_p8 = ((kv->max_ctx - 1u) / Q4_KV_TQ_PAGE8_TOKENS) + 1u;
     if (page8_id >= max_p8) return -1;
 
     pthread_mutex_lock(&kv->mu);
@@ -1459,8 +1477,8 @@ int q4_kv_spill_write_page4k_tq(q4_kv_cache_t *kv,
     }
     kv->stat_spills++;
     kv->stat_disk_write_bytes += Q4_KV_TQ_PAGE8_BYTES;
-    uint32_t end_pos = (page8_id + 1u) * Q4_KV_TQ_PAGE8_TOKENS;
-    if (end_pos > kv->max_ctx) end_pos = kv->max_ctx;
+    const uint64_t end_pos64 = ((uint64_t)page8_id + 1ULL) * (uint64_t)Q4_KV_TQ_PAGE8_TOKENS;
+    const uint32_t end_pos   = (end_pos64 > (uint64_t)kv->max_ctx) ? kv->max_ctx : (uint32_t)end_pos64;
     if (end_pos > kv->seq_len) kv->seq_len = end_pos;
     pthread_mutex_unlock(&kv->mu);
     return 0;

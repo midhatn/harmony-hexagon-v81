@@ -106,17 +106,34 @@ static q4_engine_t *open_engine_drop_bad_frspec(q4_engine_config_t *ecfg,
     return eng;
 }
 
-static char *dup_jstr_opt(JNIEnv *env, jstring js) {
-    if (!env || !js) return NULL;
-    if ((*env)->ExceptionCheck(env)) return NULL;
+static char *dup_jstr_checked(JNIEnv *env, jstring js, bool *out_failed) {
+    if (out_failed) *out_failed = false;
+    if (!js) return NULL;
+    if (!env) {
+        if (out_failed) *out_failed = true;
+        return NULL;
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        if (out_failed) *out_failed = true;
+        return NULL;
+    }
     const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
     if (!utf) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (out_failed) *out_failed = true;
         return NULL;
     }
-    char *copy = (utf[0] != '\0') ? strdup(utf) : NULL;
+    char *copy = NULL;
+    if (utf[0] != '\0') {
+        copy = strdup(utf);
+        if (!copy && out_failed) *out_failed = true;
+    }
     (*env)->ReleaseStringUTFChars(env, js, utf);
     return copy;
+}
+
+static char *dup_jstr_opt(JNIEnv *env, jstring js) {
+    return dup_jstr_checked(env, js, NULL);
 }
 
 static char *detect_sibling_profile(const char *model_path) {
@@ -209,7 +226,8 @@ static q4_engine_t        *g_eng           = NULL;
 static q4_http_server_t   *g_srv           = NULL;
 static q4_adpf_hint_t     *g_adpf          = NULL;
 static pthread_t           g_srv_thread;
-static bool                g_has_thread    = false;
+static bool                g_has_thread        = false;
+static bool                g_srv_thread_exited = false;
 static pthread_t           g_ws_thread;
 static bool                g_has_ws_thread = false;
 static _Atomic bool        g_ws_cancel     = false;
@@ -314,15 +332,25 @@ static void *http_server_thread_fn(void *arg) {
     pthread_mutex_lock(&g_jni_mu);
     atomic_store_explicit(&g_srv_tid, tid, memory_order_release);
     if (!atomic_load_explicit(&g_suspended, memory_order_acquire)) {
-        q4_adpf_hint_t *adpf = g_adpf ? g_adpf : q4_http_get_adpf(srv);
+        /* While g_starting==true, neither suspend nor stop can destroy srv->adpf;
+         * after startup completes, read strictly from g_adpf under g_jni_mu to prevent UAF. */
+        q4_adpf_hint_t *adpf = g_adpf ? g_adpf : (g_starting ? q4_http_get_adpf(srv) : NULL);
         if (adpf) q4_adpf_hint_attach_base_tid(adpf, tid);
     }
     pthread_mutex_unlock(&g_jni_mu);
     LOGI("HTTP server thread started on port %u", (unsigned)q4_http_port(srv));
     (void)q4_http_serve_blocking(srv);
-    q4_adpf_hint_close_session(q4_http_get_adpf(srv));
+    /* Synchronize ADPF session close & early-exit flag under g_jni_mu (#373 #1):
+     * prevents UAF vs nativeSuspendEngine's q4_adpf_hint_destroy() and prevents
+     * nativeStartServer from overwriting g_running=false after an early thread exit. */
+    pthread_mutex_lock(&g_jni_mu);
+    if (g_adpf) {
+        q4_adpf_hint_close_session(g_adpf);
+    }
+    g_srv_thread_exited = true;
     atomic_store_explicit(&g_srv_tid, 0, memory_order_release);
     atomic_store_explicit(&g_running, false, memory_order_release);
+    pthread_mutex_unlock(&g_jni_mu);
     LOGI("HTTP server thread exited cleanly");
     return NULL;
 }
@@ -357,11 +385,12 @@ static void stop_server_internal_ex(bool caller_holds_starting) {
         g_has_ws_thread = false;
     }
     old_cfg          = g_owned_cfg;
-    g_srv            = NULL;
-    g_eng            = NULL;
-    g_adpf           = NULL;
-    g_has_thread     = false;
-    g_has_saved_ecfg = false;
+    g_srv               = NULL;
+    g_eng               = NULL;
+    g_adpf              = NULL;
+    g_has_thread        = false;
+    g_srv_thread_exited = false;
+    g_has_saved_ecfg    = false;
     g_lm_head_w2_auto_discovered = false;
     memset(&g_owned_cfg, 0, sizeof(g_owned_cfg));
     memset(&g_saved_ecfg, 0, sizeof(g_saved_ecfg));
@@ -382,7 +411,10 @@ static void stop_server_internal_ex(bool caller_holds_starting) {
     if (has_ws) (void)pthread_join(ws_th, NULL);
     if (has_th) (void)pthread_join(th, NULL);
     if (srv) q4_http_destroy(srv);
-    if (adpf) q4_adpf_hint_destroy(adpf);
+    if (adpf) {
+        q4_adpf_hint_close_session(adpf);
+        q4_adpf_hint_destroy(adpf);
+    }
     if (eng) q4_engine_close(eng);
     harmony_owned_cfg_free(&old_cfg);
 
@@ -436,7 +468,18 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ocfg.vision_path    = dup_jstr_opt(env, jVisionPath);
     ocfg.dsp_lib_dir    = dup_jstr_opt(env, jDspLibDir);
     ocfg.bind_host      = dup_jstr_opt(env, jBindHost);
-    ocfg.api_key        = dup_jstr_opt(env, jApiKey);
+    bool api_key_err = false;
+    ocfg.api_key        = dup_jstr_checked(env, jApiKey, &api_key_err);
+    if (api_key_err) {
+        LOGE("nativeStartServer: failed to copy jApiKey (JNI/OOM); refusing unauthenticated startup");
+        pthread_mutex_lock(&g_jni_mu);
+        set_error_locked("Failed to copy API key");
+        g_starting = false;
+        pthread_cond_broadcast(&g_trans_cv);
+        pthread_mutex_unlock(&g_jni_mu);
+        harmony_owned_cfg_free(&ocfg);
+        return -2;
+    }
     ocfg.moe_tier2_mode = dup_jstr_opt(env, jMoeTier2Mode);
     ocfg.profile_path   = detect_sibling_profile(ocfg.model_path);
     ocfg.state_cache_dir = q4_parse_state_cache_dir_env(getenv("HARMONY_STATE_CACHE_DIR"));
@@ -804,6 +847,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     }
     q4_http_set_adpf(srv, adpf);
 
+    pthread_mutex_lock(&g_jni_mu);
+    g_srv_thread_exited = false;
+    pthread_mutex_unlock(&g_jni_mu);
+
     pthread_t th;
     if (pthread_create(&th, NULL, http_server_thread_fn, srv) != 0) {
         LOGE("nativeStartServer: pthread_create failed");
@@ -849,7 +896,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     g_starting       = false;
     set_error_locked("");
     atomic_store_explicit(&g_suspended, false, memory_order_release);
-    atomic_store_explicit(&g_running, true, memory_order_release);
+    if (g_srv_thread_exited && adpf) {
+        q4_adpf_hint_close_session(adpf);
+    }
+    atomic_store_explicit(&g_running, !g_srv_thread_exited, memory_order_release);
     pthread_cond_broadcast(&g_trans_cv);
     pthread_mutex_unlock(&g_jni_mu);
 

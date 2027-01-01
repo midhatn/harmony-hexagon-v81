@@ -1228,10 +1228,18 @@ static int sbox_index_build_common(q4_hkv_sbox_index_t *idx,
     idx->extra_disk_bytes = 0ULL;
     if (n_r4_blocks == 0u) return Q4_HKV_OK;
 
-    const uint32_t n_boxes = (n_r4_blocks + sbox_width_blks - 1u) / sbox_width_blks;
+    /* Cap n_r4_blocks to 16M tokens (4M R=4 blocks) & 256 MiB index cap so crafted
+     * near-UINT32_MAX counts fail closed with Q4_HKV_ERR_OVERFLOW instead of wrapping
+     * or requesting multi-GiB calloc() (#373 #9). */
+    const uint32_t max_sbox_r4_blocks = (16u * 1024u * 1024u) / Q4_FA_IDX_R_BLOCK;
+    if (n_r4_blocks > max_sbox_r4_blocks) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+    const uint32_t n_boxes = ((n_r4_blocks - 1u) / sbox_width_blks) + 1u;
     uint64_t alloc_b = 0ULL;
     if (!hkv_mul_u64((uint64_t)n_boxes, (uint64_t)sizeof(q4_hkv_sbox_t), &alloc_b) ||
-        !hkv_u64_fits_size(alloc_b)) {
+        !hkv_u64_fits_size(alloc_b) ||
+        alloc_b > (256ULL * 1024ULL * 1024ULL)) {
         return Q4_HKV_ERR_OVERFLOW;
     }
     q4_hkv_sbox_t *boxes = (q4_hkv_sbox_t *)calloc(n_boxes, sizeof(q4_hkv_sbox_t));
@@ -1239,8 +1247,8 @@ static int sbox_index_build_common(q4_hkv_sbox_index_t *idx,
 
     for (uint32_t bi = 0u; bi < n_boxes; ++bi) {
         const uint32_t base = bi * sbox_width_blks;
-        const uint32_t cnt  = (base + sbox_width_blks <= n_r4_blocks)
-                            ? sbox_width_blks : (n_r4_blocks - base);
+        const uint32_t rem  = n_r4_blocks - base;
+        const uint32_t cnt  = (rem >= sbox_width_blks) ? sbox_width_blks : rem;
         const float *f32_ptr = bk_f32_opt
                              ? (bk_f32_opt + (size_t)base * (size_t)Q4_HKV_SBOX_IDX_DIM) : NULL;
         const uint16_t *f16_ptr = bk_f16_opt
@@ -2162,15 +2170,21 @@ static int dlog_track_branch_locked(q4_hkv_dlog_t *log, uint32_t branch_id) {
         if (log->branch_ids[i] == branch_id) return Q4_HKV_OK;
     }
     if (log->n_branches >= log->cap_branches) {
+        if (log->cap_branches > UINT32_MAX / 2u) return Q4_HKV_ERR_OVERFLOW;
         uint32_t nc = log->cap_branches ? (log->cap_branches * 2u) : 8u;
-        if (nc < log->cap_branches) return Q4_HKV_ERR_OVERFLOW;
-        uint32_t *arr = (uint32_t *)realloc(log->branch_ids, (size_t)nc * sizeof(uint32_t));
+        const size_t nc_sz = (size_t)nc;
+        if (nc < log->cap_branches || nc_sz > SIZE_MAX / sizeof(uint32_t)) {
+            return Q4_HKV_ERR_OVERFLOW;
+        }
+        uint32_t *arr = (uint32_t *)realloc(log->branch_ids, nc_sz * sizeof(uint32_t));
         if (!arr) return Q4_HKV_ERR_OOM;
         log->branch_ids   = arr;
         log->cap_branches = nc;
     }
     log->branch_ids[log->n_branches++] = branch_id;
-    if (branch_id >= log->next_branch_id) log->next_branch_id = branch_id + 1u;
+    if (branch_id >= log->next_branch_id && branch_id < UINT32_MAX) {
+        log->next_branch_id = branch_id + 1u;
+    }
     return Q4_HKV_OK;
 }
 
@@ -2183,15 +2197,22 @@ static int dlog_find_gen_locked(const q4_hkv_dlog_t *log, uint64_t gen_id) {
 
 static int dlog_push_index_locked(q4_hkv_dlog_t *log, const dlog_index_rec_t *ir) {
     if (log->n_recs >= log->cap_recs) {
+        if (log->cap_recs > UINT32_MAX / 2u) return Q4_HKV_ERR_OVERFLOW;
         uint32_t nc = log->cap_recs ? (log->cap_recs * 2u) : 16u;
-        if (nc < log->cap_recs) return Q4_HKV_ERR_OVERFLOW;
-        dlog_index_rec_t *arr = (dlog_index_rec_t *)realloc(log->recs, (size_t)nc * sizeof(dlog_index_rec_t));
+        const size_t nc_sz = (size_t)nc;
+        if (nc < log->cap_recs || nc_sz > SIZE_MAX / sizeof(dlog_index_rec_t)) {
+            return Q4_HKV_ERR_OVERFLOW;
+        }
+        dlog_index_rec_t *arr = (dlog_index_rec_t *)realloc(log->recs, nc_sz * sizeof(dlog_index_rec_t));
         if (!arr) return Q4_HKV_ERR_OOM;
         log->recs     = arr;
         log->cap_recs = nc;
     }
+    /* Track branch BEFORE incrementing log->n_recs so branch OOM never leaves a phantom rec. */
+    int brc = dlog_track_branch_locked(log, ir->branch_id);
+    if (brc != Q4_HKV_OK) return brc;
     log->recs[log->n_recs++] = *ir;
-    return dlog_track_branch_locked(log, ir->branch_id);
+    return Q4_HKV_OK;
 }
 
 static bool dlog_expected_plain_bytes(uint32_t n_tok,
@@ -2662,6 +2683,9 @@ int q4_hkv_dlog_append_turn(q4_hkv_dlog_t *log,
 
     int irc = dlog_push_index_locked(log, &ir);
     if (irc != Q4_HKV_OK) {
+        if (ftruncate(log->fd, (off_t)rec_off) == 0) {
+            (void)fsync(log->fd);
+        }
         pthread_mutex_unlock(&log->mu);
         return irc;
     }
