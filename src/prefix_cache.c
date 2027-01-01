@@ -1736,18 +1736,25 @@ static void ram_free_slot_locked(q4_prefix_cache_t *pc, uint32_t idx, bool count
     if (pc->n_ram_entries > Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
         pc->n_ram_entries = Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
     }
-    if (idx >= pc->n_ram_entries) return;
+    if (idx >= pc->n_ram_entries || idx >= Q4_PREFIX_CACHE_MAX_RAM_SLOTS) return;
     pc_ram_entry_t *re = &pc->ram[idx];
+    uint64_t freed_bytes = re->ram_bytes;
     free(re->tokens);
     q4_prefix_state_free(&re->state);
-    if (pc->total_ram_bytes >= re->ram_bytes) pc->total_ram_bytes -= re->ram_bytes;
+    if (pc->total_ram_bytes >= freed_bytes) pc->total_ram_bytes -= freed_bytes;
     else pc->total_ram_bytes = 0ULL;
     if (count_evict) pc->stat_ram_evictions++;
-    uint32_t last = --pc->n_ram_entries;
-    if (idx < last) {
-        pc->ram[idx] = pc->ram[last];
+    if (pc->n_ram_entries == 0u || pc->n_ram_entries > Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+        pc->n_ram_entries = 0u;
+        return;
     }
-    memset(&pc->ram[last], 0, sizeof(pc->ram[last]));
+    uint32_t last = --pc->n_ram_entries;
+    if (last < Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+        if (idx < last) {
+            pc->ram[idx] = pc->ram[last];
+        }
+        memset(&pc->ram[last], 0, sizeof(pc->ram[last]));
+    }
 }
 
 static uint32_t ram_evict_all_locked(q4_prefix_cache_t *pc, bool count_evict) {
@@ -1772,9 +1779,12 @@ static bool ram_mem_pressure_evict_locked(q4_prefix_cache_t *pc) {
 /* #643: Two-tier L0/L1 eviction policy for ram_max_slots >= 2:
  * Keep Q4_PC_ANCHOR_SYSTEM sticky in L0 while rotating non-SYSTEM turn anchors in L1+. */
 static uint32_t ram_pick_victim_locked(const q4_prefix_cache_t *pc, uint8_t incoming_kind) {
+    const uint32_t n_ram = (pc->n_ram_entries <= Q4_PREFIX_CACHE_MAX_RAM_SLOTS)
+                         ? pc->n_ram_entries
+                         : Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
     if (pc->ram_max_slots >= 2u && incoming_kind != (uint8_t)Q4_PC_ANCHOR_SYSTEM) {
         uint32_t non_sys_vic = UINT32_MAX;
-        for (uint32_t i = 0u; i < pc->n_ram_entries; i++) {
+        for (uint32_t i = 0u; i < n_ram; i++) {
             if (pc->ram[i].anchor_kind != (uint8_t)Q4_PC_ANCHOR_SYSTEM) {
                 if (non_sys_vic == UINT32_MAX ||
                     pc->ram[i].last_used_ns < pc->ram[non_sys_vic].last_used_ns) {
@@ -1785,7 +1795,7 @@ static uint32_t ram_pick_victim_locked(const q4_prefix_cache_t *pc, uint8_t inco
         if (non_sys_vic != UINT32_MAX) return non_sys_vic;
     }
     uint32_t vic = 0u;
-    for (uint32_t i = 1u; i < pc->n_ram_entries; i++) {
+    for (uint32_t i = 1u; i < n_ram; i++) {
         if (pc->ram[i].last_used_ns < pc->ram[vic].last_used_ns) vic = i;
     }
     return vic;
@@ -3213,12 +3223,22 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         int pfd = open(match_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         uint8_t magic4[4] = {0, 0, 0, 0};
         bool is_q4ae = false;
+        bool open_ok = false;
         if (pfd >= 0) {
+            open_ok = true;
             if (pc_pread_exact(pfd, magic4, 4u, 0ULL) == 0 &&
                 pc_rd_u32_le(magic4) == Q4_AEAD_MAGIC_LE) {
                 is_q4ae = true;
             }
             close(pfd);
+        }
+        const bool aead_required = snap_has_aead && snap_aead.is_active &&
+                                   snap_aead.is_active(snap_aead.ctx);
+        if (!is_q4ae && aead_required) {
+            if (open_ok) pc->stat_corrupt_rejected++;
+            pthread_mutex_unlock(&pc->mu);
+            pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
+            return 0;
         }
         if (is_q4ae) {
             pthread_mutex_unlock(&pc->mu);
@@ -4493,6 +4513,13 @@ static int state_file_read_verified_aead_cb_common(const char *path,
         pc_secure_zero(pt, pt_len);
         free(pt);
         return rc;
+    }
+
+    /* Fail closed (#373 #5): reject plaintext downgrade when AEAD is enforced/active. */
+    if (aead_hooks_opt && aead_hooks_opt->is_active &&
+        aead_hooks_opt->is_active(aead_hooks_opt->ctx)) {
+        close(fd);
+        return -1;
     }
 
     if (st_stat.st_size < (off_t)sizeof(q4_pc_hdr_t)) {

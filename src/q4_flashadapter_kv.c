@@ -2479,7 +2479,14 @@ static int fa_aead_open_page_inplace(const q4_fa_aead_hooks_t *hooks,
     if (out_opened) *out_opened = false;
     if (out_auth_rejected) *out_auth_rejected = false;
     if (!page) return Q4_FA_ERR_INVALID_ARG;
-    if ((page->hdr.flags & Q4_FA_PAGE_FLAG_AEAD_GCM) == 0u) return Q4_FA_OK;
+    if ((page->hdr.flags & Q4_FA_PAGE_FLAG_AEAD_GCM) == 0u) {
+        if (has_hooks && hooks && hooks->is_active && hooks->is_active(hooks->ctx)) {
+            memset(page->tokens, 0, sizeof(page->tokens));
+            if (out_auth_rejected) *out_auth_rejected = true;
+            return Q4_FA_ERR_TORN_PAGE;
+        }
+        return Q4_FA_OK;
+    }
     if (!has_hooks || !hooks || !hooks->open_buf) {
         memset(page->tokens, 0, sizeof(page->tokens));
         if (out_auth_rejected) *out_auth_rejected = true;
