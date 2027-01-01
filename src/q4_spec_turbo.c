@@ -3341,10 +3341,10 @@ int q4_spec_turbo_draft(q4_spec_turbo_t *st,
 
     /* ---- Stage 2A (Tier-0 Fast Path): 16 KiB L1d CodePLD-N6 (n={5,4,3,2}, 0 heap!) ---- */
     bool codepld_cooled = false;
-    if (st->cfg.enable_codepld_n6) {
+    if (st->cfg.enable_codepld_n6 &&
+        !(st->cfg.enable_pld && st->cfg.pld.min_match_len > Q4_CODEPLD_N6_MAX_N)) {
         const uint32_t c_min_n = st->cfg.enable_pld
-                               ? ((st->cfg.pld.min_match_len >= Q4_CODEPLD_N6_MIN_N &&
-                                   st->cfg.pld.min_match_len <= Q4_CODEPLD_N6_MAX_N)
+                               ? ((st->cfg.pld.min_match_len >= Q4_CODEPLD_N6_MIN_N)
                                   ? st->cfg.pld.min_match_len : Q4_CODEPLD_N6_MIN_N)
                                : Q4_CODEPLD_N6_MIN_N;
         const bool was_cooling = (st->codepld.cooldown_rem > 0u);

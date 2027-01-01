@@ -39,6 +39,8 @@
 #endif
 
 #define Q4_RF_PREFILL_CHUNK 16u
+#define Q4_RF_GEN_HIST_CAP  256u
+#define Q4_RF_MAX_CTX_CAP   131072u
 
 typedef struct rf_weight_view {
     const uint8_t *data;
@@ -89,11 +91,15 @@ typedef struct rf_layer_state {
 typedef struct rf_slot_state {
     bool              in_use;
     bool              desynced;        /* true if mid-forward abort mutated layers without advancing pos */
+    bool              rng_seeded;      /* true once non-zero sample_opt->seed initialized this slot's RNG stream */
     rf_layer_state_t *layers;          /* [num_layers] */
     uint32_t          pos;
     uint64_t          rng_state;
     uint64_t          last_active_ns;
     uint64_t          state_bytes;
+    int32_t           tok_hist[Q4_RF_GEN_HIST_CAP]; /* bounded recent token ring (prompt + decode) for repeat_penalty */
+    uint32_t          tok_hist_head;   /* next write slot in [0..Q4_RF_GEN_HIST_CAP-1] */
+    uint32_t          tok_hist_len;    /* valid entries in [0..Q4_RF_GEN_HIST_CAP] */
 } rf_slot_state_t;
 
 #define Q4_RF_PACE_SLICE_NS     500000ULL /* 0.5 ms sleep slices for < 1 ms cancel wakeup */
@@ -208,6 +214,7 @@ struct q4_reflex_engine {
     bool                sha256_hw_used;
     bool                sha256_verified;
     uint64_t            rng_state;
+    bool                rng_seeded;
     char                last_err[256];
 };
 
@@ -360,7 +367,19 @@ static int rf_slot_alloc_layers(const q4_reflex_engine_t *eng,
             total_bytes += (uint64_t)(s_bytes + h_bytes);
         } else {
             /* Pre-allocated GQA KV cache */
-            const size_t kv_elems = (size_t)eng->max_ctx * (size_t)NKV * (size_t)HD;
+            const size_t kv_elem_sz = eng->cfg.kv_fp16 ? sizeof(uint16_t) : sizeof(float);
+            if (NKV == 0u || HD == 0u ||
+                (uint64_t)eng->max_ctx > UINT64_MAX / (uint64_t)NKV ||
+                ((uint64_t)eng->max_ctx * (uint64_t)NKV) > UINT64_MAX / (uint64_t)HD) {
+                rf_slot_free_layers(layers, h->num_layers);
+                return Q4_RF_ERR_OOM;
+            }
+            const uint64_t kv_elems64 = (uint64_t)eng->max_ctx * (uint64_t)NKV * (uint64_t)HD;
+            if (kv_elems64 > (uint64_t)(SIZE_MAX / kv_elem_sz)) {
+                rf_slot_free_layers(layers, h->num_layers);
+                return Q4_RF_ERR_OOM;
+            }
+            const size_t kv_elems = (size_t)kv_elems64;
             if (eng->cfg.kv_fp16) {
                 ls->k_cache_f16 = (uint16_t *)calloc(kv_elems, sizeof(uint16_t));
                 ls->v_cache_f16 = (uint16_t *)calloc(kv_elems, sizeof(uint16_t));
@@ -477,7 +496,17 @@ int q4_reflex_open(const char *q4rf_path,
     eng->rng_state   = q4_reflex_resolve_seed(0ULL);
 
     /* 1. Open and map/read container file */
-    int fd = open(q4rf_path, O_RDONLY);
+    int open_flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    open_flags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    open_flags |= O_NONBLOCK;
+#endif
+    int fd = open(q4rf_path, open_flags);
     if (fd < 0) {
         snprintf(eng->last_err, sizeof(eng->last_err), "cannot open Q4RF file");
         if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "%s", eng->last_err);
@@ -487,8 +516,10 @@ int q4_reflex_open(const char *q4rf_path,
     eng->fd = fd;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)Q4_RF_HEADER_BYTES) {
-        snprintf(eng->last_err, sizeof(eng->last_err), "Q4RF file too small or unreadable");
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)Q4_RF_HEADER_BYTES ||
+        (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        snprintf(eng->last_err, sizeof(eng->last_err), "Q4RF file too small, non-regular, or unreadable");
         if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "%s", eng->last_err);
         q4_reflex_close(eng);
         return Q4_RF_ERR_FORMAT;
@@ -726,6 +757,7 @@ int q4_reflex_open(const char *q4rf_path,
         max_ctx = (h->max_context_len > 0u && h->max_context_len < 4096u) ? h->max_context_len : 4096u;
     }
     if (h->max_context_len > 0u && max_ctx > h->max_context_len) max_ctx = h->max_context_len;
+    if (max_ctx > Q4_RF_MAX_CTX_CAP) max_ctx = Q4_RF_MAX_CTX_CAP;
     eng->max_ctx = max_ctx;
 
     for (uint32_t l = 0u; l < h->num_layers && rc == Q4_RF_OK; l++) {
@@ -787,6 +819,7 @@ int q4_reflex_open(const char *q4rf_path,
     eng->states      = eng->slots[0].layers;
     eng->pos         = 0u;
     eng->rng_state   = eng->slots[0].rng_state;
+    eng->rng_seeded  = eng->slots[0].rng_seeded;
 
     /* 6c. Pre-allocate isolated router scratch layers (demand-paged zero pages; 0 mallocs on route_intent) */
     uint64_t router_bytes = 0ULL;
@@ -830,6 +863,11 @@ int q4_reflex_open(const char *q4rf_path,
     const size_t sz_gqa_k = (size_t)Q4_RF_PREFILL_CHUNK * NKV * HD * sizeof(float);
     const size_t sz_gqa_o = (size_t)Q4_RF_PREFILL_CHUNK * NQ * HD * sizeof(float);
     const size_t sz_mlp   = (size_t)Q4_RF_PREFILL_CHUNK * I       * sizeof(float);
+    if ((uint64_t)NQ > (uint64_t)(SIZE_MAX / sizeof(float)) / (uint64_t)max_ctx) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM: attention score scratch overflow");
+        q4_reflex_close(eng);
+        return Q4_RF_ERR_OOM;
+    }
     const size_t sz_att   = (size_t)NQ * (size_t)max_ctx          * sizeof(float);
     const size_t sz_log   = (size_t)PV                            * sizeof(float);
     const size_t sz_sidx  = (size_t)PV                            * sizeof(uint32_t);
@@ -1019,11 +1057,14 @@ int q4_reflex_slot_create(q4_reflex_engine_t *eng, int32_t *out_slot_id) {
     rf_slot_state_t *slot = &eng->slots[free_idx];
     slot->in_use         = true;
     slot->desynced       = false;
+    slot->rng_seeded     = false;
     slot->layers         = layers;
     slot->pos            = 0u;
     slot->rng_state      = q4_reflex_resolve_seed(0ULL);
     slot->last_active_ns = q4_reflex_now_ns();
     slot->state_bytes    = bytes;
+    slot->tok_hist_head  = 0u;
+    slot->tok_hist_len   = 0u;
 
     eng->live_slots        += 1u;
     eng->state_alloc_bytes += bytes;
@@ -1044,12 +1085,16 @@ int q4_reflex_slot_reset(q4_reflex_engine_t *eng, int32_t slot_id) {
     }
 
     rf_slot_zero_layers(eng, slot->layers);
-    slot->desynced  = false;
-    slot->pos       = 0u;
-    slot->rng_state = q4_reflex_resolve_seed(0ULL);
+    slot->desynced      = false;
+    slot->rng_seeded    = false;
+    slot->pos           = 0u;
+    slot->rng_state     = q4_reflex_resolve_seed(0ULL);
+    slot->tok_hist_head = 0u;
+    slot->tok_hist_len  = 0u;
     if (slot_id == eng->active_slot) {
-        eng->pos       = 0u;
-        eng->rng_state = slot->rng_state;
+        eng->pos        = 0u;
+        eng->rng_state  = slot->rng_state;
+        eng->rng_seeded = false;
     }
     rf_exec_unlock(eng);
     return Q4_RF_OK;
@@ -1073,12 +1118,14 @@ int q4_reflex_slot_select(q4_reflex_engine_t *eng, int32_t slot_id) {
             rf_slot_state_t *cur = &eng->slots[eng->active_slot];
             cur->pos            = eng->pos;
             cur->rng_state      = eng->rng_state;
+            cur->rng_seeded     = eng->rng_seeded;
             cur->last_active_ns = t0;
         }
         eng->active_slot    = slot_id;
         eng->states         = dst->layers;
         eng->pos            = dst->pos;
         eng->rng_state      = dst->rng_state;
+        eng->rng_seeded     = dst->rng_seeded;
         dst->last_active_ns = t0;
         eng->slot_switches += 1ULL;
     } else {
@@ -1118,6 +1165,7 @@ int q4_reflex_slot_destroy(q4_reflex_engine_t *eng, int32_t slot_id) {
                 eng->states      = eng->slots[s].layers;
                 eng->pos         = eng->slots[s].pos;
                 eng->rng_state   = eng->slots[s].rng_state;
+                eng->rng_seeded  = eng->slots[s].rng_seeded;
                 break;
             }
         }
@@ -1833,6 +1881,47 @@ static uint32_t rf_sample_pruned_idx(q4_reflex_engine_t *eng,
     return idx[n - eff_k];
 }
 
+static inline void rf_slot_hist_push(q4_reflex_engine_t *eng, int32_t tok) {
+    if (!eng || eng->active_slot < 0 || (uint32_t)eng->active_slot >= Q4_RF_MAX_SLOTS) return;
+    rf_slot_state_t *slot = &eng->slots[eng->active_slot];
+    slot->tok_hist[slot->tok_hist_head] = tok;
+    slot->tok_hist_head = (slot->tok_hist_head + 1u) % Q4_RF_GEN_HIST_CAP;
+    if (slot->tok_hist_len < Q4_RF_GEN_HIST_CAP) slot->tok_hist_len++;
+}
+
+static void rf_slot_apply_repeat_penalty(q4_reflex_engine_t *eng,
+                                         float penalty,
+                                         uint32_t last_n) {
+    if (!eng || penalty <= 1.0f || !isfinite(penalty)) return;
+    if (eng->active_slot < 0 || (uint32_t)eng->active_slot >= Q4_RF_MAX_SLOTS) return;
+    const rf_slot_state_t *slot = &eng->slots[eng->active_slot];
+    if (slot->tok_hist_len == 0u) return;
+
+    uint32_t win = (last_n > 0u) ? last_n : 64u;
+    if (win > Q4_RF_GEN_HIST_CAP) win = Q4_RF_GEN_HIST_CAP;
+    if (win > slot->tok_hist_len) win = slot->tok_hist_len;
+
+    uint32_t seen[Q4_RF_GEN_HIST_CAP];
+    uint32_t n_seen = 0u;
+    const uint32_t pv = eng->hdr.pruned_vocab_size;
+
+    for (uint32_t b = 0u; b < win; b++) {
+        const uint32_t ridx = (slot->tok_hist_head + Q4_RF_GEN_HIST_CAP - 1u - b) % Q4_RF_GEN_HIST_CAP;
+        const int32_t ctok  = slot->tok_hist[ridx];
+        const int32_t pidx  = q4_reflex_canonical_to_pruned(eng, ctok);
+        if (pidx < 0 || (uint32_t)pidx >= pv) continue;
+        const uint32_t up = (uint32_t)pidx;
+        bool dup = false;
+        for (uint32_t j = 0u; j < n_seen; j++) {
+            if (seen[j] == up) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen[n_seen++] = up;
+        const float lv = eng->s_logits[up];
+        eng->s_logits[up] = (lv > 0.0f) ? (lv / penalty) : (lv * penalty);
+    }
+}
+
 /* =========================================================================
  * 4. Public Prefill, Zero-Malloc Paced Decode Step & Generate API
  * ========================================================================= */
@@ -1871,6 +1960,9 @@ int q4_reflex_prefill(q4_reflex_engine_t *eng,
         if (rc != Q4_RF_OK) {
             rf_exec_unlock(eng);
             return rc;
+        }
+        for (uint32_t k = 0u; k < chunk; k++) {
+            rf_slot_hist_push(eng, token_ids[done + k]);
         }
         done += chunk;
     }
@@ -1913,14 +2005,26 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
         return rc;
     }
 
+    /* #396: Record processed token in per-slot bounded ring & honor repeat_penalty in step() */
+    rf_slot_hist_push(eng, token_id);
+    if (sample_opt && sample_opt->repeat_penalty > 1.0f) {
+        rf_slot_apply_repeat_penalty(eng, sample_opt->repeat_penalty, sample_opt->repeat_last_n);
+    }
+
     if (out_logits_opt && logits_cap > 0u) {
         const uint32_t ncopy = (logits_cap < eng->hdr.pruned_vocab_size)
                              ? logits_cap : eng->hdr.pruned_vocab_size;
         memcpy(out_logits_opt, eng->s_logits, (size_t)ncopy * sizeof(float));
     }
     if (out_next_token) {
+        /* #395 [P1]: Seed per-slot RNG stream ONCE (cleared on slot_reset/reset) so
+         * repeated q4_reflex_step() calls with a fixed seed advance SplitMix64 instead
+         * of drawing the identical CDF quantile on every token. */
         if (sample_opt && sample_opt->seed != 0ULL) {
-            eng->rng_state = sample_opt->seed;
+            if (!eng->rng_seeded) {
+                eng->rng_state  = q4_reflex_resolve_seed(sample_opt->seed);
+                eng->rng_seeded = true;
+            }
         } else if (eng->rng_state == 0ULL) {
             eng->rng_state = q4_reflex_resolve_seed(0ULL);
         }
@@ -1970,8 +2074,6 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
     rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
-
-#define Q4_RF_GEN_HIST_CAP 256u
 
 static inline int32_t rf_hist_back(const int32_t hist[Q4_RF_GEN_HIST_CAP],
                                    uint32_t count,
@@ -2035,36 +2137,6 @@ static bool rf_detect_repetition_loop(const int32_t hist[Q4_RF_GEN_HIST_CAP], ui
     return false;
 }
 
-static void rf_apply_repeat_penalty(q4_reflex_engine_t *eng,
-                                    const int32_t hist[Q4_RF_GEN_HIST_CAP],
-                                    uint32_t count,
-                                    float penalty,
-                                    uint32_t last_n) {
-    if (penalty <= 1.0f || !isfinite(penalty) || count == 0u) return;
-    uint32_t win = (last_n > 0u) ? last_n : 64u;
-    if (win > Q4_RF_GEN_HIST_CAP) win = Q4_RF_GEN_HIST_CAP;
-    if (win > count) win = count;
-
-    uint32_t seen[Q4_RF_GEN_HIST_CAP];
-    uint32_t n_seen = 0u;
-    const uint32_t pv = eng->hdr.pruned_vocab_size;
-
-    for (uint32_t b = 0u; b < win; b++) {
-        const int32_t ctok = rf_hist_back(hist, count, b);
-        const int32_t pidx = q4_reflex_canonical_to_pruned(eng, ctok);
-        if (pidx < 0 || (uint32_t)pidx >= pv) continue;
-        const uint32_t up = (uint32_t)pidx;
-        bool dup = false;
-        for (uint32_t j = 0u; j < n_seen; j++) {
-            if (seen[j] == up) { dup = true; break; }
-        }
-        if (dup) continue;
-        seen[n_seen++] = up;
-        const float lv = eng->s_logits[up];
-        eng->s_logits[up] = (lv > 0.0f) ? (lv / penalty) : (lv * penalty);
-    }
-}
-
 int q4_reflex_generate(q4_reflex_engine_t *eng,
                        const int32_t *prompt_ids,
                        uint32_t n_prompt,
@@ -2082,12 +2154,14 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
     q4_reflex_sample_cfg_t step_scfg;
     const q4_reflex_sample_cfg_t *step_scfg_ptr = NULL;
     if (sample_opt) {
-        eng->rng_state = q4_reflex_resolve_seed(sample_opt->seed);
+        eng->rng_state  = q4_reflex_resolve_seed(sample_opt->seed);
+        eng->rng_seeded = (sample_opt->seed != 0ULL);
         step_scfg = *sample_opt;
         step_scfg.seed = 0ULL; /* seeded once above; keep advancing RNG across steps */
         step_scfg_ptr = &step_scfg;
     } else {
-        eng->rng_state = q4_reflex_resolve_seed(0ULL);
+        eng->rng_state  = q4_reflex_resolve_seed(0ULL);
+        eng->rng_seeded = false;
     }
 
     int rc = q4_reflex_prefill(eng, prompt_ids, n_prompt, NULL, 0u);
@@ -2100,10 +2174,16 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
         return Q4_RF_OK;
     }
 
+    /* Generated-only ring strictly for rf_detect_repetition_loop(); prompt + generated
+     * repeat_penalty window is tracked in the active slot's tok_hist seeded by prefill(). */
     int32_t  gen_hist[Q4_RF_GEN_HIST_CAP];
     uint32_t gen_hist_count = 0u;
     const bool enable_loop_guard = !(sample_opt && sample_opt->disable_loop_guard);
 
+    /* #399: Apply repeat_penalty over prompt tail BEFORE sampling step 0! */
+    if (sample_opt && sample_opt->repeat_penalty > 1.0f) {
+        rf_slot_apply_repeat_penalty(eng, sample_opt->repeat_penalty, sample_opt->repeat_last_n);
+    }
     uint32_t n_gen = 0u;
     int32_t next_tok = q4_reflex_pruned_to_canonical(eng, rf_sample_pruned_idx(eng, step_scfg_ptr));
 
@@ -2131,8 +2211,7 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
             return rc;
         }
         if (sample_opt && sample_opt->repeat_penalty > 1.0f) {
-            rf_apply_repeat_penalty(eng, gen_hist, gen_hist_count,
-                                    sample_opt->repeat_penalty, sample_opt->repeat_last_n);
+            rf_slot_apply_repeat_penalty(eng, sample_opt->repeat_penalty, sample_opt->repeat_last_n);
         }
         next_tok = q4_reflex_pruned_to_canonical(eng, rf_sample_pruned_idx(eng, step_scfg_ptr));
     }
@@ -2507,10 +2586,11 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
 
     /* Isolate routing on dedicated pre-allocated router_layers so caller's active slot is
      * NEVER corrupted/mutated and repeated route calls never leak tokens or allocate heap. */
-    rf_layer_state_t *const saved_states = eng->states;
-    const uint32_t          saved_pos    = eng->pos;
-    const uint64_t          saved_rng    = eng->rng_state;
-    const int32_t           saved_slot   = eng->active_slot;
+    rf_layer_state_t *const saved_states     = eng->states;
+    const uint32_t          saved_pos        = eng->pos;
+    const uint64_t          saved_rng        = eng->rng_state;
+    const bool              saved_rng_seeded = eng->rng_seeded;
+    const int32_t           saved_slot       = eng->active_slot;
 
     if (eng->router_dirty) {
         rf_slot_zero_layers_prefix(eng, eng->router_layers, eng->router_used_pos);
@@ -2635,6 +2715,7 @@ cleanup:
     eng->states      = saved_states;
     eng->pos         = saved_pos;
     eng->rng_state   = saved_rng;
+    eng->rng_seeded  = saved_rng_seeded;
     eng->active_slot = saved_slot;
     rf_exec_unlock(eng);
     return rc;

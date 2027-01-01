@@ -25,7 +25,11 @@
 
 #include "q4_reflex.h"
 
+#ifdef Q4_RF_JNI_MOCK_HEADER
+#include Q4_RF_JNI_MOCK_HEADER
+#else
 #include <jni.h>
+#endif
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -51,6 +55,12 @@
  *    Avoids Modified UTF-8 corruption and ART CheckJNI aborts on supplementary
  *    Unicode code points (U+10000..U+10FFFF, emojis, CJK ext).
  * ========================================================================= */
+
+static inline bool rf_jni_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    if (out) *out = a * b;
+    return true;
+}
 
 static char *rf_jstring_to_utf8(JNIEnv *env, jstring jstr) {
     if (!env || !jstr) return NULL;
@@ -283,26 +293,40 @@ static void rf_jni_close(jlong handle) {
     if (handle <= 0) return;
     pthread_mutex_lock(&g_jni_mu);
     rf_jni_handle_entry_t *slot = rf_jni_find_locked(handle);
-    if (!slot || slot->closing) {
+    if (!slot) {
+        pthread_mutex_unlock(&g_jni_mu);
+        return;
+    }
+    if (slot->closing) {
+        /* Wait until the winning closer completes native teardown and releases the slot */
+        while (slot->in_use && slot->id == handle) {
+            pthread_cond_wait(&g_jni_cv, &g_jni_mu);
+        }
         pthread_mutex_unlock(&g_jni_mu);
         return;
     }
 
     slot->closing = true;
     q4_reflex_engine_t *eng = slot->eng;
+    slot->eng = NULL;
     if (eng) {
         q4_reflex_mark_closing(eng);
     }
     while (slot->active_calls > 0u) {
         pthread_cond_wait(&g_jni_cv, &g_jni_mu);
     }
-
-    memset(slot, 0, sizeof(*slot));
+    /* Keep slot occupied (in_use=true, closing=true, id=handle) while q4_reflex_close()
+     * executes unlocked so concurrent close() callers wait until teardown finishes. */
     pthread_mutex_unlock(&g_jni_mu);
 
     if (eng) {
         q4_reflex_close(eng);
     }
+
+    pthread_mutex_lock(&g_jni_mu);
+    memset(slot, 0, sizeof(*slot));
+    pthread_cond_broadcast(&g_jni_cv);
+    pthread_mutex_unlock(&g_jni_mu);
 }
 
 /* =========================================================================
@@ -483,7 +507,13 @@ Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeGenerate(
     }
 
     const uint32_t cap = (uint32_t)maxNewTokens;
-    int32_t *out_buf = (cap > 0u) ? (int32_t *)malloc((size_t)cap * sizeof(int32_t)) : NULL;
+    size_t out_bytes = 0u;
+    if (!rf_jni_mul_size_ok((size_t)cap, sizeof(int32_t), &out_bytes)) {
+        (*env)->ReleaseIntArrayElements(env, promptIds, pe, JNI_ABORT);
+        rf_jni_release(handle);
+        return NULL;
+    }
+    int32_t *out_buf = (cap > 0u) ? (int32_t *)malloc(out_bytes) : NULL;
     if (cap > 0u && !out_buf) {
         (*env)->ReleaseIntArrayElements(env, promptIds, pe, JNI_ABORT);
         rf_jni_release(handle);

@@ -26,7 +26,11 @@
 #include "q4_audio_pipeline.h"
 #include "q4_eager_duplex.h"
 
+#ifdef Q4_AUD_JNI_MOCK_HEADER
+#include Q4_AUD_JNI_MOCK_HEADER
+#else
 #include <jni.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -146,20 +150,31 @@ static void aud_jni_close(jlong handle) {
     if (handle <= 0) return;
     pthread_mutex_lock(&g_aud_jni_mu);
     aud_jni_handle_entry_t *slot = aud_jni_find_locked(handle);
-    if (!slot || slot->closing) {
+    if (!slot) {
+        pthread_mutex_unlock(&g_aud_jni_mu);
+        return;
+    }
+    if (slot->closing) {
+        /* Wait until the winning closer finishes native teardown and releases the slot */
+        while (slot->in_use && slot->id == handle) {
+            pthread_cond_wait(&g_aud_jni_cv, &g_aud_jni_mu);
+        }
         pthread_mutex_unlock(&g_aud_jni_mu);
         return;
     }
     slot->closing = true;
     q4_audio_engine_t *eng = slot->eng;
+    slot->eng = NULL;
     const bool release_npu = slot->npu_auto_acquired;
+    slot->npu_auto_acquired = false;
     if (eng) {
         q4_audio_engine_tts_abort(eng);
     }
     while (slot->active_calls > 0u) {
         pthread_cond_wait(&g_aud_jni_cv, &g_aud_jni_mu);
     }
-    memset(slot, 0, sizeof(*slot));
+    /* Keep slot occupied (in_use=true, closing=true, id=handle) during unlocked teardown
+     * so concurrent close() callers never return early before resources are destroyed. */
     pthread_mutex_unlock(&g_aud_jni_mu);
     if (eng) {
         q4_audio_engine_close(eng);
@@ -167,6 +182,10 @@ static void aud_jni_close(jlong handle) {
     if (release_npu) {
         q4_audio_npu_auto_release();
     }
+    pthread_mutex_lock(&g_aud_jni_mu);
+    memset(slot, 0, sizeof(*slot));
+    pthread_cond_broadcast(&g_aud_jni_cv);
+    pthread_mutex_unlock(&g_aud_jni_mu);
 }
 
 typedef struct st_jni_handle_entry {
@@ -255,17 +274,28 @@ static void st_jni_close(jlong handle) {
     if (handle <= 0) return;
     pthread_mutex_lock(&g_st_jni_mu);
     st_jni_handle_entry_t *slot = st_jni_find_locked(handle);
-    if (!slot || slot->closing) {
+    if (!slot) {
+        pthread_mutex_unlock(&g_st_jni_mu);
+        return;
+    }
+    if (slot->closing) {
+        /* Wait until the winning closer finishes native teardown and releases the slot */
+        while (slot->in_use && slot->id == handle) {
+            pthread_cond_wait(&g_st_jni_cv, &g_st_jni_mu);
+        }
         pthread_mutex_unlock(&g_st_jni_mu);
         return;
     }
     slot->closing = true;
     q4_smart_turn_ctx_t *ctx = slot->ctx;
+    slot->ctx = NULL;
     const bool release_npu = slot->npu_auto_acquired;
+    slot->npu_auto_acquired = false;
     while (slot->active_calls > 0u) {
         pthread_cond_wait(&g_st_jni_cv, &g_st_jni_mu);
     }
-    memset(slot, 0, sizeof(*slot));
+    /* Keep slot occupied (in_use=true, closing=true, id=handle) during unlocked teardown
+     * so concurrent close() callers never return early before resources are destroyed. */
     pthread_mutex_unlock(&g_st_jni_mu);
     if (ctx) {
         q4_smart_turn_close(ctx);
@@ -273,6 +303,10 @@ static void st_jni_close(jlong handle) {
     if (release_npu) {
         q4_audio_npu_auto_release();
     }
+    pthread_mutex_lock(&g_st_jni_mu);
+    memset(slot, 0, sizeof(*slot));
+    pthread_cond_broadcast(&g_st_jni_cv);
+    pthread_mutex_unlock(&g_st_jni_mu);
 }
 
 /* Convert RFC 3629 UTF-8 -> UTF-16 jstring (handles 4-byte supplementary codepoints as
@@ -289,6 +323,7 @@ static jstring new_jstr_from_utf8(JNIEnv *env, const char *utf8) {
     const uint8_t *s = (const uint8_t *)utf8;
     const size_t slen = strlen(utf8);
     jchar stack_u16[512];
+    stack_u16[0] = 0u;
     jchar *u16 = (slen <= 512u) ? stack_u16 : (jchar *)malloc(slen * sizeof(jchar));
     if (!u16) return NULL;
 
@@ -342,13 +377,15 @@ static char *dup_jstr_opt(JNIEnv *env, jstring js) {
     if (!env || !js) return NULL;
     const jsize u16_len = (*env)->GetStringLength(env, js);
     if (u16_len <= 0) return NULL;
+    const size_t n_u16 = (size_t)u16_len;
+    if (n_u16 > (SIZE_MAX - 1u) / 3u) return NULL;
     const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
     if (!u16) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         return NULL;
     }
 
-    const size_t cap = (size_t)u16_len * 3u + 1u;
+    const size_t cap = n_u16 * 3u + 1u;
     char *out = (char *)malloc(cap);
     if (!out) {
         (*env)->ReleaseStringChars(env, js, u16);
@@ -420,15 +457,24 @@ static size_t json_escape_str(const char *src, char *dst, size_t cap) {
 }
 
 static bool jbuf_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
-    if (*len + n + 1u > *cap) {
-        size_t ncap = (*cap > 0u) ? (*cap * 2u) : 256u;
-        while (ncap < *len + n + 1u) ncap *= 2u;
+    if (!buf || !len || !cap || (n > 0u && !s)) return false;
+    if (n > SIZE_MAX - 1u || *len > SIZE_MAX - 1u - n) return false;
+    const size_t need = *len + n + 1u;
+    if (need > *cap) {
+        size_t ncap = (*cap > 0u) ? *cap : 256u;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2u;
+        }
         char *nb = (char *)realloc(*buf, ncap);
         if (!nb) return false;
         *buf = nb;
         *cap = ncap;
     }
-    memcpy(*buf + *len, s, n);
+    if (n > 0u) memcpy(*buf + *len, s, n);
     *len += n;
     (*buf)[*len] = '\0';
     return true;
@@ -436,6 +482,9 @@ static bool jbuf_append(char **buf, size_t *len, size_t *cap, const char *s, siz
 
 static jstring build_asr_result_jstr(JNIEnv *env, const q4_asr_result_t *res) {
     const size_t tlen = (res && res->text) ? strlen(res->text) : 0u;
+    if (tlen > (SIZE_MAX - 544u) / 6u) {
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"oom\"}");
+    }
     const size_t ecap = tlen * 6u + 32u;
     char *esc = (char *)malloc(ecap);
     char lang_esc[128];
@@ -471,7 +520,9 @@ static jstring build_asr_result_jstr(JNIEnv *env, const q4_asr_result_t *res) {
         for (uint32_t i = 0u; i < res->n_segments && ok; i++) {
             const q4_asr_segment_t *sg = &res->segments[i];
             const char *stxt = sg->text ? sg->text : "";
-            const size_t scap = strlen(stxt) * 6u + 16u;
+            const size_t stxt_len = strlen(stxt);
+            if (stxt_len > (SIZE_MAX - 16u) / 6u) { ok = false; break; }
+            const size_t scap = stxt_len * 6u + 16u;
             char *sesc = (char *)malloc(scap);
             if (!sesc) { ok = false; break; }
             json_escape_str(stxt, sesc, scap);
@@ -545,6 +596,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeOpen(
     /* v4.1 GAP-1: Auto-wire live Hexagon CDSP HMX audio offload (respects
      * HARMONY_VOICE_NPU_OFFLOAD; falls back gracefully to CPU NEON if absent). */
     const bool npu_hmx_live = q4_audio_npu_auto_acquire();
+    (void)npu_hmx_live;
     const jlong handle = aud_jni_register(eng, true);
     if (handle == (jlong)0) {
         AUD_LOGE("nativeOpen failed: handle registry full");
@@ -1060,6 +1112,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnLoad(
         return (jlong)0;
     }
     const bool npu_hmx_live = q4_audio_npu_auto_acquire();
+    (void)npu_hmx_live;
     const jlong handle = st_jni_register(ctx, true);
     if (handle == (jlong)0) {
         AUD_LOGE("nativeSmartTurnLoad failed: handle registry full");

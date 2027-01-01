@@ -92,9 +92,10 @@ static void ep_sbuf_free(ep_sbuf_t *b) {
     b->oom  = false;
 }
 
-static bool ep_sbuf_reserve(ep_sbuf_t *b, size_t extra) {
+static bool ep_sbuf_reserve_cap(ep_sbuf_t *b, size_t extra, size_t max_cap, bool *out_too_large) {
     if (!b || b->oom) return false;
-    if (extra > EP_MAX_JSON_RESP_BYTES || b->len > EP_MAX_JSON_RESP_BYTES - extra) {
+    if (extra > max_cap || b->len > max_cap - extra) {
+        if (out_too_large) *out_too_large = true;
         b->oom = true;
         return false;
     }
@@ -102,7 +103,7 @@ static bool ep_sbuf_reserve(ep_sbuf_t *b, size_t extra) {
     if (need <= b->cap) return true;
     size_t nc = b->cap ? b->cap : 512u;
     while (nc < need) {
-        if (nc > (EP_MAX_JSON_RESP_BYTES + 1u) / 2u) {
+        if (nc > (max_cap + 1u) / 2u) {
             nc = need;
             break;
         }
@@ -119,12 +120,27 @@ static bool ep_sbuf_reserve(ep_sbuf_t *b, size_t extra) {
     return true;
 }
 
-static void ep_sbuf_append(ep_sbuf_t *b, const char *s, size_t n) {
+static bool ep_sbuf_reserve(ep_sbuf_t *b, size_t extra) {
+    return ep_sbuf_reserve_cap(b, extra, EP_MAX_JSON_RESP_BYTES, NULL);
+}
+
+static void ep_sbuf_append_cap(ep_sbuf_t *b, const char *s, size_t n,
+                               size_t max_cap, bool *out_too_large) {
     if (!b || b->oom || n == 0u || !s) return;
-    if (!ep_sbuf_reserve(b, n)) return;
+    if (!ep_sbuf_reserve_cap(b, n, max_cap, out_too_large)) return;
     memcpy(b->data + b->len, s, n);
     b->len += n;
     b->data[b->len] = '\0';
+}
+
+static void ep_sbuf_append(ep_sbuf_t *b, const char *s, size_t n) {
+    ep_sbuf_append_cap(b, s, n, EP_MAX_JSON_RESP_BYTES, NULL);
+}
+
+static bool ep_key_eq(const char *k, size_t klen, const char *lit) {
+    if (!k || !lit) return false;
+    const size_t llen = strlen(lit);
+    return klen == llen && memcmp(k, lit, llen) == 0;
 }
 
 static void ep_sbuf_puts(ep_sbuf_t *b, const char *s) {
@@ -237,27 +253,28 @@ static bool ep_jparse_u4(ep_jcur_t *c, uint32_t *out) {
     return true;
 }
 
-static void ep_sbuf_append_utf8_cp(ep_sbuf_t *b, uint32_t cp) {
+static void ep_sbuf_append_utf8_cp_cap(ep_sbuf_t *b, uint32_t cp,
+                                       size_t max_cap, bool *out_too_large) {
     if (cp >= 0xD800u && cp <= 0xDFFFu) cp = 0xFFFDu;
     char u[4];
     if (cp < 0x80u) {
         u[0] = (char)cp;
-        ep_sbuf_append(b, u, 1u);
+        ep_sbuf_append_cap(b, u, 1u, max_cap, out_too_large);
     } else if (cp < 0x800u) {
         u[0] = (char)(0xC0u | (cp >> 6u));
         u[1] = (char)(0x80u | (cp & 0x3Fu));
-        ep_sbuf_append(b, u, 2u);
+        ep_sbuf_append_cap(b, u, 2u, max_cap, out_too_large);
     } else if (cp < 0x10000u) {
         u[0] = (char)(0xE0u | (cp >> 12u));
         u[1] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
         u[2] = (char)(0x80u | (cp & 0x3Fu));
-        ep_sbuf_append(b, u, 3u);
+        ep_sbuf_append_cap(b, u, 3u, max_cap, out_too_large);
     } else if (cp <= 0x10FFFFu) {
         u[0] = (char)(0xF0u | (cp >> 18u));
         u[1] = (char)(0x80u | ((cp >> 12u) & 0x3Fu));
         u[2] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
         u[3] = (char)(0x80u | (cp & 0x3Fu));
-        ep_sbuf_append(b, u, 4u);
+        ep_sbuf_append_cap(b, u, 4u, max_cap, out_too_large);
     }
 }
 
@@ -281,7 +298,7 @@ static bool ep_jvalidate_val(ep_jcur_t *c, int depth) {
                         break;
                     case 'u': {
                         uint32_t cp = 0u;
-                        if (!ep_jparse_u4(c, &cp)) return false;
+                        if (!ep_jparse_u4(c, &cp) || cp == 0u) return false;
                         break;
                     }
                     default:
@@ -370,13 +387,18 @@ static bool ep_jvalidate_object(const char *buf, size_t len) {
     return (c.p == c.end);
 }
 
-static char *ep_jparse_string(ep_jcur_t *c, size_t *out_len) {
+static char *ep_jparse_string_cap(ep_jcur_t *c,
+                                  size_t *out_len,
+                                  size_t max_cap,
+                                  bool *out_too_large) {
     if (out_len) *out_len = 0u;
+    if (out_too_large) *out_too_large = false;
     ep_jws(c);
     if (c->p >= c->end || *c->p != '"') return NULL;
     c->p++;
     ep_sbuf_t b = {0};
-    if (!ep_sbuf_reserve(&b, 32u)) return NULL;
+    const size_t init_res = (max_cap < 32u) ? max_cap : 32u;
+    if (!ep_sbuf_reserve_cap(&b, init_res, max_cap, out_too_large)) return NULL;
     while (c->p < c->end) {
         char ch = *c->p++;
         if (ch == '"') {
@@ -387,17 +409,17 @@ static char *ep_jparse_string(ep_jcur_t *c, size_t *out_len) {
         if (ch == '\\' && c->p < c->end) {
             char e = *c->p++;
             switch (e) {
-                case '"':  ep_sbuf_append(&b, "\"", 1u); break;
-                case '\\': ep_sbuf_append(&b, "\\", 1u); break;
-                case '/':  ep_sbuf_append(&b, "/", 1u);  break;
-                case 'b':  ep_sbuf_append(&b, "\b", 1u); break;
-                case 'f':  ep_sbuf_append(&b, "\f", 1u); break;
-                case 'n':  ep_sbuf_append(&b, "\n", 1u); break;
-                case 'r':  ep_sbuf_append(&b, "\r", 1u); break;
-                case 't':  ep_sbuf_append(&b, "\t", 1u); break;
+                case '"':  ep_sbuf_append_cap(&b, "\"", 1u, max_cap, out_too_large); break;
+                case '\\': ep_sbuf_append_cap(&b, "\\", 1u, max_cap, out_too_large); break;
+                case '/':  ep_sbuf_append_cap(&b, "/",  1u, max_cap, out_too_large); break;
+                case 'b':  ep_sbuf_append_cap(&b, "\b", 1u, max_cap, out_too_large); break;
+                case 'f':  ep_sbuf_append_cap(&b, "\f", 1u, max_cap, out_too_large); break;
+                case 'n':  ep_sbuf_append_cap(&b, "\n", 1u, max_cap, out_too_large); break;
+                case 'r':  ep_sbuf_append_cap(&b, "\r", 1u, max_cap, out_too_large); break;
+                case 't':  ep_sbuf_append_cap(&b, "\t", 1u, max_cap, out_too_large); break;
                 case 'u': {
                     uint32_t cp = 0u;
-                    if (!ep_jparse_u4(c, &cp)) { ep_sbuf_free(&b); return NULL; }
+                    if (!ep_jparse_u4(c, &cp) || cp == 0u) { ep_sbuf_free(&b); return NULL; }
                     if (cp >= 0xD800u && cp <= 0xDBFFu) {
                         if (c->end - c->p >= 6 && c->p[0] == '\\' && c->p[1] == 'u') {
                             const char *save_p = c->p;
@@ -415,7 +437,7 @@ static char *ep_jparse_string(ep_jcur_t *c, size_t *out_len) {
                     } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
                         cp = 0xFFFDu;
                     }
-                    ep_sbuf_append_utf8_cp(&b, cp);
+                    ep_sbuf_append_utf8_cp_cap(&b, cp, max_cap, out_too_large);
                     break;
                 }
                 default:
@@ -423,12 +445,16 @@ static char *ep_jparse_string(ep_jcur_t *c, size_t *out_len) {
                     return NULL;
             }
         } else {
-            ep_sbuf_append(&b, &ch, 1u);
+            ep_sbuf_append_cap(&b, &ch, 1u, max_cap, out_too_large);
         }
         if (b.oom) { ep_sbuf_free(&b); return NULL; }
     }
     ep_sbuf_free(&b);
     return NULL;
+}
+
+static char *ep_jparse_string(ep_jcur_t *c, size_t *out_len) {
+    return ep_jparse_string_cap(c, out_len, EP_MAX_JSON_RESP_BYTES, NULL);
 }
 
 static bool ep_jparse_u64(ep_jcur_t *c, uint64_t *out) {
@@ -808,6 +834,11 @@ static bool ep_notes_acquire_rdlock(q4_v8_endpoints_t *ep) {
 }
 
 q4_v8_endpoints_t *q4_v8_endpoints_create(const q4_v8_ep_cfg_t *cfg) {
+    if (cfg && cfg->notes_db_path &&
+        strlen(cfg->notes_db_path) >= Q4_V8_EP_NOTES_PATH_MAX) {
+        return NULL;
+    }
+
     q4_v8_endpoints_t *ep = (q4_v8_endpoints_t *)calloc(1u, sizeof(*ep));
     if (!ep) return NULL;
 
@@ -954,11 +985,12 @@ int q4_v8_ep_handle_quran_tajweed(q4_v8_endpoints_t *ep,
                            "invalid_json", "Request body must be a valid JSON object");
     }
 
-    char  *text      = NULL;
-    size_t text_len  = 0u;
-    bool   has_text  = false;
-    size_t max_bytes = Q4_V8_EP_DEFAULT_TAJWEED_MAX_BYTES;
-    bool   parse_err = false;
+    char  *text           = NULL;
+    size_t text_len       = 0u;
+    bool   has_text       = false;
+    bool   text_too_large = false;
+    size_t max_bytes      = Q4_V8_EP_DEFAULT_TAJWEED_MAX_BYTES;
+    bool   parse_err      = false;
 
     ep_jcur_t c = { req_body, req_body + req_len };
     ep_jws(&c);
@@ -966,18 +998,19 @@ int q4_v8_ep_handle_quran_tajweed(q4_v8_endpoints_t *ep,
     while (c.p < c.end) {
         ep_jws(&c);
         if (c.p < c.end && *c.p == '}') { c.p++; break; }
-        char *k = ep_jparse_string(&c, NULL);
+        size_t klen = 0u;
+        char *k = ep_jparse_string(&c, &klen);
         if (!k) { parse_err = true; break; }
         ep_jws(&c);
         if (c.p >= c.end || *c.p != ':') { free(k); parse_err = true; break; }
         c.p++;
         ep_jws(&c);
-        if (strcmp(k, "text") == 0) {
+        if (ep_key_eq(k, klen, "text")) {
             free(text);
-            text = ep_jparse_string(&c, &text_len);
+            text = ep_jparse_string_cap(&c, &text_len, Q4_QURAN_MAX_INPUT_BYTES, &text_too_large);
             if (!text) { free(k); parse_err = true; break; }
             has_text = true;
-        } else if (strcmp(k, "max_bytes") == 0) {
+        } else if (ep_key_eq(k, klen, "max_bytes")) {
             uint64_t mb = 0ULL;
             if (!ep_jparse_u64(&c, &mb)) { free(k); parse_err = true; break; }
             if (mb == 0ULL) {
@@ -997,16 +1030,16 @@ int q4_v8_ep_handle_quran_tajweed(q4_v8_endpoints_t *ep,
         if (c.p < c.end && *c.p == ',') c.p++;
     }
 
+    if (text_too_large || (has_text && text_len > Q4_QURAN_MAX_INPUT_BYTES)) {
+        free(text);
+        return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
+                           "text_too_large", "Input text exceeds 256 KiB Tajweed analysis limit");
+    }
+
     if (parse_err || !has_text || !text) {
         free(text);
         return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
                            "missing_text", "JSON body requires string field \"text\" (and optional integer \"max_bytes\")");
-    }
-
-    if (text_len > Q4_QURAN_MAX_INPUT_BYTES) {
-        free(text);
-        return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
-                           "text_too_large", "Input text exceeds 256 KiB Tajweed analysis limit");
     }
 
     q4_quran_analysis_t an;
@@ -1234,6 +1267,11 @@ int q4_v8_ep_handle_notes_get(q4_v8_endpoints_t *ep,
 
     size_t cap = ep->live_ids_len;
     q4_note_copy_t *copies = cap ? (q4_note_copy_t *)calloc(cap, sizeof(q4_note_copy_t)) : NULL;
+    if (cap > 0u && !copies) {
+        pthread_rwlock_unlock(&ep->notes_rwlock);
+        return ep_resp_err(out, 500, "Internal Server Error", "server_error",
+                           "oom", "Out of memory listing notes");
+    }
     size_t n_copies = 0u;
     if (copies) {
         for (size_t i = 0u; i < ep->live_ids_len; i++) {
@@ -1290,9 +1328,10 @@ int q4_v8_ep_handle_notes_post(q4_v8_endpoints_t *ep,
                            "invalid_json", "Request body must be a valid JSON object");
     }
 
-    char *subject = NULL, *body = NULL, *tags = NULL;
-    bool  has_subj = false, has_body = false;
-    bool  parse_err = false;
+    char  *subject = NULL, *body = NULL, *tags = NULL;
+    size_t subj_len = 0u, body_len = 0u, tags_len = 0u;
+    bool   has_subj = false, has_body = false;
+    bool   parse_err = false;
 
     ep_jcur_t c = { req_body, req_body + req_len };
     ep_jws(&c);
@@ -1300,29 +1339,36 @@ int q4_v8_ep_handle_notes_post(q4_v8_endpoints_t *ep,
     while (c.p < c.end) {
         ep_jws(&c);
         if (c.p < c.end && *c.p == '}') { c.p++; break; }
-        char *k = ep_jparse_string(&c, NULL);
+        size_t klen = 0u;
+        char *k = ep_jparse_string(&c, &klen);
         if (!k) { parse_err = true; break; }
         ep_jws(&c);
         if (c.p >= c.end || *c.p != ':') { free(k); parse_err = true; break; }
         c.p++;
         ep_jws(&c);
-        if (strcmp(k, "subject") == 0 || (strcmp(k, "title") == 0 && !has_subj)) {
-            char *v = ep_jparse_string(&c, NULL);
+        if (ep_key_eq(k, klen, "subject") || (ep_key_eq(k, klen, "title") && !has_subj)) {
+            size_t vlen = 0u;
+            char *v = ep_jparse_string(&c, &vlen);
             if (!v) { free(k); parse_err = true; break; }
-            if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-            subject = v;
-            if (strcmp(k, "subject") == 0) has_subj = true;
-        } else if (strcmp(k, "body") == 0 || (strcmp(k, "content") == 0 && !has_body)) {
-            char *v = ep_jparse_string(&c, NULL);
+            if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+            subject  = v;
+            subj_len = vlen;
+            if (ep_key_eq(k, klen, "subject")) has_subj = true;
+        } else if (ep_key_eq(k, klen, "body") || (ep_key_eq(k, klen, "content") && !has_body)) {
+            size_t vlen = 0u;
+            char *v = ep_jparse_string(&c, &vlen);
             if (!v) { free(k); parse_err = true; break; }
-            if (body) { ep_secure_zero(body, strlen(body)); free(body); }
-            body = v;
-            if (strcmp(k, "body") == 0) has_body = true;
-        } else if (strcmp(k, "tags") == 0) {
-            char *v = ep_jparse_string(&c, NULL);
+            if (body) { ep_secure_zero(body, body_len); free(body); }
+            body     = v;
+            body_len = vlen;
+            if (ep_key_eq(k, klen, "body")) has_body = true;
+        } else if (ep_key_eq(k, klen, "tags")) {
+            size_t vlen = 0u;
+            char *v = ep_jparse_string(&c, &vlen);
             if (!v) { free(k); parse_err = true; break; }
-            if (tags) { ep_secure_zero(tags, strlen(tags)); free(tags); }
-            tags = v;
+            if (tags) { ep_secure_zero(tags, tags_len); free(tags); }
+            tags     = v;
+            tags_len = vlen;
         } else {
             if (!ep_jskip_val(&c, 1)) { free(k); parse_err = true; break; }
         }
@@ -1333,26 +1379,26 @@ int q4_v8_ep_handle_notes_post(q4_v8_endpoints_t *ep,
 
     const bool both_empty = (!subject || subject[0] == '\0') && (!body || body[0] == '\0');
     if (parse_err || both_empty) {
-        if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-        if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-        if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+        if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+        if (body)    { ep_secure_zero(body, body_len); free(body); }
+        if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
         return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
                            "empty_note", "Note requires non-empty string \"subject\" or \"body\"");
     }
 
     if (!ep) {
-        if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-        if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-        if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+        if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+        if (body)    { ep_secure_zero(body, body_len); free(body); }
+        if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
         return ep_resp_notes_not_configured(out);
     }
 
     pthread_rwlock_wrlock(&ep->notes_rwlock);
     if (!ep_notes_ensure_open_wrlocked(ep)) {
         pthread_rwlock_unlock(&ep->notes_rwlock);
-        if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-        if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-        if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+        if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+        if (body)    { ep_secure_zero(body, body_len); free(body); }
+        if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
         return ep_resp_notes_not_configured(out);
     }
 
@@ -1371,9 +1417,9 @@ int q4_v8_ep_handle_notes_post(q4_v8_endpoints_t *ep,
     }
     pthread_rwlock_unlock(&ep->notes_rwlock);
 
-    if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-    if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-    if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+    if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+    if (body)    { ep_secure_zero(body, body_len); free(body); }
+    if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
 
     if (prc == Q4_NOTES_ERR_TOO_LARGE) {
         return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
@@ -1415,6 +1461,7 @@ int q4_v8_ep_handle_notes_put(q4_v8_endpoints_t *ep,
     uint64_t id = 0ULL;
     bool has_id = false;
     char *subject = NULL, *body = NULL, *tags = NULL;
+    size_t subj_len = 0u, body_len = 0u, tags_len = 0u;
     bool has_subj = false, has_body = false, has_tags = false;
     bool parse_err = false;
 
@@ -1424,32 +1471,39 @@ int q4_v8_ep_handle_notes_put(q4_v8_endpoints_t *ep,
     while (c.p < c.end) {
         ep_jws(&c);
         if (c.p < c.end && *c.p == '}') { c.p++; break; }
-        char *k = ep_jparse_string(&c, NULL);
+        size_t klen = 0u;
+        char *k = ep_jparse_string(&c, &klen);
         if (!k) { parse_err = true; break; }
         ep_jws(&c);
         if (c.p >= c.end || *c.p != ':') { free(k); parse_err = true; break; }
         c.p++;
         ep_jws(&c);
-        if (strcmp(k, "id") == 0) {
+        if (ep_key_eq(k, klen, "id")) {
             if (!ep_jparse_u64(&c, &id)) { free(k); parse_err = true; break; }
             has_id = true;
-        } else if (strcmp(k, "subject") == 0 || (strcmp(k, "title") == 0 && !has_subj)) {
-            char *v = ep_jparse_string(&c, NULL);
+        } else if (ep_key_eq(k, klen, "subject") || (ep_key_eq(k, klen, "title") && !has_subj)) {
+            size_t vlen = 0u;
+            char *v = ep_jparse_string(&c, &vlen);
             if (!v) { free(k); parse_err = true; break; }
-            if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
+            if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
             subject  = v;
+            subj_len = vlen;
             has_subj = true;
-        } else if (strcmp(k, "body") == 0 || (strcmp(k, "content") == 0 && !has_body)) {
-            char *v = ep_jparse_string(&c, NULL);
+        } else if (ep_key_eq(k, klen, "body") || (ep_key_eq(k, klen, "content") && !has_body)) {
+            size_t vlen = 0u;
+            char *v = ep_jparse_string(&c, &vlen);
             if (!v) { free(k); parse_err = true; break; }
-            if (body) { ep_secure_zero(body, strlen(body)); free(body); }
+            if (body) { ep_secure_zero(body, body_len); free(body); }
             body     = v;
+            body_len = vlen;
             has_body = true;
-        } else if (strcmp(k, "tags") == 0) {
-            char *v = ep_jparse_string(&c, NULL);
+        } else if (ep_key_eq(k, klen, "tags")) {
+            size_t vlen = 0u;
+            char *v = ep_jparse_string(&c, &vlen);
             if (!v) { free(k); parse_err = true; break; }
-            if (tags) { ep_secure_zero(tags, strlen(tags)); free(tags); }
+            if (tags) { ep_secure_zero(tags, tags_len); free(tags); }
             tags     = v;
+            tags_len = vlen;
             has_tags = true;
         } else {
             if (!ep_jskip_val(&c, 1)) { free(k); parse_err = true; break; }
@@ -1466,27 +1520,27 @@ int q4_v8_ep_handle_notes_put(q4_v8_endpoints_t *ep,
     }
 
     if (parse_err || !has_id || id == 0ULL || (!has_subj && !has_body && !has_tags)) {
-        if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-        if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-        if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+        if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+        if (body)    { ep_secure_zero(body, body_len); free(body); }
+        if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
         return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
                            "invalid_edit",
                            "PUT /v1/harmony/notes requires positive integer \"id\" and at least one field to update");
     }
 
     if (!ep) {
-        if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-        if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-        if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+        if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+        if (body)    { ep_secure_zero(body, body_len); free(body); }
+        if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
         return ep_resp_notes_not_configured(out);
     }
 
     pthread_rwlock_wrlock(&ep->notes_rwlock);
     if (!ep_notes_ensure_open_wrlocked(ep)) {
         pthread_rwlock_unlock(&ep->notes_rwlock);
-        if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-        if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-        if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+        if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+        if (body)    { ep_secure_zero(body, body_len); free(body); }
+        if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
         return ep_resp_notes_not_configured(out);
     }
 
@@ -1519,9 +1573,9 @@ int q4_v8_ep_handle_notes_put(q4_v8_endpoints_t *ep,
     }
     pthread_rwlock_unlock(&ep->notes_rwlock);
 
-    if (subject) { ep_secure_zero(subject, strlen(subject)); free(subject); }
-    if (body)    { ep_secure_zero(body, strlen(body)); free(body); }
-    if (tags)    { ep_secure_zero(tags, strlen(tags)); free(tags); }
+    if (subject) { ep_secure_zero(subject, subj_len); free(subject); }
+    if (body)    { ep_secure_zero(body, body_len); free(body); }
+    if (tags)    { ep_secure_zero(tags, tags_len); free(tags); }
 
     if (erc == Q4_NOTES_ERR_NOT_FOUND) {
         return ep_resp_err(out, 404, "Not Found", "not_found_error",
@@ -1573,13 +1627,14 @@ int q4_v8_ep_handle_notes_delete(q4_v8_endpoints_t *ep,
         while (c.p < c.end) {
             ep_jws(&c);
             if (c.p < c.end && *c.p == '}') { c.p++; break; }
-            char *k = ep_jparse_string(&c, NULL);
+            size_t klen = 0u;
+            char *k = ep_jparse_string(&c, &klen);
             if (!k) break;
             ep_jws(&c);
             if (c.p >= c.end || *c.p != ':') { free(k); break; }
             c.p++;
             ep_jws(&c);
-            if (strcmp(k, "id") == 0) {
+            if (ep_key_eq(k, klen, "id")) {
                 if (ep_jparse_u64(&c, &id)) qrc = 1;
                 else qrc = -1;
             } else {
@@ -1668,25 +1723,26 @@ int q4_v8_ep_handle_notes_query(q4_v8_endpoints_t *ep,
     while (c.p < c.end) {
         ep_jws(&c);
         if (c.p < c.end && *c.p == '}') { c.p++; break; }
-        char *k = ep_jparse_string(&c, NULL);
+        size_t klen = 0u;
+        char *k = ep_jparse_string(&c, &klen);
         if (!k) { parse_err = true; break; }
         ep_jws(&c);
         if (c.p >= c.end || *c.p != ':') { free(k); parse_err = true; break; }
         c.p++;
         ep_jws(&c);
-        if (strcmp(k, "query") == 0 || (strcmp(k, "q") == 0 && !has_query)) {
+        if (ep_key_eq(k, klen, "query") || (ep_key_eq(k, klen, "q") && !has_query)) {
             char *v = ep_jparse_string(&c, NULL);
             if (!v) { free(k); parse_err = true; break; }
             free(query);
             query = v;
             has_query = true;
-        } else if (strcmp(k, "top_k") == 0) {
+        } else if (ep_key_eq(k, klen, "top_k")) {
             uint64_t tk = 0ULL;
             if (!ep_jparse_u64(&c, &tk)) { free(k); parse_err = true; break; }
             if (tk == 0ULL) top_k = Q4_V8_EP_DEFAULT_NOTES_TOP_K;
             else if (tk > Q4_V8_EP_MAX_NOTES_TOP_K) top_k = Q4_V8_EP_MAX_NOTES_TOP_K;
             else top_k = (size_t)tk;
-        } else if (strcmp(k, "max_bytes") == 0) {
+        } else if (ep_key_eq(k, klen, "max_bytes")) {
             uint64_t mb = 0ULL;
             if (!ep_jparse_u64(&c, &mb)) { free(k); parse_err = true; break; }
             if (mb == 0ULL) max_bytes = Q4_V8_EP_DEFAULT_NOTES_MAX_BYTES;
@@ -1842,6 +1898,7 @@ int q4_v8_ep_handle_salient_scan(q4_v8_endpoints_t *ep,
     char    *text              = NULL;
     size_t   text_len          = 0u;
     bool     has_text          = false;
+    bool     text_too_large    = false;
     uint32_t max_salient_toks  = Q4_SKV_DEFAULT_BUDGET_TOKS;
     uint32_t chunk_bytes       = Q4_SKV_NOISE_CHUNK_DEFAULT;
     uint32_t context_len_toks  = 0u;
@@ -1854,32 +1911,33 @@ int q4_v8_ep_handle_salient_scan(q4_v8_endpoints_t *ep,
     while (c.p < c.end) {
         ep_jws(&c);
         if (c.p < c.end && *c.p == '}') { c.p++; break; }
-        char *k = ep_jparse_string(&c, NULL);
+        size_t klen = 0u;
+        char *k = ep_jparse_string(&c, &klen);
         if (!k) { parse_err = true; break; }
         ep_jws(&c);
         if (c.p >= c.end || *c.p != ':') { free(k); parse_err = true; break; }
         c.p++;
         ep_jws(&c);
-        if (strcmp(k, "text") == 0) {
+        if (ep_key_eq(k, klen, "text")) {
             free(text);
-            text = ep_jparse_string(&c, &text_len);
+            text = ep_jparse_string_cap(&c, &text_len, Q4_SKV_MAX_DOC_BYTES, &text_too_large);
             if (!text) { free(k); parse_err = true; break; }
             has_text = true;
-        } else if (strcmp(k, "max_salient_tokens") == 0) {
+        } else if (ep_key_eq(k, klen, "max_salient_tokens")) {
             uint64_t v = 0ULL;
             if (!ep_jparse_u64(&c, &v)) { free(k); parse_err = true; break; }
             if (v >= 64ULL && v <= 8192ULL) max_salient_toks = (uint32_t)v;
-        } else if (strcmp(k, "chunk_bytes") == 0) {
+        } else if (ep_key_eq(k, klen, "chunk_bytes")) {
             uint64_t v = 0ULL;
             if (!ep_jparse_u64(&c, &v)) { free(k); parse_err = true; break; }
             if (v >= Q4_SKV_NOISE_CHUNK_MIN && v <= Q4_SKV_NOISE_CHUNK_MAX) {
                 chunk_bytes = (uint32_t)v;
             }
-        } else if (strcmp(k, "context_len_toks") == 0) {
+        } else if (ep_key_eq(k, klen, "context_len_toks")) {
             uint64_t v = 0ULL;
             if (!ep_jparse_u64(&c, &v)) { free(k); parse_err = true; break; }
             if (v > 0ULL && v <= Q4_SKV_MAX_TOKENS) context_len_toks = (uint32_t)v;
-        } else if (strcmp(k, "include_compacted") == 0) {
+        } else if (ep_key_eq(k, klen, "include_compacted")) {
             if (!ep_jparse_bool(&c, &include_compacted)) { free(k); parse_err = true; break; }
         } else {
             if (!ep_jskip_val(&c, 1)) { free(k); parse_err = true; break; }
@@ -1889,15 +1947,15 @@ int q4_v8_ep_handle_salient_scan(q4_v8_endpoints_t *ep,
         if (c.p < c.end && *c.p == ',') c.p++;
     }
 
+    if (text_too_large || (has_text && text_len > Q4_SKV_MAX_DOC_BYTES)) {
+        free(text);
+        return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
+                           "text_too_large", "Input text exceeds Salient KV 16 MiB limit");
+    }
     if (parse_err || !has_text || !text) {
         free(text);
         return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
                            "missing_text", "POST /v1/harmony/salient/scan requires string \"text\"");
-    }
-    if (text_len > Q4_SKV_MAX_DOC_BYTES) {
-        free(text);
-        return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
-                           "text_too_large", "Input text exceeds Salient KV 16 MiB limit");
     }
 
     q4_skv_config_t scfg;
@@ -2261,16 +2319,25 @@ int q4_v8_endpoints_merge_status_json(q4_v8_endpoints_t *ep,
         ql_reqs = atomic_load_explicit(&ep->quran_lookup_requests, memory_order_relaxed);
     }
 
+    size_t prefix_len = blen - 1u; /* strip trailing '}' */
+    while (prefix_len > 1u &&
+           (base[prefix_len - 1u] == ' ' || base[prefix_len - 1u] == '\t' ||
+            base[prefix_len - 1u] == '\n' || base[prefix_len - 1u] == '\r')) {
+        prefix_len--;
+    }
+    const bool base_empty = (prefix_len == 1u);
+
     char ext[768];
     int en = snprintf(
         ext, sizeof(ext),
-        ",\"tajweed_ready\":%s,\"quran_db_ready\":%s,\"notes_ready\":%s,\"notes_count\":%u,"
+        "%s\"tajweed_ready\":%s,\"quran_db_ready\":%s,\"notes_ready\":%s,\"notes_count\":%u,"
         "\"auto_notes_enabled\":%s,\"noise_gate_enabled\":%s,"
         "\"noise_chunks_shed\":%llu,\"noise_bytes_shed\":%llu,"
         "\"noise_gate_compactions\":%llu,\"tajweed_requests\":%llu,"
         "\"quran_verify_requests\":%llu,\"quran_lookup_requests\":%llu,"
         "\"notes_queries\":%llu,\"notes_chat_injections\":%llu,"
         "\"salient_scans\":%llu}",
+        base_empty ? "" : ",",
         st.tajweed_ready ? "true" : "false",
         quran_ready ? "true" : "false",
         st.notes_ready ? "true" : "false",
@@ -2288,7 +2355,6 @@ int q4_v8_endpoints_merge_status_json(q4_v8_endpoints_t *ep,
         (unsigned long long)st.salient_scans);
     if (en <= 0 || (size_t)en >= sizeof(ext)) return -1;
 
-    size_t prefix_len = blen - 1u; /* strip trailing '}' */
     size_t total = prefix_len + (size_t)en;
     if (total >= out_cap || total > (size_t)INT_MAX) return -1;
 
@@ -2477,6 +2543,7 @@ int q4_v8_ep_handle_quran_verify(q4_v8_endpoints_t *ep,
     char  *text            = NULL;
     size_t text_len        = 0u;
     bool   has_text        = false;
+    bool   text_too_large  = false;
     bool   ignore_waqf     = false;
     bool   include_tajweed = false;
     bool   parse_err       = false;
@@ -2487,20 +2554,21 @@ int q4_v8_ep_handle_quran_verify(q4_v8_endpoints_t *ep,
     while (c.p < c.end) {
         ep_jws(&c);
         if (c.p < c.end && *c.p == '}') { c.p++; break; }
-        char *k = ep_jparse_string(&c, NULL);
+        size_t klen = 0u;
+        char *k = ep_jparse_string(&c, &klen);
         if (!k) { parse_err = true; break; }
         ep_jws(&c);
         if (c.p >= c.end || *c.p != ':') { free(k); parse_err = true; break; }
         c.p++;
         ep_jws(&c);
-        if (strcmp(k, "text") == 0) {
+        if (ep_key_eq(k, klen, "text")) {
             free(text);
-            text = ep_jparse_string(&c, &text_len);
+            text = ep_jparse_string_cap(&c, &text_len, Q4_QURAN_MAX_INPUT_BYTES, &text_too_large);
             if (!text) { free(k); parse_err = true; break; }
             has_text = true;
-        } else if (strcmp(k, "ignore_waqf") == 0) {
+        } else if (ep_key_eq(k, klen, "ignore_waqf")) {
             if (!ep_jparse_bool(&c, &ignore_waqf)) { free(k); parse_err = true; break; }
-        } else if (strcmp(k, "include_tajweed") == 0) {
+        } else if (ep_key_eq(k, klen, "include_tajweed")) {
             if (!ep_jparse_bool(&c, &include_tajweed)) { free(k); parse_err = true; break; }
         } else {
             if (!ep_jskip_val(&c, 1)) { free(k); parse_err = true; break; }
@@ -2510,15 +2578,15 @@ int q4_v8_ep_handle_quran_verify(q4_v8_endpoints_t *ep,
         if (c.p < c.end && *c.p == ',') c.p++;
     }
 
+    if (text_too_large || (has_text && text_len > Q4_QURAN_MAX_INPUT_BYTES)) {
+        free(text);
+        return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
+                           "text_too_large", "Input text exceeds 256 KiB verification limit");
+    }
     if (parse_err || !has_text || !text) {
         free(text);
         return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
                            "missing_text", "POST /v1/harmony/quran/verify requires string field \"text\"");
-    }
-    if (text_len > Q4_QURAN_MAX_INPUT_BYTES) {
-        free(text);
-        return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
-                           "text_too_large", "Input text exceeds 256 KiB verification limit");
     }
 
     if (!ep_quran_acquire_rdlock(ep)) {
@@ -2652,33 +2720,34 @@ int q4_v8_ep_handle_quran_lookup(q4_v8_endpoints_t *ep,
         while (c.p < c.end) {
             ep_jws(&c);
             if (c.p < c.end && *c.p == '}') { c.p++; break; }
-            char *k = ep_jparse_string(&c, NULL);
+            size_t klen = 0u;
+            char *k = ep_jparse_string(&c, &klen);
             if (!k) { parse_err = true; break; }
             ep_jws(&c);
             if (c.p >= c.end || *c.p != ':') { free(k); parse_err = true; break; }
             c.p++;
             ep_jws(&c);
-            if (strcmp(k, "ref") == 0) {
+            if (ep_key_eq(k, klen, "ref")) {
                 char *rv = ep_jparse_string(&c, NULL);
                 if (!rv || !ep_parse_quran_ref(rv, &surah, &ayah_s, &ayah_e)) {
                     free(rv); free(k); parse_err = true; break;
                 }
                 free(rv);
                 have_ref = true;
-            } else if (strcmp(k, "surah") == 0) {
+            } else if (ep_key_eq(k, klen, "surah")) {
                 if (!ep_jparse_u64(&c, &js)) { free(k); parse_err = true; break; }
                 has_js = true;
-            } else if (strcmp(k, "ayah") == 0 || strcmp(k, "ayah_start") == 0) {
+            } else if (ep_key_eq(k, klen, "ayah") || ep_key_eq(k, klen, "ayah_start")) {
                 if (!ep_jparse_u64(&c, &ja1)) { free(k); parse_err = true; break; }
                 has_ja1 = true;
-            } else if (strcmp(k, "ayah_end") == 0) {
+            } else if (ep_key_eq(k, klen, "ayah_end")) {
                 if (!ep_jparse_u64(&c, &ja2)) { free(k); parse_err = true; break; }
                 has_ja2 = true;
-            } else if (strcmp(k, "query") == 0 || strcmp(k, "q") == 0) {
+            } else if (ep_key_eq(k, klen, "query") || ep_key_eq(k, klen, "q")) {
                 free(search_q);
                 search_q = ep_jparse_string(&c, &search_q_len);
                 if (!search_q) { free(k); parse_err = true; break; }
-            } else if (strcmp(k, "top_k") == 0) {
+            } else if (ep_key_eq(k, klen, "top_k")) {
                 uint64_t tk = 0ULL;
                 if (!ep_jparse_u64(&c, &tk) || tk == 0ULL || tk > 20ULL) {
                     free(k); parse_err = true; break;

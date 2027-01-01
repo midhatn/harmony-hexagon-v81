@@ -1891,8 +1891,14 @@ static void ml_exec_lookahead_run(q4_ml_streamer_t *st,
             s->state             = ML_STG_PROMOTING;
             atomic_store_explicit(&s->state_gen, ml_stg_pack(s->gen, ML_STG_PROMOTING), memory_order_release);
             if (slot_ok[i]) {
-                ml_vmem_admit_speculative_locked(st, s);
-                ml_vmem_promote_demanded_locked(st, s);
+                if (st->vmem_policy) {
+                    if (s->vmem_tracked) {
+                        ml_vmem_promote_demanded_locked(st, s);
+                    } else {
+                        /* Direct in-flight promotion: skip speculative admit/evict churn */
+                        atomic_fetch_add_explicit(&st->stat_vmem_spec_promotions, 1ULL, memory_order_relaxed);
+                    }
+                }
                 atomic_fetch_add_explicit(&st->stat_lookahead_completed, 1ULL, memory_order_relaxed);
             } else {
                 ml_vmem_discard_speculative_locked(st, s);

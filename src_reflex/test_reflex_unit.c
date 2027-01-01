@@ -3363,6 +3363,233 @@ static void test_v42_issue_301_reflex_regressions(void) {
     unlink(path);
 }
 
+static void test_v422_e4_reflex_regressions(void) {
+    printf("[test] 21. v4.2.2 E-4 (#395 step RNG stream, #396 step repeat_penalty, #399 prompt-tail penalty, #369 #7 open/max_ctx)...\n");
+
+    char p_vocab[256], p_rep[256], p_sym[256];
+    snprintf(p_vocab, sizeof(p_vocab), "/tmp/q4rf_e4_v200_%ld.q4rf", (long)getpid());
+    snprintf(p_rep,   sizeof(p_rep),   "/tmp/q4rf_e4_rep_%ld.q4rf",  (long)getpid());
+    snprintf(p_sym,   sizeof(p_sym),   "/tmp/q4rf_e4_sym_%ld.q4rf",  (long)getpid());
+
+    uint32_t v200[200];
+    uint32_t v16[16];
+    const tiny_q4rf_spec_t s_v200 = { 200u, Q4_RF_QWEN35_EOS_TOKEN_ID, false, 0 };
+    const tiny_q4rf_spec_t s_rep1 = { 16u,  Q4_RF_QWEN35_EOS_TOKEN_ID, true,  2 };
+    CHECK(write_tiny_custom_q4rf(p_vocab, &s_v200, v200) == 0 &&
+          write_tiny_custom_q4rf(p_rep,   &s_rep1, v16)  == 0,
+          "E-4 write Q4RF regression test fixtures");
+
+    /* 21a. #395 [P1]: q4_reflex_step() advances SplitMix64 stream instead of re-seeding every token,
+     *      matches q4_reflex_generate() token-for-token with identical seed, and stays isolated per slot. */
+    {
+        q4_reflex_cfg_t cfg;
+        q4_reflex_cfg_default(&cfg);
+        cfg.num_threads   = 1u;
+        cfg.verify_sha256 = true;
+        q4_reflex_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_reflex_open(p_vocab, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+              "#395 open 200-vocab model");
+        if (eng) {
+            q4_reflex_sample_cfg_t sc;
+            q4_reflex_sample_cfg_default(&sc);
+            sc.temperature        = 5.0f;
+            sc.top_k              = 0u;
+            sc.top_p              = 1.0f;
+            sc.seed               = 0xCAFEBABE12345678ULL;
+            sc.ignore_eos         = true;
+            sc.disable_loop_guard = true;
+
+            const int32_t p0[1] = { (int32_t)v200[3] };
+            int32_t gen_out[10] = {0};
+            uint32_t ng = 0u;
+            CHECK(q4_reflex_generate(eng, p0, 1u, 10u, &sc, NULL, NULL, gen_out, &ng) == Q4_RF_OK && ng == 10u,
+                  "#395 generate 10 stochastic tokens with fixed seed");
+
+            /* Replay exact same 10 tokens via per-token q4_reflex_step() with the same fixed seed */
+            q4_reflex_reset(eng);
+            int32_t step_out[10] = {0};
+            int32_t cur_in = p0[0];
+            bool steps_ok = true;
+            for (uint32_t i = 0u; i < 10u; i++) {
+                if (q4_reflex_step(eng, cur_in, &sc, NULL, 0u, &step_out[i]) != Q4_RF_OK) {
+                    steps_ok = false;
+                    break;
+                }
+                cur_in = step_out[i];
+            }
+
+            /* Replay again after reset -> post-reset determinism must be 100% preserved */
+            q4_reflex_reset(eng);
+            int32_t replay_out[10] = {0};
+            cur_in = p0[0];
+            for (uint32_t i = 0u; i < 10u; i++) {
+                if (q4_reflex_step(eng, cur_in, &sc, NULL, 0u, &replay_out[i]) != Q4_RF_OK) {
+                    steps_ok = false;
+                    break;
+                }
+                cur_in = replay_out[i];
+            }
+
+            uint32_t distinct = 0u;
+            for (uint32_t i = 1u; i < 10u; i++) {
+                if (step_out[i] != step_out[0]) distinct++;
+            }
+            CHECK(steps_ok && distinct > 0u &&
+                  memcmp(gen_out, step_out, sizeof(gen_out)) == 0 &&
+                  memcmp(step_out, replay_out, sizeof(step_out)) == 0,
+                  "#395 q4_reflex_step advances seeded RNG stream matching generate() bit-exact & preserves post-reset determinism");
+
+            /* Verify per-slot rng_seeded isolation across Slot 0 and Slot 1 */
+            int32_t s1 = -1;
+            CHECK(q4_reflex_slot_create(eng, &s1) == Q4_RF_OK && s1 == 1, "#395 create Slot 1");
+            q4_reflex_sample_cfg_t sc1 = sc;
+            sc1.seed = 0xDEADBEEF87654321ULL;
+            int32_t ref_s1[4] = {0};
+            (void)q4_reflex_slot_select(eng, s1);
+            (void)q4_reflex_slot_reset(eng, s1);
+            cur_in = p0[0];
+            for (int i = 0; i < 4; i++) {
+                (void)q4_reflex_step(eng, cur_in, &sc1, NULL, 0u, &ref_s1[i]);
+                cur_in = ref_s1[i];
+            }
+
+            /* Interleave Slot 0 & Slot 1 token-by-token -> both match their isolated streams */
+            (void)q4_reflex_slot_reset(eng, 0);
+            (void)q4_reflex_slot_reset(eng, s1);
+            int32_t got_s0[4] = {0}, got_s1[4] = {0};
+            int32_t in0 = p0[0], in1 = p0[0];
+            for (int i = 0; i < 4; i++) {
+                (void)q4_reflex_slot_select(eng, 0);
+                (void)q4_reflex_step(eng, in0, &sc, NULL, 0u, &got_s0[i]);
+                in0 = got_s0[i];
+                (void)q4_reflex_slot_select(eng, s1);
+                (void)q4_reflex_step(eng, in1, &sc1, NULL, 0u, &got_s1[i]);
+                in1 = got_s1[i];
+            }
+            CHECK(memcmp(got_s0, step_out, 4u * sizeof(int32_t)) == 0 &&
+                  memcmp(got_s1, ref_s1,   4u * sizeof(int32_t)) == 0,
+                  "#395 per-slot rng_seeded streams remain bit-exact when interleaved across slots");
+            q4_reflex_close(eng);
+        }
+    }
+
+    /* 21b. #396 & #399: repeat_penalty/repeat_last_n honored in q4_reflex_step() and on prompt tail before step 0 */
+    {
+        q4_reflex_cfg_t cfg;
+        q4_reflex_cfg_default(&cfg);
+        cfg.num_threads   = 1u;
+        cfg.verify_sha256 = true;
+        q4_reflex_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_reflex_open(p_rep, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+              "#396/#399 open deterministic repeat model");
+        if (eng) {
+            q4_reflex_sample_cfg_t sc;
+            q4_reflex_sample_cfg_default(&sc);
+            sc.repeat_penalty = 5.0f;
+            sc.repeat_last_n  = 16u;
+
+            /* #396: q4_reflex_step() honors repeat_penalty via per-slot bounded token ring */
+            int32_t s_t0 = -1, s_t1 = -1;
+            float logits_t1[16] = {0};
+            q4_reflex_reset(eng);
+            int r0 = q4_reflex_step(eng, (int32_t)v16[1], &sc, NULL, 0u, &s_t0);
+            int r1 = q4_reflex_step(eng, s_t0, &sc, logits_t1, 16u, &s_t1);
+            CHECK(r0 == Q4_RF_OK && r1 == Q4_RF_OK &&
+                  s_t0 == (int32_t)v16[4] && s_t1 == (int32_t)v16[5] &&
+                  logits_t1[4] < logits_t1[5],
+                  "#396 q4_reflex_step() honors repeat_penalty & penalizes logits before sampling/copy");
+
+            /* #396: repeat_last_n=1 window ages out older tokens cleanly */
+            q4_reflex_reset(eng);
+            sc.repeat_last_n = 1u;
+            int32_t w_t0 = -1, w_t1 = -1;
+            (void)q4_reflex_step(eng, (int32_t)v16[4], &sc, NULL, 0u, &w_t0); /* v16[4] in window -> picks v16[5] */
+            (void)q4_reflex_step(eng, (int32_t)v16[1], &sc, NULL, 0u, &w_t1); /* window now [v16[1]] -> v16[4] unpenalized */
+            CHECK(w_t0 == (int32_t)v16[5] && w_t1 == (int32_t)v16[4],
+                  "#396 q4_reflex_step() respects repeat_last_n sliding window");
+
+            /* #399: q4_reflex_generate() seeds prompt tail & applies repeat_penalty BEFORE step 0 */
+            q4_reflex_reset(eng);
+            sc.repeat_last_n = 16u;
+            const int32_t prompt_with_v4[2] = { (int32_t)v16[1], (int32_t)v16[4] };
+            int32_t gen_p[4] = {0};
+            uint32_t ng_p = 0u;
+            int rg = q4_reflex_generate(eng, prompt_with_v4, 2u, 2u, &sc, NULL, NULL, gen_p, &ng_p);
+            CHECK(rg == Q4_RF_OK && ng_p == 2u && gen_p[0] == (int32_t)v16[5],
+                  "#399 q4_reflex_generate() penalizes prompt tail token BEFORE step 0");
+
+            /* #399: Repeated prompt tokens must NOT falsely trigger generated-token loop guard on step 0 */
+            q4_reflex_reset(eng);
+            q4_reflex_sample_cfg_t sc_nopen;
+            q4_reflex_sample_cfg_default(&sc_nopen);
+            const int32_t rep_prompt[8] = {
+                (int32_t)v16[4], (int32_t)v16[4], (int32_t)v16[4], (int32_t)v16[4],
+                (int32_t)v16[4], (int32_t)v16[4], (int32_t)v16[4], (int32_t)v16[4]
+            };
+            int32_t gen_rp[16] = {0};
+            uint32_t ng_rp = 0u;
+            int rg2 = q4_reflex_generate(eng, rep_prompt, 8u, 12u, &sc_nopen, NULL, NULL, gen_rp, &ng_rp);
+            CHECK(rg2 == Q4_RF_OK && ng_rp == 8u,
+                  "#399 prompt repeats do not prematurely fire generated-only repetition loop guard");
+
+            q4_reflex_close(eng);
+        }
+    }
+
+    /* 21c. #369 #7: Symlink (O_NOFOLLOW) & directory (!S_ISREG) rejected + max_context_len capped when hdr==0 */
+    {
+        q4_reflex_cfg_t cfg;
+        q4_reflex_cfg_default(&cfg);
+        cfg.num_threads   = 1u;
+        cfg.verify_sha256 = false;
+        q4_reflex_engine_t *eng = NULL;
+        char err[256] = {0};
+
+        unlink(p_sym);
+        CHECK(symlink(p_rep, p_sym) == 0, "#369 #7 create symlink to valid Q4RF");
+        int rc_sym = q4_reflex_open(p_sym, &cfg, &eng, err, sizeof(err));
+        CHECK(rc_sym != Q4_RF_OK && eng == NULL,
+              "#369 #7 q4_reflex_open rejects symlink via O_NOFOLLOW");
+        unlink(p_sym);
+
+        int rc_dir = q4_reflex_open("/tmp", &cfg, &eng, err, sizeof(err));
+        CHECK(rc_dir != Q4_RF_OK && eng == NULL,
+              "#369 #7 q4_reflex_open rejects directory via S_ISREG");
+
+        /* Patch p_rep header max_context_len = 0 and request cfg.max_context_len = 500000 */
+        FILE *fp = fopen(p_rep, "r+b");
+        bool patched = false;
+        if (fp) {
+            q4_rf_header_t h;
+            if (fread(&h, 1u, sizeof(h), fp) == sizeof(h)) {
+                h.max_context_len = 0u;
+                h.header_crc32    = 0u;
+                h.header_crc32    = q4_rf_crc32(0u, &h, offsetof(q4_rf_header_t, header_crc32));
+                if (fseek(fp, 0L, SEEK_SET) == 0 && fwrite(&h, 1u, sizeof(h), fp) == sizeof(h)) {
+                    patched = true;
+                }
+            }
+            fclose(fp);
+        }
+        cfg.max_context_len = 500000u;
+        int rc_cap = q4_reflex_open(p_rep, &cfg, &eng, err, sizeof(err));
+        bool cap_enforced = false;
+        if (rc_cap == Q4_RF_OK && eng != NULL) {
+            const int32_t dummy_tok = (int32_t)v16[1];
+            /* Prefill with 131073 > Q4_RF_MAX_CTX_CAP (131072) must fail with Q4_RF_ERR_CTX */
+            cap_enforced = (q4_reflex_prefill(eng, &dummy_tok, 131073u, NULL, 0u) == Q4_RF_ERR_CTX);
+            q4_reflex_close(eng);
+        }
+        CHECK(patched && rc_cap == Q4_RF_OK && cap_enforced,
+              "#369 #7 uncapped cfg.max_context_len when hdr.max_context_len==0 is capped to <=131072");
+    }
+
+    unlink(p_vocab);
+    unlink(p_rep);
+}
+
 int main(void) {
     printf("=== q4-reflex bare-metal ARM64 Tier-0 Reflex Runtime unit tests ===\n");
     test_crc32_multithreaded_tsan();
@@ -3379,6 +3606,7 @@ int main(void) {
     test_fastpath_adversarial_negative_and_fuzz();
     test_community_reflex_bugfixes();
     test_v42_issue_301_reflex_regressions();
+    test_v422_e4_reflex_regressions();
     test_live_q4rf_smoke_if_present();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
