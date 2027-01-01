@@ -2808,6 +2808,7 @@ struct q4_flashadapter_kv {
     q4_fa_ufs_page_t       *sync_io_buf;
     q4_fa_ufs_page_t       *write_io_buf;
     bool                    write_in_progress;
+    uint64_t                writing_key;
 
     /* HKV #62: Latched spill write error state */
     int32_t                 last_async_write_err;
@@ -3571,7 +3572,11 @@ static int fa_score_layer_idx_locked(q4_flashadapter_kv_t *fa,
                                      float *out_r4_scores) {
     if (n_r4 == 0u) return Q4_FA_OK;
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
-    if (n_r4 > ls->idx_cap_blocks) n_r4 = ls->idx_cap_blocks;
+    if (n_r4 > ls->idx_cap_blocks) {
+        memset(out_r4_scores + ls->idx_cap_blocks, 0,
+               (size_t)(n_r4 - ls->idx_cap_blocks) * sizeof(float));
+        n_r4 = ls->idx_cap_blocks;
+    }
 
     const uint32_t n_hot = (n_r4 < ls->idx_ram_cap) ? n_r4 : ls->idx_ram_cap;
     if (n_hot > 0u) {
@@ -4130,6 +4135,7 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
         (fa->res_scratch_b ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL);
     fa->stats.rba_enabled    = cfg->enable_rba;
     fa->stats.browsa_enabled = cfg->enable_browsa;
+    fa->writing_key          = Q4_FA_EMPTY_KEY;
 
     /* Probe backend honestly (Rule 0: never claim io_uring if kernel/seccomp rejects it). */
     fa->io_uring_probed = true;
@@ -4151,7 +4157,7 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
 void q4_fa_drain_prefetch(q4_flashadapter_kv_t *fa) {
     if (!fa) return;
     pthread_mutex_lock(&fa->mu);
-    while (fa->job_head != fa->job_tail || fa->jobs_inflight > 0u) {
+    while (fa->job_head != fa->job_tail || fa->jobs_inflight > 0u || fa->write_in_progress) {
         pthread_cond_wait(&fa->cv_slot, &fa->mu);
     }
     pthread_mutex_unlock(&fa->mu);
@@ -4397,15 +4403,18 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
         return seal_rc;
     }
 
-    /* Snapshot fd/o_direct and reserve disk offset if new while locked; unlock for pwrite! */
+    /* Snapshot fd/o_direct and reserve disk offset if new while locked; unlock for pwrite!
+     * Record writing_key so readers of THIS exact page serialize while all other pages read concurrently. */
     const int  spill_fd       = fa->spill_fd;
     const bool spill_o_direct = fa->spill_o_direct;
+    fa->writing_key       = key;
     fa->write_in_progress = true;
     pthread_mutex_unlock(&fa->mu);
 
     int rc = fa_pwrite_page4k(spill_fd, spill_o_direct, off, wbuf);
 
     pthread_mutex_lock(&fa->mu);
+    fa->writing_key       = Q4_FA_EMPTY_KEY;
     fa->write_in_progress = false;
     if (rc != Q4_FA_OK) {
         fa->stats.io_errors++;
@@ -4805,6 +4814,9 @@ static void fa_submit_prefetch_list_locked(q4_flashadapter_kv_t *fa,
         if (disk_off == UINT64_MAX) continue; /* Unspilled open tail page */
 
         const uint64_t key = fa_make_key(qsa_slot, pid);
+        if (fa->write_in_progress && fa->writing_key == key) {
+            continue; /* Skip speculative prefetch while exact page is mid-pwrite (HKV #54) */
+        }
         uint32_t s = fa_ht_find(fa, key);
         if (s != Q4_FA_INVALID_U32) {
             if (fa->slots[s].state == FA_SLOT_READY || fa->slots[s].state == FA_SLOT_LOADING) {
@@ -4959,7 +4971,8 @@ int q4_fa_read_page4k_cached(q4_flashadapter_kv_t *fa,
 
     const uint64_t key = fa_make_key(qsa_slot, page_id);
     uint32_t s = fa_ht_find(fa, key);
-    while (s != Q4_FA_INVALID_U32 && fa->slots[s].state == FA_SLOT_LOADING) {
+    while ((fa->write_in_progress && fa->writing_key == key) ||
+           (s != Q4_FA_INVALID_U32 && fa->slots[s].state == FA_SLOT_LOADING)) {
         pthread_cond_wait(&fa->cv_slot, &fa->mu);
         s = fa_ht_find(fa, key);
     }
@@ -5138,7 +5151,7 @@ int q4_fa_begin_premoe_prefetch(q4_flashadapter_kv_t *fa,
     const uint32_t n_r4 = n_kv >> 2u;
     float *r4_sc = NULL;
     if (n_r4 > 0u) {
-        r4_sc = (float *)malloc((size_t)n_r4 * sizeof(float));
+        r4_sc = (float *)calloc((size_t)n_r4, sizeof(float));
         if (!r4_sc) {
             pthread_mutex_unlock(&fa->mu);
             return Q4_FA_ERR_OOM;
@@ -5315,7 +5328,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         const uint32_t n_r4 = n_kv >> 2u;
         float *r4_sc = NULL;
         if (n_r4 > 0u) {
-            r4_sc = (float *)malloc((size_t)n_r4 * sizeof(float));
+            r4_sc = (float *)calloc((size_t)n_r4, sizeof(float));
             if (!r4_sc) {
                 pthread_mutex_unlock(&fa->mu);
                 free(temp_sync_pages);
@@ -5485,7 +5498,8 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             }
             const uint64_t key = fa_make_key(qsa_slot, pid);
             uint32_t s = fa_ht_find(fa, key);
-            while (s != Q4_FA_INVALID_U32 && fa->slots[s].state == FA_SLOT_LOADING) {
+            while ((fa->write_in_progress && fa->writing_key == key) ||
+                   (s != Q4_FA_INVALID_U32 && fa->slots[s].state == FA_SLOT_LOADING)) {
                 pthread_cond_wait(&fa->cv_slot, &fa->mu);
                 s = fa_ht_find(fa, key);
             }

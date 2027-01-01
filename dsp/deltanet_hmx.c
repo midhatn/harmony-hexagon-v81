@@ -642,6 +642,10 @@ void q4_deltanet_flush_deferred_and_drop(q4_engine_ctx_t *ctx) {
 /* Harmony v5.0 (qsa-hisparse #13): Explicit GDN handoff flush guard before QSA,
  * state snapshot, or verify boundaries so deferred S-state / FP16-packed heads /
  * dirty D-cache lines never leak stale state across hybrid GDN <-> QSA handoffs. */
+#ifdef __hexagon__
+static size_t q4_gdn_ssm_bytes(const q4_state_desc_t *st);
+static size_t q4_gdn_conv_bytes(void);
+#endif
 int q4_deltanet_guard_handoff_flush(q4_engine_ctx_t *ctx, uint32_t handoff_flags) {
     if (!ctx) return Q4_OK;
     int rc = Q4_OK;

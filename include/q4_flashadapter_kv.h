@@ -507,7 +507,7 @@ typedef struct q4_fa_verify_result_s {
     float    hkv_query_cos;           /* Cosine vs last refresh query (1.0f when uncompared) */
     uint32_t hkv_sync_iops_runs;      /* Exact contiguous UFS pread() runs on sync cold misses */
     bool     rba_applied;             /* True iff Millie-2 Eq. 4 RBA bonus applied (ctx >= 64K) */
-    float    rba_sigma_applied;       /* Actual bounded z-score bonus applied (<= +0.5 sigma) */
+    float    rba_sigma_applied;       /* Actual bounded RBA score bonus applied = eff_sigma * std (eff_sigma <= +0.5) */
     uint32_t browsa_eff_topk_pages;   /* Effective page budget after BrowSA/mnemo-kv (<= topk_pages) */
 } q4_fa_verify_result_t;
 

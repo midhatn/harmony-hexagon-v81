@@ -10439,10 +10439,11 @@ bool q4_ecache_d05_poll(q4_expert_cache_t *ec) {
         }
         uint8_t res_mask[256];
         q4_ecache_d05_get_resident_mask(ec, tlay, res_mask);
-        uint16_t out_eids[Q4_D05_ZEROSHOT_MAX_COLD];
+        uint16_t out_eids[Q4_D05_V5_B_GT_1_MAX_MISSES];
+        const uint32_t cap_lim = (bk > 1u) ? Q4_D05_V5_B_GT_1_MAX_MISSES : Q4_D05_ZEROSHOT_MAX_COLD;
         uint32_t max_out = ec->d05_stg_count;
-        if (max_out > Q4_D05_ZEROSHOT_MAX_COLD) max_out = Q4_D05_ZEROSHOT_MAX_COLD;
-        uint32_t n_pf = q4_d05_filter_zero_shot_hints(cands, nc, res_mask, out_eids, max_out);
+        if (max_out > cap_lim) max_out = cap_lim;
+        uint32_t n_pf = q4_d05_filter_b_gt_1_hints(cands, nc, bk, res_mask, out_eids, max_out);
         if (n_pf > 0u) {
             (void)q4_ecache_d05_enqueue(ec, tlay, out_eids, n_pf);
         } else {

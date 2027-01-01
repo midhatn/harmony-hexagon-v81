@@ -13380,6 +13380,10 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         const char *env_v5pf = getenv("HARMONY_V5_PREFETCH_MODE");
         local.v50_prefetch_mode = (uint8_t)q4_v50_parse_prefetch_mode(env_v5pf);
     }
+    if (local.v50_prefetch_mode == (uint8_t)Q4_V50_PREFETCH_OFF) {
+        local.prefetch_d05          = Q4_D05_OFF;
+        local.prefetch_d05_explicit = true;
+    }
     if (!local.v50_rba_enable_explicit) {
         const char *env_rba = getenv("HARMONY_V5_RBA_ENABLE");
         local.v50_rba_enable = q4_fa_parse_rba_enable_env(env_rba);
@@ -23094,6 +23098,8 @@ static int engine_forward_impl(q4_engine_t *eng,
             }
             if (has_ple_layer && ple_synced)  cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
             if (eng->d05_active && n_tok >= 1u && n_tok <= Q4_D05_MAX_K &&
+                q4_v50_effective_prefetch_mode(eng->v50_prefetch_mode,
+                                               q4_engine_get_strict_quran_mode(eng)) != Q4_V50_PREFETCH_OFF &&
                 !(eng->ecache && (q4_ecache_is_all_pinned(eng->ecache) || q4_ecache_can_fit_all(eng->ecache)))) {
                 cmd.flags |= eng->d05_zeroshot_active ? Q4_STEP_FLAG_D05_HC_ZEROSHOT : Q4_STEP_FLAG_PREFETCH_D05;
             }
@@ -23340,6 +23346,8 @@ static int engine_forward_impl(q4_engine_t *eng,
             }
             if (has_ple_layer && eng_buf)   cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
             if (eng->d05_active && n_tok >= 1u && n_tok <= Q4_D05_MAX_K &&
+                q4_v50_effective_prefetch_mode(eng->v50_prefetch_mode,
+                                               q4_engine_get_strict_quran_mode(eng)) != Q4_V50_PREFETCH_OFF &&
                 !(eng->ecache && (q4_ecache_is_all_pinned(eng->ecache) || q4_ecache_can_fit_all(eng->ecache)))) {
                 cmd.flags |= eng->d05_zeroshot_active ? Q4_STEP_FLAG_D05_HC_ZEROSHOT : Q4_STEP_FLAG_PREFETCH_D05;
             }

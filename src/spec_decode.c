@@ -3874,6 +3874,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                          gp.post_think_loop_guard)) { \
             reason = Q4_FINISH_STOP; finished = true; break; \
         } \
+        if (!in_think && q4_tlb_wrap_recovery_triggered(&tlb)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
         if (n_gen >= (uint32_t)gp.max_tokens) { \
             reason = Q4_FINISH_LENGTH; finished = true; break; \
         } \
@@ -3955,6 +3958,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             q4_post_think_loop_triggered(hist + n_prompt + post_think_start_gen, \
                                          n_gen - post_think_start_gen, \
                                          gp.post_think_loop_guard)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
+        if (!in_think && q4_tlb_wrap_recovery_triggered(&tlb)) { \
             reason = Q4_FINISH_STOP; finished = true; break; \
         } \
         if (n_gen >= (uint32_t)gp.max_tokens) { \
@@ -4483,7 +4489,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     uint32_t cp_ml  = 0u;
                     uint32_t cp_n   = q4_v50_copy_draft_propose(hist, (uint32_t)hist_len,
                                                                 Q4_SAM_SKIP_DF2_MIN_LEN,
-                                                                cp_cap, drafts, &cp_ml, NULL);
+                                                                cp_cap, drafts, NULL, &cp_ml);
                     if (cp_n > 0u && sam_ev_gate.n_df2 >= 2u &&
                         !q4_sam_ev_gate_should_preempt(&sam_ev_gate, cp_ml, cp_n, NULL, NULL)) {
                         cp_n = 0u;
