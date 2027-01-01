@@ -23,7 +23,7 @@ env:
 jobs:
   changes:
     name: Classify Changed Paths (Fail-Open)
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -80,7 +80,7 @@ jobs:
 
   hygiene-and-static:
     name: Hygiene, Ledger, Static Auditors & Vulkan SPIR-V Guardrails
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -114,7 +114,7 @@ jobs:
           python3 -B -m unittest -v tests/test_eval_arabic_expressive_tts.py
           python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
 
-      - name: Verify Static Analyzer 4-shard partition completeness (100% TU parity)
+      - name: Verify Static Analyzer shard partition completeness (100% TU parity)
         run: |
           python3 -B - <<'PYEOF'
           import re, subprocess
@@ -125,13 +125,14 @@ jobs:
               )
               return [ln for ln in out.splitlines() if re.match(r"^\d+:[a-z]+:", ln)]
           full = list_tus()
-          shards = [list_tus("--shard", f"{k}/4") for k in range(1, 5)]
-          combined = [t for s in shards for t in s]
           assert len(full) >= 100, f"Unexpectedly few TUs: {len(full)}"
-          assert len(combined) == len(full), f"Count mismatch: {len(combined)} vs {len(full)}"
-          assert len(set(combined)) == len(full), "Duplicate TU across shards"
-          assert set(combined) == set(full), "Shard union differs from unsharded TU set"
-          print(f"Static analyzer 4-shard partition PASS: {[len(s) for s in shards]} sum={len(combined)}/{len(full)}")
+          for n in (4, 8):
+              shards = [list_tus("--shard", f"{k}/{n}") for k in range(1, n + 1)]
+              combined = [t for s in shards for t in s]
+              assert len(combined) == len(full), f"{n}-shard count mismatch: {len(combined)} vs {len(full)}"
+              assert len(set(combined)) == len(full), f"{n}-shard duplicate TU across shards"
+              assert set(combined) == set(full), f"{n}-shard union differs from unsharded TU set"
+              print(f"Static analyzer {n}-shard partition PASS: {[len(s) for s in shards]} sum={len(combined)}/{len(full)}")
           PYEOF
 
       - name: Run v3.0 repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
@@ -192,17 +193,17 @@ jobs:
           PYEOF
 
   dsp-golden-shard:
-    name: DSP Golden Shard (${{ matrix.shard }}/4)
+    name: DSP Golden Shard (${{ matrix.shard }}/8)
     needs: [changes]
     if: needs.changes.outputs.run_dsp == 'true'
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       CCACHE_DIR: /home/runner/.cache/ccache
       CCACHE_MAXSIZE: "1G"
@@ -240,7 +241,7 @@ jobs:
           echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
           ccache --zero-stats || true
 
-      - name: Build & run dsp/tests_sim/test_golden_host (-O2, --unit-only --shard ${{ matrix.shard }}/4)
+      - name: Build & run dsp/tests_sim/test_golden_host (-O2, --unit-only --shard ${{ matrix.shard }}/8)
         run: |
           set -euo pipefail
           mkdir -p dsp/build/host_obj
@@ -270,49 +271,26 @@ jobs:
             -Idsp -Iinclude dsp/tests_sim/test_golden_host.c \
             dsp/build/libq4_host_ref.a -lm -o dsp/build/test_golden_host
           ccache -s || true
-          if [[ "${RUNNER_NAME:-}" == harmony-* ]]; then
-            if [[ "${{ matrix.shard }}" == "1" ]]; then
-              python3 -B - <<'PYEOF'
+          if [[ "${{ matrix.shard }}" == "1" ]]; then
+            python3 -B - <<'PYEOF'
           import re, subprocess
           def list_units(*extra):
               out = subprocess.check_output(["./dsp/build/test_golden_host", "--list-units", *extra], text=True)
               return [ln for ln in out.splitlines() if re.match(r"^\d+:run_", ln)]
           full = list_units()
-          shards = [list_units("--shard", f"{k}/16") for k in range(1, 17)]
+          shards = [list_units("--shard", f"{k}/8") for k in range(1, 9)]
           comb = [u for s in shards for u in s]
-          assert len(comb) == len(full) and set(comb) == set(full), f"16-shard parity mismatch: {len(comb)} vs {len(full)}"
-          print(f"test_golden_host 16-shard parity PASS: {[len(s) for s in shards]} sum={len(comb)}/{len(full)}")
+          assert len(comb) == len(full) and set(comb) == set(full), f"8-shard parity mismatch: {len(comb)} vs {len(full)}"
+          print(f"test_golden_host 8-shard parity PASS: {[len(s) for s in shards]} sum={len(comb)}/{len(full)}")
           PYEOF
-            fi
-            S_LO=$(( (${{ matrix.shard }} - 1) * 4 + 1 ))
-            S_HI=$(( ${{ matrix.shard }} * 4 ))
-            seq "${S_LO}" "${S_HI}" | xargs -P 4 -I{} bash -c '
-              set -euo pipefail
-              echo "=== [DSP sub-shard {}/16] ==="
-              ./dsp/build/test_golden_host --unit-only --shard "{}/16"
-            '
-          else
-            if [[ "${{ matrix.shard }}" == "1" ]]; then
-              python3 -B - <<'PYEOF'
-          import re, subprocess
-          def list_units(*extra):
-              out = subprocess.check_output(["./dsp/build/test_golden_host", "--list-units", *extra], text=True)
-              return [ln for ln in out.splitlines() if re.match(r"^\d+:run_", ln)]
-          full = list_units()
-          shards = [list_units("--shard", f"{k}/4") for k in range(1, 5)]
-          comb = [u for s in shards for u in s]
-          assert len(comb) == len(full) and set(comb) == set(full), f"Shard parity mismatch: {len(comb)} vs {len(full)}"
-          print(f"test_golden_host 4-shard parity PASS: {[len(s) for s in shards]} sum={len(comb)}/{len(full)}")
-          PYEOF
-            fi
-            ./dsp/build/test_golden_host --unit-only --shard "${{ matrix.shard }}/4"
           fi
+          ./dsp/build/test_golden_host --unit-only --shard "${{ matrix.shard }}/8"
 
   dsp-golden-host:
     name: DSP Golden Reference Unit Suite (test_golden_host)
     needs: [changes, dsp-golden-shard]
     if: always() && !cancelled()
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -339,7 +317,7 @@ jobs:
               echo "FAIL: dsp-golden-shard result=${SHARD_RES}" >&2
               exit 1
             fi
-            echo "PASS: All 4 DSP golden unit shards succeeded (100% coverage)."
+            echo "PASS: All 8 DSP golden unit shards succeeded (100% coverage)."
           else
             if [[ "${SHARD_RES}" != "skipped" && "${SHARD_RES}" != "success" ]]; then
               echo "FAIL: unexpected dsp-golden-shard result=${SHARD_RES}" >&2
@@ -352,7 +330,7 @@ jobs:
     name: Host C11 LLM Units + q4_recv ASan
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
@@ -593,30 +571,30 @@ jobs:
           ccache -s || true
 
   clang-static-analyzer:
-    name: EG-B12 Stage 3 Clang Static Analyzer (${{ matrix.shard }}/4)
+    name: EG-B12 Stage 3 Clang Static Analyzer (${{ matrix.shard }}/8)
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Run EG-B12 Stage 3 Static Analyzer shard ${{ matrix.shard }}/4 (STRICT_HIGH_BUGS=1)
+      - name: Run EG-B12 Stage 3 Static Analyzer shard ${{ matrix.shard }}/8 (STRICT_HIGH_BUGS=1)
         run: |
           bash tests/run_static_analysis_gate.sh \
             --no-docker \
             --skip-sanitizer \
             --skip-cbmc \
-            --shard "${{ matrix.shard }}/4"
+            --shard "${{ matrix.shard }}/8"
 
   host-c11-units:
     name: Host C11 Unit Suites (All 5 Pillars + Formal Contracts + Static Analyzer)
@@ -627,7 +605,7 @@ jobs:
       - eg-b12-formal-contracts
       - clang-static-analyzer
     if: always() && !cancelled()
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -674,65 +652,30 @@ jobs:
             echo "PASS: Host C11 workers cleanly skipped for docs/hw_quant-only PR (runs 100% on main)."
           fi
 
-  hw-quant-python:
-    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
+  hw-quant-python-shard:
+    name: Python hw_quant Shard (${{ matrix.shard }}/2)
     needs: [changes]
-    if: always() && !cancelled()
-    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
+    if: needs.changes.outputs.run_hw_quant == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
-      - name: Verify path classifier succeeded
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          CHANGES_RES: ${{ needs.changes.result }}
-          RUN_HWQ: ${{ needs.changes.outputs.run_hw_quant }}
-        run: |
-          set -euo pipefail
-          if [[ "${CHANGES_RES}" != "success" ]]; then
-            echo "FAIL: changes job result=${CHANGES_RES}" >&2
-            exit 1
-          fi
-          if [[ "${EVENT_NAME}" != "pull_request" && "${RUN_HWQ}" != "true" ]]; then
-            echo "FAIL: non-PR event (${EVENT_NAME}) must not skip Python hw_quant suites (run_hw_quant=${RUN_HWQ})" >&2
-            exit 1
-          fi
-          if [[ "${RUN_HWQ}" != "true" ]]; then
-            echo "PASS: Python hw_quant suites cleanly skipped for non-hw_quant PR (runs 100% on main)."
-          fi
-
       - name: Checkout repository
-        if: needs.changes.outputs.run_hw_quant == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Activate pre-baked Python CI venv (self-hosted)
-        id: prebaked_py
-        if: needs.changes.outputs.run_hw_quant == 'true' && startsWith(runner.name, 'harmony-')
-        run: |
-          set -euo pipefail
-          if [[ -x /opt/ci-venv/bin/python3 && -f /opt/ci-venv/requirements-ci.sha256 ]]; then
-            REQ_SHA="$(sha256sum .github/requirements-ci.txt | awk '{print $1}')"
-            PRE_SHA="$(cat /opt/ci-venv/requirements-ci.sha256)"
-            if [[ "${REQ_SHA}" == "${PRE_SHA}" ]]; then
-              echo "/opt/ci-venv/bin" >> "${GITHUB_PATH}"
-              echo "use_prebaked=true" >> "${GITHUB_OUTPUT}"
-              echo "Using pre-baked /opt/ci-venv (requirements SHA-256 ${REQ_SHA})"
-              exit 0
-            fi
-          fi
-          echo "use_prebaked=false" >> "${GITHUB_OUTPUT}"
-
       - name: Set up Python 3.12
-        if: needs.changes.outputs.run_hw_quant == 'true' && steps.prebaked_py.outputs.use_prebaked != 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Restore pip wheel cache (requirements-ci + torch==2.6.0 CPU)
-        if: needs.changes.outputs.run_hw_quant == 'true' && steps.prebaked_py.outputs.use_prebaked != 'true' && !startsWith(runner.name, 'harmony-')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/pip
@@ -741,15 +684,13 @@ jobs:
             pip-v1-${{ runner.os }}-py312-
 
       - name: Install pinned CPU-only Python test dependencies
-        if: needs.changes.outputs.run_hw_quant == 'true' && steps.prebaked_py.outputs.use_prebaked != 'true'
         run: |
           python3 -m pip install -r .github/requirements-ci.txt
           python3 -m pip install \
             --index-url https://download.pytorch.org/whl/cpu \
             "torch==2.6.0"
 
-      - name: Run all hw_quant Python unit suites (4 parallel lanes, 100% coverage)
-        if: needs.changes.outputs.run_hw_quant == 'true'
+      - name: Run hw_quant Python unit shard ${{ matrix.shard }}/2 (2 parallel lanes)
         env:
           OMP_NUM_THREADS: "2"
           OPENBLAS_NUM_THREADS: "2"
@@ -760,15 +701,16 @@ jobs:
           LOG_DIR="$(mktemp -d /tmp/hwq_ci_logs.XXXXXX)"
           trap 'rm -rf "${LOG_DIR}"' EXIT
 
-          (
-            set -euo pipefail
-            python3 -B -m unittest hw_quant/audio/test_q4aud_converters.py
-            python3 -B -m unittest hw_quant/test_lmhead_w2_packer.py
-            if [[ -n "${WARAQA_REF_DIR:-}" && -f "${WARAQA_REF_DIR}/v1.onnx" ]] || [[ -f "hw_quant/ocr/ref/v1.onnx" ]]; then
-              python3 -B hw_quant/ocr/test_waraqa_q4ocr.py
-            else
-              echo "External ONNX reference weights not bundled in public git checkout; running headless OCR hygiene & CLI tests."
-              python3 -B - <<'PYEOF'
+          if [[ "${{ matrix.shard }}" == "1" ]]; then
+            (
+              set -euo pipefail
+              python3 -B -m unittest hw_quant/audio/test_q4aud_converters.py
+              python3 -B -m unittest hw_quant/test_lmhead_w2_packer.py
+              if [[ -n "${WARAQA_REF_DIR:-}" && -f "${WARAQA_REF_DIR}/v1.onnx" ]] || [[ -f "hw_quant/ocr/ref/v1.onnx" ]]; then
+                python3 -B hw_quant/ocr/test_waraqa_q4ocr.py
+              else
+                echo "External ONNX reference weights not bundled in public git checkout; running headless OCR hygiene & CLI tests."
+                python3 -B - <<'PYEOF'
           import pathlib, sys
           sys.path.insert(0, str(pathlib.Path("hw_quant/ocr").resolve()))
           import test_waraqa_q4ocr as tmod
@@ -776,61 +718,106 @@ jobs:
           case.test_hw_quant_ocr_hygiene_and_cli_help()
           print("hw_quant/ocr headless hygiene & CLI help check: PASS")
           PYEOF
+              fi
+            ) > "${LOG_DIR}/lane_a.log" 2>&1 &
+            pid_1=$!
+
+            (
+              set -euo pipefail
+              python3 -B -m unittest hw_quant/image/test_pack_image_q4img.py
+              python3 -B -m unittest hw_quant/video/test_ltx2b_pack.py
+            ) > "${LOG_DIR}/lane_b.log" 2>&1 &
+            pid_2=$!
+
+            set +e
+            wait "${pid_1}"; rc_1=$?
+            wait "${pid_2}"; rc_2=$?
+            set -e
+
+            echo "--- Lane A: audio + lm_head W2 + ocr (rc=${rc_1}) ---"
+            cat "${LOG_DIR}/lane_a.log"
+            echo "--- Lane B: image + video (rc=${rc_2}) ---"
+            cat "${LOG_DIR}/lane_b.log"
+            [[ "${rc_1}" -eq 0 && "${rc_2}" -eq 0 ]]
+          else
+            (
+              set -euo pipefail
+              bash src_reflex/build_reflex_host.sh cpu
+              for t in hw_quant/dflash2_v5/test_*.py hw_quant/reflex/test_*.py; do
+                echo "=== Running ${t} ==="
+                if grep -q "unittest.TestCase" "${t}"; then
+                  python3 -B -m unittest "${t}"
+                else
+                  python3 -B "${t}"
+                fi
+              done
+            ) > "${LOG_DIR}/lane_c.log" 2>&1 &
+            pid_1=$!
+
+            (
+              set -euo pipefail
+              for t in hw_quant/v6/test_*.py hw_quant/v7/test_*.py; do
+                echo "=== Running ${t} ==="
+                if grep -q "unittest.TestCase" "${t}"; then
+                  python3 -B -m unittest "${t}"
+                else
+                  python3 -B "${t}"
+                fi
+              done
+            ) > "${LOG_DIR}/lane_d.log" 2>&1 &
+            pid_2=$!
+
+            set +e
+            wait "${pid_1}"; rc_1=$?
+            wait "${pid_2}"; rc_2=$?
+            set -e
+
+            echo "--- Lane C: dflash2_v5 + reflex (rc=${rc_1}) ---"
+            cat "${LOG_DIR}/lane_c.log"
+            echo "--- Lane D: v6 + v7 (rc=${rc_2}) ---"
+            cat "${LOG_DIR}/lane_d.log"
+            [[ "${rc_1}" -eq 0 && "${rc_2}" -eq 0 ]]
+          fi
+
+  hw-quant-python:
+    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
+    needs: [changes, hw-quant-python-shard]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify Python hw_quant shards result (fail-closed)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES_RES: ${{ needs.changes.result }}
+          RUN_HWQ: ${{ needs.changes.outputs.run_hw_quant }}
+          SHARD_RES: ${{ needs.hw-quant-python-shard.result }}
+        run: |
+          set -euo pipefail
+          echo "event=${EVENT_NAME} changes=${CHANGES_RES} run_hw_quant=${RUN_HWQ} hw-quant-python-shard=${SHARD_RES}"
+          if [[ "${CHANGES_RES}" != "success" ]]; then
+            echo "FAIL: changes job result=${CHANGES_RES}" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" != "pull_request" && "${RUN_HWQ}" != "true" ]]; then
+            echo "FAIL: non-PR event (${EVENT_NAME}) must not skip Python hw_quant suites (run_hw_quant=${RUN_HWQ})" >&2
+            exit 1
+          fi
+          if [[ "${RUN_HWQ}" == "true" ]]; then
+            if [[ "${SHARD_RES}" != "success" ]]; then
+              echo "FAIL: hw-quant-python-shard result=${SHARD_RES}" >&2
+              exit 1
             fi
-          ) > "${LOG_DIR}/lane_audio_ocr.log" 2>&1 &
-          pid_a=$!
-
-          (
-            set -euo pipefail
-            python3 -B -m unittest hw_quant/image/test_pack_image_q4img.py
-            python3 -B -m unittest hw_quant/video/test_ltx2b_pack.py
-          ) > "${LOG_DIR}/lane_img_vid.log" 2>&1 &
-          pid_b=$!
-
-          (
-            set -euo pipefail
-            bash src_reflex/build_reflex_host.sh cpu
-            for t in hw_quant/dflash2_v5/test_*.py hw_quant/reflex/test_*.py; do
-              echo "=== Running ${t} ==="
-              if grep -q "unittest.TestCase" "${t}"; then
-                python3 -B -m unittest "${t}"
-              else
-                python3 -B "${t}"
-              fi
-            done
-          ) > "${LOG_DIR}/lane_df2_reflex.log" 2>&1 &
-          pid_c=$!
-
-          (
-            set -euo pipefail
-            for t in hw_quant/v6/test_*.py hw_quant/v7/test_*.py; do
-              echo "=== Running ${t} ==="
-              if grep -q "unittest.TestCase" "${t}"; then
-                python3 -B -m unittest "${t}"
-              else
-                python3 -B "${t}"
-              fi
-            done
-          ) > "${LOG_DIR}/lane_v6_v7.log" 2>&1 &
-          pid_d=$!
-
-          set +e
-          wait "${pid_a}"; rc_a=$?
-          wait "${pid_b}"; rc_b=$?
-          wait "${pid_c}"; rc_c=$?
-          wait "${pid_d}"; rc_d=$?
-          set -e
-
-          echo "--- Lane A: audio + lm_head W2 + ocr (rc=${rc_a}) ---"
-          cat "${LOG_DIR}/lane_audio_ocr.log"
-          echo "--- Lane B: image + video (rc=${rc_b}) ---"
-          cat "${LOG_DIR}/lane_img_vid.log"
-          echo "--- Lane C: dflash2_v5 + reflex (rc=${rc_c}) ---"
-          cat "${LOG_DIR}/lane_df2_reflex.log"
-          echo "--- Lane D: v6 + v7 (rc=${rc_d}) ---"
-          cat "${LOG_DIR}/lane_v6_v7.log"
-
-          [[ "${rc_a}" -eq 0 && "${rc_b}" -eq 0 && "${rc_c}" -eq 0 && "${rc_d}" -eq 0 ]]
+            echo "PASS: Both Python hw_quant shards succeeded (100% coverage)."
+          else
+            if [[ "${SHARD_RES}" != "skipped" && "${SHARD_RES}" != "success" ]]; then
+              echo "FAIL: unexpected hw-quant-python-shard result=${SHARD_RES}" >&2
+              exit 1
+            fi
+            echo "PASS: Python hw_quant suites cleanly skipped for non-hw_quant PR (runs 100% on main)."
+          fi
 
   asan-ubsan-fuzz:
     name: ASan + LSan + UBSan Adversarial Fuzz Suite (10 Targets)
