@@ -64,7 +64,7 @@ static void print_usage(const char *prog) {
         "  --prefetch-experts <0..8>   Speculative cross-layer O_DIRECT prefetch (default: 0)\n"
         "  --prefill-cold-admit <0|1>  Admit unseen prefill (K>=32) experts at LRU tail (default: 1)\n"
         "  --layer-major <0|1>         Layer-major whole-prompt prefill (1x cold UFS read; def: 0)\n"
-        "  --prefill-mode chunked|two-pass Prefill scheduler (def: chunked; two-pass = Wave-13B K_super)\n"
+        "  --prefill-mode chunked|two-pass Prefill scheduler (def: two-pass; --prefill-mode chunked restores token-major)\n"
         "  --k-super <512|1024|2048>   Two-pass layer-major super-chunk tokens (def: auto 2048 >=13GiB / 1024 12GB)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
         "  --prefix-cache-ram-slots <0..4> In-RAM Q4PC LRU slots (def: 0 CLI, 2 --serve on >=14.5GiB RAM)\n"
@@ -1051,6 +1051,12 @@ int main(int argc, char **argv) {
 
     q4_engine_config_t ecfg;
     q4_engine_config_default(&ecfg);
+    /* CLI generate / --serve / --bench default matches Android app v4.2.1:
+     * Wave-13B two-pass with auto k_super (ecfg.k_super stays 0u -> auto
+     * 2048 >=13GiB / 1024 on 8-12GB, respecting Q4_K_SUPER/HARMONY_K_SUPER
+     * and --k-super). Engine/JNI q4_engine_config_default stays chunked;
+     * --prefill-mode chunked restores token-major. */
+    ecfg.prefill_mode = Q4_PREFILL_TWO_PASS;
     q4_gen_params_t gp;
     q4_gen_params_default(&gp);
 
