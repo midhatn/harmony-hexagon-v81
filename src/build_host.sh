@@ -286,6 +286,8 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_fastrpc_va_ledger.c"
     "${SCRIPT_DIR}/q4_cdsp_hypervisor_host.c"
     "${SCRIPT_DIR}/q4_cdsp_health_guard.c"
+    "${SCRIPT_DIR}/q4_fitq207_loader.c"
+    "${SCRIPT_DIR}/q4_v50_prefetch_dflash.c"
     "${SCRIPT_DIR}/fastrpc_bridge.c"
     "${SCRIPT_DIR}/http_server.c"
 )
@@ -378,6 +380,16 @@ case "${MODE}" in
                 mv -f "${BUILD_DIR}/test_hkv_v051.tmp.$$" "${BUILD_DIR}/test_hkv_v051"
             fi
         fi
+        for v50_t in test_v50_fitq207_loader test_v50_prefetch_dflash test_v50_silicon_survival; do
+            if [[ -f "${ROOT_DIR}/tests/${v50_t}.c" ]]; then
+                compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/${v50_t}.c" "${CFLAGS[@]}"
+                V50_TEST_OBJ="${COMPILED_OBJ}"
+                if link_needs_rebuild "${BUILD_DIR}/${v50_t}" "${CORE_OBJS[@]}" "${V50_TEST_OBJ}"; then
+                    "${CC}" -O2 -g "${CORE_OBJS[@]}" "${V50_TEST_OBJ}" -o "${BUILD_DIR}/${v50_t}.tmp.$$" -pthread -lm -ldl
+                    mv -f "${BUILD_DIR}/${v50_t}.tmp.$$" "${BUILD_DIR}/${v50_t}"
+                fi
+            fi
+        done
         if [[ -f "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" ]]; then
             compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" "${CFLAGS[@]}"
             GAP6_TEST_OBJ="${COMPILED_OBJ}"
@@ -629,11 +641,21 @@ case "${MODE}" in
         if [[ -f "${ROOT_DIR}/tests/test_hkv_v051.c" ]]; then
             compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_hkv_v051.c" "${CFLAGS[@]}"
             HKV051_TEST_OBJ="${COMPILED_OBJ}"
-            if link_needs_rebuild "${BUILD_DIR}/test_hkv_v051" "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}"; then
-                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}" -o "${BUILD_DIR}/test_hkv_v051.tmp.$$" -pthread -lm -ldl
+            if link_needs_rebuild "${BUILD_DIR}/test_hkv_v051" "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}" "${DSP_REF_LIB}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/test_hkv_v051.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_hkv_v051.tmp.$$" "${BUILD_DIR}/test_hkv_v051"
             fi
         fi
+        for v50_t in test_v50_fitq207_loader test_v50_prefetch_dflash test_v50_silicon_survival; do
+            if [[ -f "${ROOT_DIR}/tests/${v50_t}.c" ]]; then
+                compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/${v50_t}.c" "${CFLAGS[@]}"
+                V50_TEST_OBJ="${COMPILED_OBJ}"
+                if link_needs_rebuild "${BUILD_DIR}/${v50_t}" "${CORE_OBJS[@]}" "${V50_TEST_OBJ}" "${DSP_REF_LIB}"; then
+                    "${CC}" -O2 -g "${CORE_OBJS[@]}" "${V50_TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/${v50_t}.tmp.$$" -pthread -lm -ldl
+                    mv -f "${BUILD_DIR}/${v50_t}.tmp.$$" "${BUILD_DIR}/${v50_t}"
+                fi
+            fi
+        done
         if [[ -f "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" ]]; then
             compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" "${CFLAGS[@]}"
             GAP6_TEST_OBJ="${COMPILED_OBJ}"

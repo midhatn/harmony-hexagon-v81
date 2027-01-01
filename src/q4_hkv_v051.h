@@ -79,11 +79,25 @@ extern "C" {
 #define Q4_HKV_PHASE_FLAG_HAS_FLUSH       (1u << 1)
 #define Q4_HKV_PHASE_MANIFEST_BYTES       112u        /* Fixed LP64/ILP32-identical LE wire size */
 
-/* HKV v0.8.1-v0.8.3: Bounded _L4FDPool EMFILE guard constants */
+/* HKV v0.8.1-v0.8.3 + v5.0: Bounded _L4FDPool EMFILE guard constants (hard 256-FD cap) */
 #define Q4_HKV_FDPOOL_DEFAULT_MAX_FDS     64u
 #define Q4_HKV_FDPOOL_MIN_FDS             1u
-#define Q4_HKV_FDPOOL_MAX_FDS             1024u
+#define Q4_HKV_FDPOOL_MAX_FDS             256u
 #define Q4_HKV_FDPOOL_PATH_MAX            512u
+
+/* HKV #24/#26/#49: Keep 4 KiB logical disk pages & certified .xq 2 MiB scratch cap
+ * (avoids SBOX-64 33% recall loss when certified exact recall is requested). */
+#define Q4_HKV_XQ_CERTIFIED_SCRATCH_BYTES (2ULL * 1024ULL * 1024ULL)
+#define Q4_HKV_SBOX_CERTIFIED_MAX_WIDTH   32u
+Q4_HKV_STATIC_ASSERT(Q4_FA_PAGE_BYTES == 4096u,
+                     "HKV #24: logical UFS disk pages MUST remain 4 KiB");
+
+/* Validate HKV #24/#26/#49 policy (4 KiB disk pages, <= 2 MiB certified .xq scratch,
+ * and SBOX width <= 32 blocks when require_certified_xq is set). */
+int q4_hkv_validate_xq_policy(uint32_t page_bytes,
+                              uint64_t scratch_bytes,
+                              uint32_t sbox_width_blks,
+                              bool require_certified_xq);
 
 /* HKV v0.8.2-v0.8.3 PR #47: Zero-Read-Amp Layerwise L4 Prefill constants */
 #define Q4_HKV_ZRA_DEFAULT_Q_CHUNK        1024u
@@ -905,6 +919,18 @@ int  q4_hkv_zra_attend_qchunk_gqa(q4_hkv_zra_prefill_t *ctx,
                                   uint32_t n_q_tokens,
                                   float attn_scale,
                                   float *out_ctx_nx16x256);
+
+/* HKV #65: Generalized causal GQA attention supporting high-GQA head ratios up to 16:1
+ * (e.g., q_heads=32, kv_heads=2 or q_heads=16, kv_heads=1; requires q_heads % kv_heads == 0
+ * and 1 <= kv_heads <= Q4_FA_KV_HEADS). */
+int  q4_hkv_zra_attend_qchunk_gqa_ex(q4_hkv_zra_prefill_t *ctx,
+                                     uint32_t q_start_pos,
+                                     const float *q_post_rope_nxqhx256,
+                                     uint32_t n_q_tokens,
+                                     uint32_t q_heads,
+                                     uint32_t kv_heads,
+                                     float attn_scale,
+                                     float *out_ctx_nxqhx256);
 
 /* Sequentially archive cold tokens [0 .. filled-hot_window-1] in archive_chunk_tokens
  * strides (TQ-K4V3 + optional AEAD + optional _L4FDPool + optional SBOX), retain hot

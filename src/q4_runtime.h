@@ -639,11 +639,18 @@ bool     q4_d05_hot_gate_is_paused(const q4_d05_hot_gate_t *g);
 #define Q4_D05_ZEROSHOT_MAX_COLD         4u
 #endif
 #define Q4_D05_ZERO_SHOT_MAX_MISSES      Q4_D05_ZEROSHOT_MAX_COLD
+#define Q4_D05_V5_B_GT_1_MAX_MISSES      6u
 uint32_t q4_d05_filter_zero_shot_hints(const q4_d05_cand_t *cands,
                                        uint32_t n_cands,
                                        const uint8_t resident_mask256[256],
                                        uint16_t *out_eids,
                                        uint32_t max_out);
+uint32_t q4_d05_filter_b_gt_1_hints(const q4_d05_cand_t *cands,
+                                    uint32_t n_cands,
+                                    uint32_t batch_k,
+                                    const uint8_t resident_mask256[256],
+                                    uint16_t *out_eids,
+                                    uint32_t max_out);
 #define Q4_GPU_PASS_B_FRAC_DEFAULT          34u     /* #944 balanced split (non-pingpong: 34% GPU / 66% NPU) */
 #define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT       65u /* #1240 v2.0 C6 legacy V4 pingpong=1 default (65% GPU / 35% NPU) */
 #define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT_FITQ2 45u /* v4.2.1 ABBA #12 SM8850 FITQ2 optimal pingpong=1 default (45% GPU / 55% NPU) */
@@ -668,6 +675,14 @@ const char *q4_spec_to_str(q4_spec_mode_t m);
 bool        q4_spec_from_str(const char *s, q4_spec_mode_t *out);
 const char *q4_kv_fmt_to_str(uint32_t kv_fmt);
 bool        q4_kv_fmt_from_str(const char *s, uint32_t *out_fmt);
+/* Harmony v5.0 (IRIDIS Adreno F16 KV guard): prevents "HHHH..." runaway loop on Adreno GPUs. */
+uint32_t    q4_adreno_guard_kv_format(uint32_t requested_kv_fmt,
+                                      bool is_adreno_gpu,
+                                      bool has_kv_v_center,
+                                      bool *out_downgraded);
+/* Harmony v5.0 [M2]: Parse Q4_HKV_PREFILL_MODE=auto|layerwise|streaming */
+uint8_t     q4_parse_hkv_prefill_mode_env(const char *env_val);
+const char *q4_hkv_prefill_mode_to_str(uint8_t mode);
 const char *q4_tier2_mode_to_str(q4_tier2_mode_t m);
 bool        q4_tier2_mode_from_str(const char *s, q4_tier2_mode_t *out);
 const char *q4_qos_mode_to_str(uint32_t qos_mode);
@@ -3245,6 +3260,14 @@ typedef struct q4_engine_config {
     bool                   flashkv_hkv_allow_ri16_explicit;
     bool                   flashkv_hkv_stagger;             /* Layer-phased refresh stagger (Q4_HKV_STAGGER, def true) */
     bool                   flashkv_hkv_stagger_explicit;
+    uint8_t                flashkv_hkv_prefill_mode;        /* Harmony v5.0 [M2]: Q4_HKV_PREFILL_MODE (0=auto,1=layerwise,2=streaming) */
+    bool                   flashkv_hkv_prefill_mode_explicit;
+    uint8_t                v50_prefetch_mode;               /* Harmony v5.0: HARMONY_V5_PREFETCH_MODE (0=off,1=b0,2=b_bias) */
+    bool                   v50_prefetch_mode_explicit;
+    bool                   v50_rba_enable;                  /* Harmony v5.0: HARMONY_V5_RBA_ENABLE (default true >= 64K) */
+    bool                   v50_rba_enable_explicit;
+    bool                   v50_browsa_enable;               /* Harmony v5.0: HARMONY_V5_BROWSA_ENABLE (default true > 16K) */
+    bool                   v50_browsa_enable_explicit;
     struct q4_kv_aead_box *kv_aead_box;                     /* Optional shared refcounted AEAD box (retains ref) */
     bool                   flashkv_idx_spill;               /* Optional O_DIRECT cold QSAIndexer spill (>128K auto) */
     bool                   flashkv_idx_spill_explicit;
@@ -3807,6 +3830,16 @@ bool                         q4_engine_flashkv_is_active(const q4_engine_t *eng)
 bool                         q4_engine_sivf_is_active(const q4_engine_t *eng);
 struct q4_flashadapter_kv   *q4_engine_flashkv(q4_engine_t *eng);
 struct q4_sivf_index        *q4_engine_sivf(q4_engine_t *eng);
+/* Harmony v5.0 [M2] + HKV #47: Live layerwise L4 prefill entrypoint & telemetry */
+bool                         q4_engine_hkv_layerwise_prefill_active(const q4_engine_t *eng);
+int                          q4_engine_hkv_prefill_layer(q4_engine_t *eng,
+                                                         uint32_t qsa_slot,
+                                                         uint32_t start_pos,
+                                                         const float *k_post_rope_nx512,
+                                                         const float *v_nx512,
+                                                         const float *idx_k_nx128_opt,
+                                                         uint32_t n_tokens,
+                                                         bool finish_layer);
 int                          q4_engine_flashkv_ingest_token(q4_engine_t *eng,
                                                             uint32_t qsa_slot,
                                                             uint32_t pos,

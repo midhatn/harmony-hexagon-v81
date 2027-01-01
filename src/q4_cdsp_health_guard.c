@@ -159,13 +159,14 @@ static bool str_contains_icase(const char *haystack, const char *needle) {
     return false;
 }
 
-void q4_dmabuf_detect_oem_policy(const char             *brand,
-                                 const char             *manufacturer,
-                                 const char             *hyperos_ver,
-                                 const char             *miui_ver,
-                                 uint64_t                default_cap_bytes,
-                                 uint64_t                override_cap_bytes,
-                                 q4_dmabuf_oem_policy_t *out_policy) {
+void q4_dmabuf_detect_oem_policy_ex(const char             *brand,
+                                    const char             *manufacturer,
+                                    const char             *hyperos_ver,
+                                    const char             *miui_ver,
+                                    const char             *magicos_ver,
+                                    uint64_t                default_cap_bytes,
+                                    uint64_t                override_cap_bytes,
+                                    q4_dmabuf_oem_policy_t *out_policy) {
     if (!out_policy) return;
     memset(out_policy, 0, sizeof(*out_policy));
 
@@ -177,21 +178,62 @@ void q4_dmabuf_detect_oem_policy(const char             *brand,
         str_contains_icase(brand, "redmi") ||
         str_contains_icase(brand, "poco") ||
         str_contains_icase(manufacturer, "xiaomi");
-
     const bool is_hyperos = has_os_prop || has_xiaomi_brand;
+
+    /* Mobiinfer #377/#379: HONOR MagicOS aggressive LMK / DMA-BUF accounting guard */
+    const bool is_magicos =
+        (magicos_ver && magicos_ver[0] != '\0') ||
+        str_contains_icase(brand, "honor") ||
+        str_contains_icase(manufacturer, "honor");
+
     out_policy->is_hyperos_or_miui     = is_hyperos ? 1u : 0u;
-    out_policy->disable_elastic_resize = is_hyperos ? 1u : 0u;
+    out_policy->is_honor_magicos       = is_magicos ? 1u : 0u;
+    out_policy->disable_elastic_resize = (is_hyperos || is_magicos) ? 1u : 0u;
 
     uint64_t cap = default_cap_bytes;
     if (is_hyperos) {
         if (cap == 0ULL || cap > Q4_HYPEROS_DMABUF_CAP_BYTES) {
             cap = Q4_HYPEROS_DMABUF_CAP_BYTES;
         }
+    } else if (is_magicos) {
+        if (cap == 0ULL || cap > Q4_MAGICOS_DMABUF_CAP_BYTES) {
+            cap = Q4_MAGICOS_DMABUF_CAP_BYTES;
+        }
     }
     if (override_cap_bytes > 0ULL) {
         cap = override_cap_bytes;
     }
     out_policy->cap_bytes = cap;
+}
+
+void q4_dmabuf_detect_oem_policy(const char             *brand,
+                                 const char             *manufacturer,
+                                 const char             *hyperos_ver,
+                                 const char             *miui_ver,
+                                 uint64_t                default_cap_bytes,
+                                 uint64_t                override_cap_bytes,
+                                 q4_dmabuf_oem_policy_t *out_policy) {
+    q4_dmabuf_detect_oem_policy_ex(brand, manufacturer, hyperos_ver, miui_ver, NULL,
+                                   default_cap_bytes, override_cap_bytes, out_policy);
+}
+
+bool q4_cdsp_scudo_allow_retry(uint32_t consecutive_failures) {
+    /* Mobiinfer #351/#465: Android 17 libcdsprpc.so Scudo aborts on the 3rd retry;
+     * strictly cap retries at < Q4_CDSP_SCUDO_MAX_RETRIES (2) and fall back to CPU! */
+    return consecutive_failures < Q4_CDSP_SCUDO_MAX_RETRIES;
+}
+
+uint64_t q4_lmk_60pct_budget_bytes(double mem_total_mb) {
+    if (!(mem_total_mb > 0.0)) return 0ULL;
+    const double cap_b = mem_total_mb * (1024.0 * 1024.0) * ((double)Q4_IRIDIS_LMK_MEMTOTAL_PCT / 100.0);
+    if (!(cap_b > 0.0)) return 0ULL;
+    return (uint64_t)cap_b;
+}
+
+bool q4_lmk_exceeds_60pct(uint64_t requested_bytes, double mem_total_mb) {
+    const uint64_t cap = q4_lmk_60pct_budget_bytes(mem_total_mb);
+    if (cap == 0ULL) return false;
+    return requested_bytes > cap;
 }
 
 static void fill_snapshot_locked(const q4_dmabuf_arbiter_t    *arb,

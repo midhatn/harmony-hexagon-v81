@@ -87,6 +87,11 @@ struct q4_thermal_guard {
     _Atomic uint32_t             last_cdsp_tier;
     _Atomic uint32_t             last_cdsp_power_mode;
     _Atomic uint64_t             stat_cdsp_transitions;
+
+    /* Mobiinfer #820/#830: 13 s sustained THERMAL_STATUS_CRITICAL hysteresis state */
+    _Atomic uint64_t             critical_since_ms;
+    _Atomic bool                 critical_active;
+    _Atomic uint64_t             stat_transient_critical_absorbed;
 };
 
 static void tg_sleep_ms(uint32_t ms) {
@@ -133,6 +138,9 @@ q4_thermal_guard_t *q4_thermal_guard_create(void) {
     atomic_init(&g->last_cdsp_tier, (uint32_t)Q4_THERMAL_CDSP_TIER_0_BURST);
     atomic_init(&g->last_cdsp_power_mode, Q4_THERMAL_CDSP_MODE_TURBO);
     atomic_init(&g->stat_cdsp_transitions, 0ULL);
+    atomic_init(&g->critical_since_ms, 0ULL);
+    atomic_init(&g->critical_active, false);
+    atomic_init(&g->stat_transient_critical_absorbed, 0ULL);
 
     /* Strictly runtime dlopen("libandroid.so") -> ZERO extra DT_NEEDED on any binary! */
     void *h = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
@@ -552,6 +560,52 @@ void q4_thermal_guard_get_stats(const q4_thermal_guard_t *g,
     out->last_cdsp_tier        = atomic_load_explicit(&g->last_cdsp_tier, memory_order_acquire);
     out->last_cdsp_power_mode  = atomic_load_explicit(&g->last_cdsp_power_mode, memory_order_acquire);
     out->cdsp_tier_transitions = atomic_load_explicit(&g->stat_cdsp_transitions, memory_order_relaxed);
+}
+
+void q4_thermal_guard_reset_critical_hysteresis(q4_thermal_guard_t *g) {
+    if (!g) return;
+    atomic_store_explicit(&g->critical_active, false, memory_order_release);
+    atomic_store_explicit(&g->critical_since_ms, 0ULL, memory_order_release);
+}
+
+bool q4_thermal_guard_should_hard_unload(q4_thermal_guard_t *g,
+                                         int32_t thermal_status,
+                                         uint64_t now_ms,
+                                         uint64_t *out_sustained_ms_opt) {
+    if (out_sustained_ms_opt) *out_sustained_ms_opt = 0ULL;
+    if (thermal_status >= Q4_THERMAL_EMERGENCY) {
+        if (out_sustained_ms_opt) *out_sustained_ms_opt = Q4_THERMAL_CRITICAL_UNLOAD_HYSTERESIS_MS;
+        return true;
+    }
+    if (!g) {
+        return false;
+    }
+    if (thermal_status < Q4_THERMAL_CRITICAL) {
+        atomic_store_explicit(&g->critical_active, false, memory_order_release);
+        atomic_store_explicit(&g->critical_since_ms, 0ULL, memory_order_release);
+        return false;
+    }
+
+    pthread_mutex_lock(&g->cdsp_cb_mu);
+    const bool was_active = atomic_load_explicit(&g->critical_active, memory_order_acquire);
+    uint64_t since = atomic_load_explicit(&g->critical_since_ms, memory_order_acquire);
+    if (!was_active || now_ms < since) {
+        since = now_ms;
+        atomic_store_explicit(&g->critical_since_ms, since, memory_order_release);
+        atomic_store_explicit(&g->critical_active, true, memory_order_release);
+        atomic_fetch_add_explicit(&g->stat_transient_critical_absorbed, 1ULL, memory_order_relaxed);
+        pthread_mutex_unlock(&g->cdsp_cb_mu);
+        if (out_sustained_ms_opt) *out_sustained_ms_opt = 0ULL;
+        return false;
+    }
+    const uint64_t elapsed = now_ms - since;
+    pthread_mutex_unlock(&g->cdsp_cb_mu);
+    if (out_sustained_ms_opt) *out_sustained_ms_opt = elapsed;
+    if (elapsed >= Q4_THERMAL_CRITICAL_UNLOAD_HYSTERESIS_MS) {
+        return true;
+    }
+    atomic_fetch_add_explicit(&g->stat_transient_critical_absorbed, 1ULL, memory_order_relaxed);
+    return false;
 }
 
 /* ============================================================================

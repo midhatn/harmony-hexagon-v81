@@ -131,6 +131,19 @@ extern "C" {
 #define Q4_FA_PD_LRU_KAPPA_DEFAULT      16.0f   /* Target miss budget kappa = 16 misses/step */
 #define Q4_FA_PD_LRU_BETA_DEFAULT       0.02f   /* Base hit-bonus coefficient beta */
 #define Q4_FA_PD_LRU_ETA_DEFAULT        0.004f  /* Dual step size eta */
+/* Harmony v5.0 (Track 5.0-0C): Millie-2 Eq. 4 Residency-Biased Attention (RBA) &
+ * HKV #58 BrowSA / mnemo-kv page_frac=3/32 adaptive page budget (4 KiB pages preserved):
+ *   - RBA: Strictly >= 64K context floor & bounded <= +0.5 sigma bonus (<= 16K stays 0-ULP native!).
+ *   - BrowSA + mnemo-kv: Strictly > 16K threshold (<= 16K stays 0-ULP native!), page_frac=3/32,
+ *     full budget preserved on diffuse queries & 100% bypassed in Sacred Quran mode! */
+#define Q4_FA_RBA_MIN_CTX_TOKENS        65536u
+#define Q4_FA_RBA_DEFAULT_SIGMA         0.5f
+#define Q4_FA_RBA_MAX_SIGMA             0.5f
+#define Q4_FA_BROWSA_MIN_CTX_TOKENS     16385u
+#define Q4_FA_BROWSA_PAGE_FRAC_NUM      3u
+#define Q4_FA_BROWSA_PAGE_FRAC_DEN      32u
+#define Q4_FA_BROWSA_MIN_PAGES          64u
+
 #define Q4_FA_PD_LRU_ELL0_DEFAULT       0.05f   /* Score-scale floor ell_0 */
 #define Q4_FA_PD_LRU_PI_MAX             1.0e6f  /* Finite upper clamp for pi_t */
 
@@ -174,6 +187,8 @@ extern "C" {
 /* HKV v0.2.0 O(1) Prefill Scoring Chunking & Instant Persistent UFS Cold-Session Archive */
 #define Q4_FA_QSA_Q_CHUNK_DEFAULT       128u    /* Strictly O(1) transient scratch for S > 64 @ 128K-1M */
 #define Q4_FA_SCORE_BLK_TILE            256u    /* Fixed 1 KiB/query streaming block tile */
+#define Q4_FA_XQ_CERTIFIED_SCRATCH_CAP  (2ULL * 1024ULL * 1024ULL) /* HKV #24/#49: <= 2 MiB .xq scratch */
+#define Q4_FA_MAX_GQA_RATIO             16u     /* HKV #65: high-GQA 16:1 head scaling */
 #define Q4_FA_ARCHIVE_MAGIC             0x52414146u /* "FAAR" LE: Persistent FlashAdapter-KV UFS Archive */
 #define Q4_FA_ARCHIVE_VERSION           1u
 #define Q4_FA_ARCHIVE_PATH_MAX          512u
@@ -449,6 +464,14 @@ typedef struct q4_fa_config_s {
     const char        *idx_spill_path;             /* Optional backing file path */
     bool               persistent_archive;         /* HKV v0.2.0: keep UFS files across close for ~20 ms cold resume */
     const char        *spill_dir;                  /* Optional confinement dir for archive manifest attachment */
+
+    /* Harmony v5.0 (Track 5.0-0C): Millie-2 Eq. 4 RBA (>= 64K / +0.5 sigma floor) &
+     * HKV #58 BrowSA + mnemo-kv page_frac=3/32 adaptive page budget (<= 16K stays 0-ULP native!) */
+    bool               enable_rba;                 /* Default true (active strictly at ctx >= 65536) */
+    bool               enable_browsa;              /* Default true (active strictly at ctx > 16384) */
+    bool               rba_sacred_quran_lock;      /* Hard b=0 + full-budget bypass in Sacred Quran mode */
+    float              rba_sigma_bonus;            /* Clamped to [0.0f, 0.5f] (0 => 0.5f) */
+    uint32_t           rba_min_ctx_tokens;         /* Clamped >= 65536 (0 => 65536) */
 } q4_fa_config_t;
 
 /* Per-layer async prefetch handle returned at precursor layer l-1 and consumed at QSA layer l. */
@@ -483,6 +506,9 @@ typedef struct q4_fa_verify_result_s {
     bool     hkv_drift_invalidated;   /* True when cos < hkv_drift_cos_tau forced immediate refresh */
     float    hkv_query_cos;           /* Cosine vs last refresh query (1.0f when uncompared) */
     uint32_t hkv_sync_iops_runs;      /* Exact contiguous UFS pread() runs on sync cold misses */
+    bool     rba_applied;             /* True iff Millie-2 Eq. 4 RBA bonus applied (ctx >= 64K) */
+    float    rba_sigma_applied;       /* Actual bounded z-score bonus applied (<= +0.5 sigma) */
+    uint32_t browsa_eff_topk_pages;   /* Effective page budget after BrowSA/mnemo-kv (<= topk_pages) */
 } q4_fa_verify_result_t;
 
 typedef struct q4_fa_stats_s {
@@ -543,6 +569,16 @@ typedef struct q4_fa_stats_s {
     uint64_t           idx_pages_spilled;
     uint64_t           idx_bytes_written;
     uint64_t           idx_bytes_read;
+    /* Harmony v5.0 (HKV #54/#62): Deadlock-free R/W spill & latched async write errors */
+    int32_t            last_async_write_err;
+    uint64_t           async_write_err_count;
+    bool               write_fault_latched;
+    /* Harmony v5.0 (Track 5.0-0C): Millie-2 Eq. 4 RBA & HKV #58 BrowSA telemetry */
+    bool               rba_enabled;
+    bool               browsa_enabled;
+    uint64_t           rba_activations;
+    uint64_t           rba_bypassed_short_ctx;
+    uint64_t           browsa_adaptations;
 } q4_fa_stats_t;
 
 typedef struct q4_flashadapter_kv q4_flashadapter_kv_t;
@@ -623,6 +659,21 @@ int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
                             uint32_t max_visible_tok,
                             float attn_scale,
                             float *out_16x256);
+
+/* HKV #65: Generalized high-GQA attention over 4 KiB TQ-K4V3 pages supporting up to
+ * 16:1 GQA head scaling (e.g., q_heads=32, kv_heads=2 or q_heads=16, kv_heads=1). */
+int q4_fa_attend_pages_gqa_ex(const float *q_post_rope_qhx256,
+                              uint32_t q_heads,
+                              uint32_t kv_heads,
+                              const q4_fa_ufs_page_t *const *pages,
+                              uint32_t n_pages,
+                              const uint16_t *sidecar_k_f16,
+                              const uint16_t *sidecar_v_f16,
+                              const uint32_t *sidecar_pos,
+                              uint32_t n_sidecar_toks,
+                              uint32_t max_visible_tok,
+                              float attn_scale,
+                              float *out_qhx256);
 
 /* =========================================================================
  * 5B. v4.1 Card 3 Primal-Dual LRU Controller Primitives
@@ -1006,10 +1057,67 @@ void q4_fa_get_hkv_policy(const q4_flashadapter_kv_t *fa,
 
 void q4_fa_get_stats(const q4_flashadapter_kv_t *fa, q4_fa_stats_t *out_stats);
 
+/* HKV #62: Inspect or reset latched spill write errors (fail-closed error visibility). */
+int  q4_fa_get_async_io_error(const q4_flashadapter_kv_t *fa,
+                              int32_t *out_last_err,
+                              uint64_t *out_err_count);
+void q4_fa_clear_async_io_error(q4_flashadapter_kv_t *fa);
+
 /* Query per-layer Primal-Dual LRU controller telemetry on a live FlashAdapter instance. */
 int q4_fa_get_pd_lru_state(const q4_flashadapter_kv_t *fa,
                            uint32_t qsa_slot,
                            q4_fa_pd_lru_state_t *out_state);
+
+/* Harmony v5.0 (Track 5.0-0C): Millie-2 Eq. 4 RBA (>= 64K / +0.5 sigma floor) &
+ * HKV #58 BrowSA + mnemo-kv page_frac=3/32 adaptive page budget (<= 16K 0-ULP native!). */
+typedef bool (*q4_fa_rba_is_resident_fn)(void *user_ctx, uint32_t page_id);
+
+bool     q4_fa_parse_rba_enable_env(const char *env_val);
+bool     q4_fa_parse_browsa_enable_env(const char *env_val);
+
+uint32_t q4_fa_browsa_adaptive_page_budget(const float *r4_scores,
+                                           uint32_t n_r4_blocks,
+                                           uint32_t n_kv_toks,
+                                           uint32_t base_topk_pages,
+                                           bool browsa_enabled,
+                                           bool sacred_quran_mode,
+                                           float *out_conc_opt);
+
+float    q4_fa_rba_compute_sigma_bonus(const float *r4_scores,
+                                       uint32_t n_r4_blocks,
+                                       uint32_t n_kv_toks,
+                                       bool rba_enabled,
+                                       bool sacred_quran_mode,
+                                       float requested_sigma,
+                                       uint32_t min_ctx_tokens,
+                                       float *out_std_opt);
+
+int      q4_fa_select_topk_pages_from_r4_rba(const float *r4_scores,
+                                             uint32_t n_r4_blocks,
+                                             uint32_t n_kv_toks,
+                                             uint32_t topk_pages,
+                                             uint32_t overfetch_pct,
+                                             bool select_m1_p4,
+                                             q4_fa_pd_lru_t *ctrl_opt,
+                                             bool commit_update,
+                                             q4_fa_rba_is_resident_fn res_fn_opt,
+                                             void *res_ctx_opt,
+                                             bool rba_enabled,
+                                             bool sacred_quran_mode,
+                                             float rba_sigma_bonus,
+                                             uint32_t rba_min_ctx_tokens,
+                                             uint32_t *out_page_ids,
+                                             float *out_page_scores_opt,
+                                             uint32_t *out_n_pages,
+                                             uint32_t *out_misses_opt,
+                                             bool *out_rba_applied_opt,
+                                             float *out_rba_bonus_opt);
+
+void     q4_fa_set_rba_browsa_policy(q4_flashadapter_kv_t *fa,
+                                     bool rba_enabled,
+                                     bool browsa_enabled,
+                                     bool sacred_quran_lock,
+                                     float rba_sigma_bonus);
 
 #ifdef __cplusplus
 }

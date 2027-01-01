@@ -10829,7 +10829,9 @@ typedef struct {
 
 static void *u35_miss_host_thread(void *arg) {
     u35_miss_srv_t *s = (u35_miss_srv_t *)arg;
-    uint64_t last_seq = __atomic_load_n(&s->mb->dsp_req_seq, __ATOMIC_ACQUIRE);
+    /* Caller zeroes *mb via memset(&mb, 0, sizeof(mb)) before pthread_create; start at 0 so a
+     * fast main thread posting seq=1 before thread start cannot deadlock the miss server! */
+    uint64_t last_seq = 0u;
     while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         uint64_t seq = __atomic_load_n(&s->mb->dsp_req_seq, __ATOMIC_ACQUIRE);
         if (seq == last_seq) {
@@ -18711,7 +18713,9 @@ static int run_wave_eg_b34_unit(void) {
                 if (mb->cands[i].eid != exp4[i]) cold4_ok = 0;
             }
 
-            /* (4) K=4 VERIFY_NOMUT with ZEROSHOT -> still anchor-only (batch_k=1) & same exact 4 cold cands & 0-ULP! */
+            /* (4) Harmony v5.0 (Track 5.0-1D): K=4 VERIFY_NOMUT with ZEROSHOT runs B > 1
+             *     P_survive-ranked prefetch (batch_k=4, 1..6 cold cands, 0 resident hits,
+             *     non-increasing scores, strict b=0 & 0-ULP identical logits)! */
             U52C_ZERO_STATE();
             q4_cmd_t cm4; memset(&cm4, 0, sizeof(cm4));
             cm4.opcode = Q4_OP_FORWARD_TRUNK; cm4.batch_k = K_MAX; cm4.embd_in_vaddr = (uint64_t)(uintptr_t)embd;
@@ -18722,9 +18726,18 @@ static int run_wave_eg_b34_unit(void) {
             cm4.logits_out_vaddr = (uint64_t)(uintptr_t)log_on;
             cm4.flags |= Q4_STEP_FLAG_D05_HC_ZEROSHOT;
             if (q4_engine_forward_trunk(&ctx, &cm4, NULL) != Q4_OK) ok52c = 0;
-            int k4_ok = (mb->batch_k == 1u && mb->n_cands == 4u &&
-                         mb->cands[0].eid == exp4[0] && mb->cands[3].eid == exp4[3] &&
+            int k4_ok = (mb->batch_k == K_MAX && mb->n_cands >= 1u && mb->n_cands <= 6u &&
+                         (mb->flags & Q4_D05_FLAG_ZERO_SHOT_HC_FFN) != 0u &&
+                         (mb->flags & Q4_D05_FLAG_SHORT_CIRCUITED) == 0u &&
                          memcmp(log_off, log_on, K_MAX * V * sizeof(float)) == 0);
+            for (uint32_t i = 0u; i < mb->n_cands; ++i) {
+                if (mb->cands[i].eid >= N_EXP || lut[N_EXP + mb->cands[i].eid] != Q4_SLOT_INVALID) {
+                    k4_ok = 0; /* Must NEVER prefetch resident experts! */
+                }
+                if (i > 0u && mb->cands[i].margin_q8_8 > mb->cands[i - 1u].margin_q8_8) {
+                    k4_ok = 0; /* Must be sorted descending by P_survive score */
+                }
+            }
 
             /* (5) All top-16 resident while rank #17..255 cold -> n_cands=0, SHORT_CIRCUITED! */
             for (uint32_t i = 0u; i < 16u; ++i) lut[N_EXP + ord16[i]] = N_EXP + ord16[i];

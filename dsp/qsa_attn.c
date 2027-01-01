@@ -1977,6 +1977,55 @@ static __attribute__((noinline)) int qsa_idx_ext40_write_pair(
 }
 #endif
 
+/* Harmony v5.0 (qsa-hisparse #11): 8-slot dual-pending C4 index group tracker.
+ * Prevents stale partial C4 group reuse across chunk/prefix-restore/speculative boundaries. */
+static inline void qsa_c4_pending_reset(q4_qsa_c4_pending_ring_t *r, uint32_t committed_len) {
+    if (!r) return;
+    memset(r, 0, sizeof(*r));
+    r->committed_prefix_len = committed_len;
+    r->prefix_valid         = 1u;
+}
+
+static inline void qsa_c4_pending_record(q4_qsa_c4_pending_ring_t *r,
+                                         uint32_t pos,
+                                         uint8_t is_dual_boundary) {
+    if (!r) return;
+    const uint32_t blk = pos >> 2u;
+    const uint8_t  bit = (uint8_t)(1u << (pos & 3u));
+    uint32_t idx = Q4_QSA_C4_PENDING_SLOTS;
+    for (uint32_t i = 0u; i < Q4_QSA_C4_PENDING_SLOTS; ++i) {
+        if (r->slots[i].filled_mask != 0u && r->slots[i].blk_id == blk) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == Q4_QSA_C4_PENDING_SLOTS) {
+        idx = r->head & (Q4_QSA_C4_PENDING_SLOTS - 1u);
+        if (r->slots[idx].dual_pending && !r->slots[idx].committed && r->active_dual_count > 0u) {
+            r->active_dual_count--;
+        }
+        r->slots[idx].blk_id       = blk;
+        r->slots[idx].filled_mask  = 0u;
+        r->slots[idx].dual_pending = 0u;
+        r->slots[idx].committed    = 0u;
+        r->head = (r->head + 1u) & (Q4_QSA_C4_PENDING_SLOTS - 1u);
+    }
+    r->slots[idx].filled_mask |= bit;
+    if (is_dual_boundary && !r->slots[idx].dual_pending) {
+        r->slots[idx].dual_pending = 1u;
+        r->active_dual_count++;
+    }
+    if (r->slots[idx].filled_mask == 0x0Fu) {
+        if (r->slots[idx].dual_pending && !r->slots[idx].committed && r->active_dual_count > 0u) {
+            r->active_dual_count--;
+        }
+        r->slots[idx].committed = 1u;
+        if (pos + 1u > r->committed_prefix_len) {
+            r->committed_prefix_len = pos + 1u;
+        }
+    }
+}
+
 static __attribute__((noinline)) int qsa_idx_append(
     q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos, const float *incoming_f16r,
     const float *ik_norm, float eps, int np1,
@@ -2077,6 +2126,7 @@ static __attribute__((noinline)) int qsa_idx_append(
 #endif
     }
     ix->ix_len = pos + 1u;
+    qsa_c4_pending_record(&ix->c4_pending, pos, (uint8_t)(ix->snap_len != 0u));
     return Q4_OK;
 }
 
@@ -13857,6 +13907,7 @@ int q4_qsa_idx_unpack_state(q4_engine_ctx_t *ctx, const uint8_t *src, size_t len
         pos += 3u * blk_f32_b;
         qsa_f32_to_bf16_128(ix->ix_dead_bf16, ix->ix_dead);
         for (uint32_t r = 0u; r < 4u; r++) ix->ext40_rec_blk[r] = 0xFFFFFFFFu;
+        qsa_c4_pending_reset(&ix->c4_pending, ix->ix_len);
         ctx->qsa_evicted_pages[s] = 0u;
 
         if (sh.ix_len > 0u) {
@@ -13939,6 +13990,7 @@ int q4_qsa_idx_unpack_state(q4_engine_ctx_t *ctx, const uint8_t *src, size_t len
             }
         }
         qsa_quest_invalidate_ix(ix, 0u);
+        qsa_c4_pending_reset(&ix->c4_pending, ix->ix_len);
         pos += pooled_b;
     }
     return Q4_OK;
@@ -14077,6 +14129,7 @@ int q4_qsa_idx_unpack_pending(q4_engine_ctx_t *ctx, const uint8_t *src, size_t l
         qsa_f32_to_bf16_128(ix->ix_dead_bf16, ix->ix_dead);
         memset(ix->snap_dead_bf16, 0, sizeof(ix->snap_dead_bf16));
         for (uint32_t r = 0u; r < 4u; r++) ix->ext40_rec_blk[r] = 0xFFFFFFFFu;
+        qsa_c4_pending_reset(&ix->c4_pending, ix->ix_len);
         ctx->qsa_evicted_pages[s] = 0u;
 
         /* Restore the single pending sentinel block at nb = ix_len >> 2. */

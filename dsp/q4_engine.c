@@ -7127,10 +7127,14 @@ static __attribute__((noinline)) void q4_d05_run_lookahead(
     }
 
     /* 1. Non-mutating HC_FFN(l)(R_post_moe[l-1]) -> dead ctx->buf_out [K_pf, 2048].
-     *    EG-B4 zero-shot runs anchor token 0 only (K_pf=1) to keep verify overhead tiny!
+     *    Harmony v5.0 (Track 5.0-1D): For B==1, zero-shot runs K_pf=1; for B > 1 verify,
+     *    run all K_pf = K (<= Q4_D05_MAX_K) tokens and rank cold candidates by survival-weighted
+     *    expected demand sum_t P_survive(t) * (1[e in top_k(t)] + 0.05 * max(0, margin_t(e))),
+     *    hard-capped at <= 6 cold misses/layer (Q4_D05_V5_B_GT_1_MAX_COLD) with strict b=0
+     *    (zero router bias!).
      *    #1037: Preload next_mix_w (w_qkv/w_q) into dead VTCM[0] behind HC_FFN w_up compute
      *    (survives P12_BF16 w_rtr without draining -> recovers 100% of GDN/QSA preload!). */
-    const uint32_t K_pf = is_zeroshot ? 1u : K;
+    const uint32_t K_pf = (is_zeroshot && K <= 1u) ? 1u : K;
     float *x_d05        = ctx->buf_out;
     float *early_logits = ctx->buf_qkvz;         /* [K_pf, n_exp] <= 2048 floats */
     float *best_m       = early_logits + 2048u;  /* [n_exp] 0 B stack! */
@@ -7160,59 +7164,123 @@ static __attribute__((noinline)) void q4_d05_run_lookahead(
     const uint32_t *lookup = (chdr && chdr->magic == 0x43584534u && max_slots > 0u)
                            ? (const uint32_t *)((const uint8_t *)chdr + chdr->lookup_table_off) : NULL;
 
-    /* EG-B4 Zero-Shot L->L+1 hc_ffn + router prefetch (87.27% cold recall@16, 91.82% LRU-filtered):
-     *   - Select exact top-16 experts from anchor token 0's Layer l router logits.
-     *   - Filter against resident lookup table (skip all cached experts!).
-     *   - Hard-cap at <= 4 cold misses/layer (Q4_D05_ZEROSHOT_MAX_COLD) to protect UFS IOPS.
-     *   - Emit ONLY 128 B CL0 (0x 36 KiB payload write, 0x actual_logits_f16 feedback!). */
+    /* EG-B4 + Harmony v5.0 B > 1 Zero-Shot L->L+1 hc_ffn + router prefetch (strict b=0):
+     *   - B==1: select top-16 experts from anchor token 0, filter resident, cap <= 4 cold/layer.
+     *   - B > 1: rank uncached experts by survival-weighted demand
+     *       score[e] = sum_{t=0..K_pf-1} (0.65^t) * (1[e in top_k(t)] + 0.05 * max(0, margin))
+     *     hard-capped at <= 6 cold misses/layer (matches UFS overlap window) & emit 128B CL0! */
     if (is_zeroshot) {
-        const uint32_t k16 = (n_exp < Q4_D05_ZEROSHOT_TOP_K) ? n_exp : Q4_D05_ZEROSHOT_TOP_K;
-        uint16_t t16_e[Q4_D05_ZEROSHOT_TOP_K];
-        float    t16_v[Q4_D05_ZEROSHOT_TOP_K];
-        uint32_t n16 = 0u;
-        for (uint32_t e = 0u; e < n_exp; ++e) {
-            const float v = isfinite(early_logits[e]) ? early_logits[e] : -1e30f;
-            if (n16 < k16) {
-                uint32_t p = n16++;
-                while (p > 0u && v > t16_v[p - 1u]) {
-                    t16_v[p] = t16_v[p - 1u];
-                    t16_e[p] = t16_e[p - 1u];
-                    p--;
-                }
-                t16_v[p] = v;
-                t16_e[p] = (uint16_t)e;
-            } else if (v > t16_v[k16 - 1u]) {
-                uint32_t p = k16 - 1u;
-                while (p > 0u && v > t16_v[p - 1u]) {
-                    t16_v[p] = t16_v[p - 1u];
-                    t16_e[p] = t16_e[p - 1u];
-                    p--;
-                }
-                t16_v[p] = v;
-                t16_e[p] = (uint16_t)e;
-            }
-        }
-        const float th = (n16 > 0u)
-                       ? t16_v[(top_k <= n16) ? (top_k - 1u) : (n16 - 1u)]
-                       : 0.0f;
-        uint16_t cold_e[Q4_D05_ZEROSHOT_MAX_COLD];
-        float    cold_m[Q4_D05_ZEROSHOT_MAX_COLD];
+        enum { Q4_D05_V5_B_GT_1_MAX_COLD = 6u };
+        uint16_t cold_e[Q4_D05_V5_B_GT_1_MAX_COLD];
+        float    cold_m[Q4_D05_V5_B_GT_1_MAX_COLD];
         uint32_t n_cold = 0u;
-        for (uint32_t i = 0u; i < n16 && n_cold < Q4_D05_ZEROSHOT_MAX_COLD; ++i) {
-            const uint32_t e = (uint32_t)t16_e[i];
-            if (lookup) {
-                const uint32_t sidx = __atomic_load_n(&lookup[(size_t)l * n_exp + e], __ATOMIC_ACQUIRE);
-                if (sidx < max_slots) continue; /* Resident in T1/T2 SLRU */
+        if (K_pf > 1u) {
+            /* Survival-weighted B > 1 ranking over all K_pf verify tokens into dead best_m[n_exp]. */
+            memset(best_m, 0, (size_t)n_exp * sizeof(float));
+            float p_surv = 1.0f;
+            for (uint32_t t = 0u; t < K_pf; ++t) {
+                const float *rl = early_logits + (size_t)t * n_exp;
+                float topv[Q4_MOE_MAX_TOP_K];
+                uint16_t topi[Q4_MOE_MAX_TOP_K];
+                for (uint32_t k = 0u; k < top_k; ++k) { topv[k] = -1e30f; topi[k] = 0u; }
+                for (uint32_t e = 0u; e < n_exp; ++e) {
+                    const float v = isfinite(rl[e]) ? rl[e] : -1e30f;
+                    if (v > topv[top_k - 1u]) {
+                        uint32_t p = top_k - 1u;
+                        while (p > 0u && v > topv[p - 1u]) {
+                            topv[p] = topv[p - 1u];
+                            topi[p] = topi[p - 1u];
+                            p--;
+                        }
+                        topv[p] = v;
+                        topi[p] = (uint16_t)e;
+                    }
+                }
+                const float th = topv[top_k - 1u];
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    const uint32_t e = (uint32_t)topi[k];
+                    float marg = topv[k] - th;
+                    if (marg < 0.0f) marg = 0.0f;
+                    if (marg > 20.0f) marg = 20.0f;
+                    best_m[e] += p_surv * (1.0f + 0.05f * marg);
+                }
+                p_surv *= 0.65f;
             }
-            cold_e[n_cold] = (uint16_t)e;
-            cold_m[n_cold] = t16_v[i] - th;
-            n_cold++;
+            const uint32_t k_cap = (Q4_D05_V5_B_GT_1_MAX_COLD < Q4_D05_POOL_P)
+                                 ? (uint32_t)Q4_D05_V5_B_GT_1_MAX_COLD : (uint32_t)Q4_D05_POOL_P;
+            for (uint32_t e = 0u; e < n_exp; ++e) {
+                const float sc = best_m[e];
+                if (sc <= 0.0f) continue;
+                if (lookup) {
+                    const uint32_t sidx = __atomic_load_n(&lookup[(size_t)l * n_exp + e], __ATOMIC_ACQUIRE);
+                    if (sidx < max_slots) continue; /* Resident in T1/T2 SLRU */
+                }
+                if (n_cold < k_cap) {
+                    uint32_t p = n_cold++;
+                    while (p > 0u && sc > cold_m[p - 1u]) {
+                        cold_m[p] = cold_m[p - 1u];
+                        cold_e[p] = cold_e[p - 1u];
+                        p--;
+                    }
+                    cold_m[p] = sc;
+                    cold_e[p] = (uint16_t)e;
+                } else if (sc > cold_m[k_cap - 1u]) {
+                    uint32_t p = k_cap - 1u;
+                    while (p > 0u && sc > cold_m[p - 1u]) {
+                        cold_m[p] = cold_m[p - 1u];
+                        cold_e[p] = cold_e[p - 1u];
+                        p--;
+                    }
+                    cold_m[p] = sc;
+                    cold_e[p] = (uint16_t)e;
+                }
+            }
+        } else {
+            const uint32_t k16 = (n_exp < Q4_D05_ZEROSHOT_TOP_K) ? n_exp : Q4_D05_ZEROSHOT_TOP_K;
+            uint16_t t16_e[Q4_D05_ZEROSHOT_TOP_K];
+            float    t16_v[Q4_D05_ZEROSHOT_TOP_K];
+            uint32_t n16 = 0u;
+            for (uint32_t e = 0u; e < n_exp; ++e) {
+                const float v = isfinite(early_logits[e]) ? early_logits[e] : -1e30f;
+                if (n16 < k16) {
+                    uint32_t p = n16++;
+                    while (p > 0u && v > t16_v[p - 1u]) {
+                        t16_v[p] = t16_v[p - 1u];
+                        t16_e[p] = t16_e[p - 1u];
+                        p--;
+                    }
+                    t16_v[p] = v;
+                    t16_e[p] = (uint16_t)e;
+                } else if (v > t16_v[k16 - 1u]) {
+                    uint32_t p = k16 - 1u;
+                    while (p > 0u && v > t16_v[p - 1u]) {
+                        t16_v[p] = t16_v[p - 1u];
+                        t16_e[p] = t16_e[p - 1u];
+                        p--;
+                    }
+                    t16_v[p] = v;
+                    t16_e[p] = (uint16_t)e;
+                }
+            }
+            const float th = (n16 > 0u)
+                           ? t16_v[(top_k <= n16) ? (top_k - 1u) : (n16 - 1u)]
+                           : 0.0f;
+            for (uint32_t i = 0u; i < n16 && n_cold < Q4_D05_ZEROSHOT_MAX_COLD; ++i) {
+                const uint32_t e = (uint32_t)t16_e[i];
+                if (lookup) {
+                    const uint32_t sidx = __atomic_load_n(&lookup[(size_t)l * n_exp + e], __ATOMIC_ACQUIRE);
+                    if (sidx < max_slots) continue; /* Resident in T1/T2 SLRU */
+                }
+                cold_e[n_cold] = (uint16_t)e;
+                cold_m[n_cold] = t16_v[i] - th;
+                n_cold++;
+            }
         }
         const int is_sc = (n_cold == 0u) ? 1 : 0;
         if (is_sc) ctx->d05_short_circuits++;
         ctx->d05_pending_early[l] = 0u;
         mb->target_layer          = l;
-        mb->batch_k               = 1u;
+        mb->batch_k               = K_pf;
         mb->n_cands               = n_cold;
         for (uint32_t ci = 0u; ci < Q4_D05_POOL_P; ++ci) {
             if (ci < n_cold) {

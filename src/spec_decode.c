@@ -19,6 +19,7 @@
 #include "q4_adaptive_spec.h"
 #include "think_loop_breaker.h"
 #include "sam_spec.h"
+#include "q4_v50_prefetch_dflash.h"
 #include "thermal_guard.h"
 
 #include <float.h>
@@ -3835,7 +3836,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             } \
         } \
         else if (_kind == 1) { think_toks++; if (_dlen > 0u) last_think_sent_end = spec_text_ends_sentence(delta_buf, _dlen); } \
-        (void)q4_tlb_push_token(&tlb, _tid, _kind); \
+        (void)q4_tlb_push_piece(&tlb, _tid, delta_buf, _dlen, _kind, q4_engine_get_strict_quran_mode(eng)); \
         if (gp.num_stop_strs > 0 && _kind == 2 && _dlen > 0) { \
             if (_dlen >= sizeof(stop_tail)) { \
                 memcpy(stop_tail, delta_buf + _dlen - (sizeof(stop_tail) - 1), sizeof(stop_tail) - 1); \
@@ -3901,7 +3902,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             } \
         } \
         else if (_kind == 1) { think_toks++; if (_dlen > 0u) last_think_sent_end = spec_text_ends_sentence(delta_buf, _dlen); } \
-        (void)q4_tlb_push_token(&tlb, _tid, _kind); \
+        (void)q4_tlb_push_piece(&tlb, _tid, delta_buf, _dlen, _kind, q4_engine_get_strict_quran_mode(eng)); \
         if (gp.num_stop_strs > 0 && _kind == 2 && _dlen > 0) { \
             if (_dlen >= sizeof(stop_tail)) { \
                 memcpy(stop_tail, delta_buf + _dlen - (sizeof(stop_tail) - 1), sizeof(stop_tail) - 1); \
@@ -3962,6 +3963,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     } while (0)
 
     EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
+
+    /* Harmony v5.0 (dflash#184/#186): Cache HARMONY_DF2_VERIFY_NMAX once before decode loop. */
+    uint32_t v50_df2_verify_nmax = 0u;
+    {
+        const char *env_nmax = getenv("HARMONY_DF2_VERIFY_NMAX");
+        if (env_nmax && env_nmax[0] != '\0') {
+            v50_df2_verify_nmax = q4_v50_parse_df2_verify_nmax(env_nmax);
+        }
+    }
 
     while (!finished) {
         if (bonus_eng_job >= 0 && q4_engine_engram(eng)) {
@@ -4146,6 +4156,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (active_loop_mode != Q4_LOOP_OFF && cur_mode != Q4_SPEC_OFF && dn > 0u) {
             q4_loop_apply_spec_gate(active_loop_mode, ema_acc, gp.draft_reach_min, dn,
                                     &adapt_ctrl, &eff_reach_min, &dn);
+        }
+        /* Harmony v5.0 (dflash#184/#186): Decoupled verify width n_max = 3..5 on 256E MoE
+         * when HARMONY_DF2_VERIFY_NMAX is set (keeps B=8 parallel block draft while capping
+         * verify cold-miss fanout independently!). */
+        if (cur_mode == Q4_SPEC_DFLASH2 && dn > 0u && v50_df2_verify_nmax > 0u) {
+            uint32_t eff_v_k = q4_v50_df2_decoupled_verify_width(dn + 1u, v50_df2_verify_nmax, 256u);
+            if (eff_v_k >= 2u && (eff_v_k - 1u) < dn) {
+                dn = eff_v_k - 1u;
+            }
         }
         double last_hit_pct = 0.0;
         if (gp.spec_mode == Q4_SPEC_AUTO && q4_engine_ecache(eng)) {
@@ -4450,6 +4469,29 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 for (uint32_t d = 0; d < ng_got; d++) {
                     actual_dn++;
                     if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
+                }
+                /* Harmony v5.0 (DSpine PR #21): Zero-dependency suffix copy-draft bypass (4..15 tok)
+                 * when SAM/suffix-tree did not propose a continuation (0 ms neural draft overhead!).
+                 * Respects SM8850 anti-preemption guard: never discards an already-prefetched DF2
+                 * draft, requires >= Q4_SAM_SKIP_DF2_MIN_LEN exact suffix match when bypassing DF2,
+                 * honors sam_ev_gate EV preemption, and respects ng_cap / stop-token clamping. */
+                if (actual_dn == 0u && greedy && cur_mode == Q4_SPEC_DFLASH2 &&
+                    !(pf_df2_valid && pf_df2_anchor == cur_tok && pf_df2_pos == pos) &&
+                    hist_len >= (size_t)Q4_SAM_SKIP_DF2_MIN_LEN && ng_cap > 0u) {
+                    uint32_t cp_cap = (ng_cap < Q4_V50_COPY_DRAFT_MAX_TOKENS)
+                                    ? ng_cap : Q4_V50_COPY_DRAFT_MAX_TOKENS;
+                    uint32_t cp_ml  = 0u;
+                    uint32_t cp_n   = q4_v50_copy_draft_propose(hist, (uint32_t)hist_len,
+                                                                Q4_SAM_SKIP_DF2_MIN_LEN,
+                                                                cp_cap, drafts, &cp_ml, NULL);
+                    if (cp_n > 0u && sam_ev_gate.n_df2 >= 2u &&
+                        !q4_sam_ev_gate_should_preempt(&sam_ev_gate, cp_ml, cp_n, NULL, NULL)) {
+                        cp_n = 0u;
+                    }
+                    for (uint32_t d = 0u; d < cp_n; d++) {
+                        actual_dn++;
+                        if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
+                    }
                 }
                 if (actual_dn > 0u) {
                     used_ngram       = true;

@@ -46,12 +46,16 @@ extern int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
 #include "q4_kv_snapshot.h"
 #include "kv_spill.h"
 #include "q4_kv_aead.h"
+#include "q4_hkv_v051.h"
 #include "q4_prefix_dual_anchor.h"
 #include "q4_cdsp_health_guard.h"
 #include "q4_moe_dp_sched.h"
+#include "q4_fitq207_loader.h"
+#include "q4_v50_prefetch_dflash.h"
 
 static _Atomic uint64_t g_fitq_rot_in_rejects    = 0ULL;
 static _Atomic uint64_t g_dmabuf_sync_fallbacks  = 0ULL;
+static _Atomic uint32_t g_cdsp_scudo_open_fails __attribute__((unused)) = 0u;
 
 #include <ctype.h>
 #include <dirent.h>
@@ -461,6 +465,9 @@ const char *q4_qtype_name(uint16_t qt) {
         case Q4_QT_HVX_FITQ2_FQ5P5:     return "HVX_FITQ2_FQ5P5";
         case Q4_QT_HVX_FITQ2_FQ6:       return "HVX_FITQ2_FQ6";
         case Q4_QT_HVX_FITQ2_PLAIN8:    return "HVX_FITQ2_PLAIN8";
+        case Q4_QT_EXACT_BF_FP8_E4M3:   return "EXACT_BF_FP8_E4M3";
+        case Q4_QT_EXACT_BF_FP8_E5M2:   return "EXACT_BF_FP8_E5M2";
+        case Q4_QT_EXACT_BF_FP4_E2M1:   return "EXACT_BF_FP4_E2M1";
         default:                       return "UNKNOWN";
     }
 }
@@ -477,6 +484,7 @@ const char *q4_layout_name(uint8_t layout) {
         case Q4_LAYOUT_HVX_FITQ32:    return "HVX_FITQ32";
         case Q4_LAYOUT_HVX_P12:       return "HVX_P12";
         case Q4_LAYOUT_HVX_FITQ2_32:  return "HVX_FITQ2_32";
+        case Q4_LAYOUT_EXACT_BLOCK_FLOAT: return "EXACT_BLOCK_FLOAT";
         default:                      return "UNKNOWN";
     }
 }
@@ -558,6 +566,42 @@ bool q4_kv_fmt_from_str(const char *s, uint32_t *out_fmt) {
     if (strcasecmp(s, "bf16") == 0)                              { *out_fmt = Q4_KV_FMT_BF16; return true; }
     if (strcasecmp(s, "k8v4") == 0)                              { *out_fmt = Q4_KV_FMT_K8V4_G64; return true; }
     return false;
+}
+
+/* Harmony v5.0 (IRIDIS Adreno F16 KV guard): prevents Adreno FP16 KV "HHHH..." loop
+ * by auto-promoting FP16 KV to K8V4_G64 (when calibrated v_center exists) or INT8_SYM. */
+uint32_t q4_adreno_guard_kv_format(uint32_t requested_kv_fmt,
+                                   bool is_adreno_gpu,
+                                   bool has_kv_v_center,
+                                   bool *out_downgraded) {
+    if (out_downgraded) *out_downgraded = false;
+    if (is_adreno_gpu && requested_kv_fmt == Q4_KV_FMT_FP16) {
+        if (out_downgraded) *out_downgraded = true;
+        return has_kv_v_center ? Q4_KV_FMT_K8V4_G64 : Q4_KV_FMT_INT8_SYM;
+    }
+    return requested_kv_fmt;
+}
+
+uint8_t q4_parse_hkv_prefill_mode_env(const char *env_val) {
+    if (!env_val || !env_val[0]) return (uint8_t)Q4_HKV_PREFILL_MODE_AUTO;
+    if (strcasecmp(env_val, "layerwise") == 0 || strcasecmp(env_val, "zra") == 0 ||
+        strcmp(env_val, "1") == 0) {
+        return (uint8_t)Q4_HKV_PREFILL_MODE_LAYERWISE;
+    }
+    if (strcasecmp(env_val, "streaming") == 0 || strcasecmp(env_val, "stream") == 0 ||
+        strcmp(env_val, "2") == 0 || strcmp(env_val, "0") == 0 || strcasecmp(env_val, "off") == 0) {
+        return (uint8_t)Q4_HKV_PREFILL_MODE_STREAMING;
+    }
+    return (uint8_t)Q4_HKV_PREFILL_MODE_AUTO;
+}
+
+const char *q4_hkv_prefill_mode_to_str(uint8_t mode) {
+    switch (mode) {
+        case Q4_HKV_PREFILL_MODE_LAYERWISE: return "layerwise";
+        case Q4_HKV_PREFILL_MODE_STREAMING: return "streaming";
+        case Q4_HKV_PREFILL_MODE_AUTO:
+        default:                            return "auto";
+    }
 }
 
 /* ---- /proc & /sys telemetry ---- */
@@ -2071,6 +2115,10 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->flashkv_hkv_allow_ri16_explicit  = false;
     cfg->flashkv_hkv_stagger              = true;
     cfg->flashkv_hkv_stagger_explicit     = false;
+    cfg->v50_rba_enable                   = true;
+    cfg->v50_rba_enable_explicit          = false;
+    cfg->v50_browsa_enable                = true;
+    cfg->v50_browsa_enable_explicit       = false;
     cfg->kv_aead_box                      = NULL;
     cfg->flashkv_idx_spill                = false;
     cfg->flashkv_idx_spill_explicit       = false;
@@ -8465,6 +8513,10 @@ struct q4_engine {
     pthread_mutex_t          flashkv_mu;
     bool                     flashkv_mu_init;
     q4_flashadapter_kv_t    *flashkv;
+    q4_hkv_fdpool_t         *hkv_fdpool;         /* Harmony v5.0 [M2]: bounded 256-FD _L4FDPool */
+    q4_hkv_layerwise_prefill_t *hkv_layerwise;   /* Harmony v5.0 [M2]: single-layer prefill L4 spill */
+    q4_hkv_zra_prefill_t    *hkv_zra;            /* Harmony v5.0 [M2]: HKV #47 zero-read-amp prefill */
+    q4_v50_prefetch_mode_t   v50_prefetch_mode;  /* Harmony v5.0: HARMONY_V5_PREFETCH_MODE */
     q4_sivf_index_t         *sivf;
     float                   *sivf_acc_k;          /* Lazy [n_qsa * n_kv_heads * head_dim] iff sivf != NULL */
     uint32_t                *sivf_acc_cnt;        /* Lazy [n_qsa] iff sivf != NULL */
@@ -8566,22 +8618,26 @@ static uint64_t fb_wall_ms_now(void) {
 static void fb_detect_and_apply_dmabuf_oem_policy(double sys_mem_total_mb,
                                                   q4_dmabuf_oem_policy_t *out_pol) {
     const char *brand = NULL;
-    const char *mfr   = NULL;
-    const char *hos   = NULL;
-    const char *miui  = NULL;
+    const char *mfr     = NULL;
+    const char *hos     = NULL;
+    const char *miui    = NULL;
+    const char *magicos = NULL;
 #if defined(__ANDROID__)
     char b_buf[PROP_VALUE_MAX];
     char m_buf[PROP_VALUE_MAX];
     char h_buf[PROP_VALUE_MAX];
     char u_buf[PROP_VALUE_MAX];
+    char g_buf[PROP_VALUE_MAX];
     memset(b_buf, 0, sizeof(b_buf));
     memset(m_buf, 0, sizeof(m_buf));
     memset(h_buf, 0, sizeof(h_buf));
     memset(u_buf, 0, sizeof(u_buf));
-    if (__system_property_get("ro.product.brand", b_buf) > 0)        brand = b_buf;
-    if (__system_property_get("ro.product.manufacturer", m_buf) > 0) mfr   = m_buf;
-    if (__system_property_get("ro.mi.os.version.name", h_buf) > 0)   hos   = h_buf;
-    if (__system_property_get("ro.miui.ui.version.name", u_buf) > 0) miui  = u_buf;
+    memset(g_buf, 0, sizeof(g_buf));
+    if (__system_property_get("ro.product.brand", b_buf) > 0)        brand   = b_buf;
+    if (__system_property_get("ro.product.manufacturer", m_buf) > 0) mfr     = m_buf;
+    if (__system_property_get("ro.mi.os.version.name", h_buf) > 0)   hos     = h_buf;
+    if (__system_property_get("ro.miui.ui.version.name", u_buf) > 0) miui    = u_buf;
+    if (__system_property_get("ro.build.version.magic", g_buf) > 0)  magicos = g_buf;
 #endif
     uint64_t def_cap = 8ULL * 1024ULL * 1024ULL * 1024ULL;
     if (sys_mem_total_mb >= 14000.0) {
@@ -8599,7 +8655,7 @@ static void fb_detect_and_apply_dmabuf_oem_policy(double sys_mem_total_mb,
         }
     }
     q4_dmabuf_oem_policy_t pol;
-    q4_dmabuf_detect_oem_policy(brand, mfr, hos, miui, def_cap, ovr_cap, &pol);
+    q4_dmabuf_detect_oem_policy_ex(brand, mfr, hos, miui, magicos, def_cap, ovr_cap, &pol);
     q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
     if (arb) (void)q4_dmabuf_arbiter_set_policy(arb, &pol);
     if (out_pol) *out_pol = pol;
@@ -8923,6 +8979,21 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
                         eng->rm_has_perm_sha256 = true;
                     }
                 }
+                /* Harmony v5.0 (FORMAT.md v2.0.7): Fail-closed validation of meta.required_features
+                 * and meta.source_files (#98 config.json hash separation + §1.3.1 exact_block_float). */
+                if (strstr(jbuf, "\"required_features\"") != NULL ||
+                    strstr(jbuf, "\"source_files\"") != NULL) {
+                    q4_fitq207_meta_info_t minfo;
+                    char merr[256];
+                    if (q4_fitq207_validate_meta_json(jbuf, jlen, NULL, NULL,
+                                                      &minfo, merr, sizeof(merr)) != Q4_FITQ207_OK) {
+                        free(jbuf);
+                        (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+                        fclose(f);
+                        fprintf(stderr, "[q4-npu] ERROR: FORMAT.md v2.0.7 manifest rejected: %s\n", merr);
+                        return -1;
+                    }
+                }
             }
             free(jbuf);
         }
@@ -9019,6 +9090,25 @@ static int load_dflash2_header(q4_engine_t *eng, const char *path) {
     }
     (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
+    if (ok) {
+        /* Harmony v5.0 (Track 5.0-1C): Fail-closed DFlash-2 contract validation on load:
+         *   - dflash#160: reject Q4_DF_FLAG_UNSAFE_W4A16_ACT
+         *   - RadixArk Disc #15: enforce hc_mix (Q4_DF_TAP_BLOCK_INPUT) unless legacy opted-in
+         *   - dflash#156: strictly ascending explicit target_layer_ids
+         *   - colibri#3706: >= 2K sliding window */
+        const uint32_t model_l = (eng->has_rm && eng->rm_hdr.n_layers > 0u)
+                               ? eng->rm_hdr.n_layers : Q4_TRUNK_LAYERS;
+        const char *env_leg = getenv("HARMONY_DF2_ALLOW_LEGACY_TAP");
+        const bool allow_leg = (env_leg && strcmp(env_leg, "1") == 0);
+        char df_err[192];
+        if (q4_v50_validate_dflash2_contract(&eng->df_hdr, model_l, NULL, 0u,
+                                             allow_leg, df_err, sizeof(df_err)) != 0) {
+            fprintf(stderr, "[q4-npu] ERROR: DFlash-2 contract rejected '%s': %s\n", path, df_err);
+            free(eng->df_tensors);
+            eng->df_tensors = NULL;
+            ok = false;
+        }
+    }
     if (ok) eng->has_df = true;
     return ok ? 0 : -1;
 }
@@ -10339,24 +10429,40 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         }
     }
 
+    /* Harmony v5.0 (Mobiinfer #351/#465): Stop retrying libcdsprpc.so BEFORE the 3rd attempt
+     * to avoid Android 17 Scudo heap-corruption abort inside Qualcomm FastRPC open! */
+    const uint32_t scudo_fails = atomic_load_explicit(&g_cdsp_scudo_open_fails, memory_order_acquire);
+    if (!q4_cdsp_scudo_allow_retry(scudo_fails)) {
+        fb_set_open_error("CDSP FastRPC Scudo guard: blocked open retry #%u (Mobiinfer#351/#465)",
+                          (unsigned)(scudo_fails + 1u));
+        fprintf(stderr, "[q4-npu] WARN: Mobiinfer#351/#465 Scudo guard active (fails=%u) — CPU fallback\n",
+                (unsigned)scudo_fails);
+        return -1;
+    }
+
     bool used_alt_uri = false;
     const char *sel_skel = NULL;
     const char *uri = select_dsp_open_uri(probed_arch, probed_hvx, &used_alt_uri, &sel_skel);
     rc = q4_dsp_open(uri, &eng->dsp_h);
     if (rc != 0 && used_alt_uri) {
-        if (eng->cfg.verbose) {
-            fprintf(stderr, "[q4-npu] %s open rc=0x%x; retrying default libq4_dsp_skel.so\n",
-                    sel_skel ? sel_skel : "alt skel", (unsigned)rc);
+        const uint32_t after_first = atomic_fetch_add_explicit(&g_cdsp_scudo_open_fails, 1u, memory_order_acq_rel) + 1u;
+        if (q4_cdsp_scudo_allow_retry(after_first)) {
+            if (eng->cfg.verbose) {
+                fprintf(stderr, "[q4-npu] %s open rc=0x%x; retrying default libq4_dsp_skel.so\n",
+                        sel_skel ? sel_skel : "alt skel", (unsigned)rc);
+            }
+            rc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &eng->dsp_h);
         }
-        rc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &eng->dsp_h);
     }
     if (rc != 0) {
+        atomic_fetch_add_explicit(&g_cdsp_scudo_open_fails, 1u, memory_order_acq_rel);
         if (eng->cdsp_sentinel_active && eng->cdsp_sentinel_path[0]) {
             (void)q4_cdsp_sentinel_end_probe_err(eng->cdsp_sentinel_path, sentinel_fp, fb_wall_ms_now());
         }
         if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] q4_dsp_open rc=0x%x\n", rc);
         return -1;
     }
+    atomic_store_explicit(&g_cdsp_scudo_open_fails, 0u, memory_order_release);
     if (eng->cdsp_sentinel_active && eng->cdsp_sentinel_path[0]) {
         (void)q4_cdsp_sentinel_end_probe_ok(eng->cdsp_sentinel_path, sentinel_fp, fb_wall_ms_now());
     }
@@ -12984,6 +13090,11 @@ static int eng_flashkv_activate_locked(q4_engine_t *eng) {
     fac.idx_ram_cap_blks_per_layer = eng->cfg.flashkv_idx_ram_cap_blks;
     fac.idx_spill_path         = eng->cfg.flashkv_idx_spill_path;
     fac.persistent_archive     = eng->cfg.flashkv_persistent_archive;
+    fac.enable_rba             = eng->cfg.v50_rba_enable;
+    fac.enable_browsa          = eng->cfg.v50_browsa_enable;
+    fac.rba_sacred_quran_lock  = q4_engine_get_strict_quran_mode(eng);
+    fac.rba_sigma_bonus        = Q4_FA_RBA_DEFAULT_SIGMA;
+    fac.rba_min_ctx_tokens     = Q4_FA_RBA_MIN_CTX_TOKENS;
 
     q4_flashadapter_kv_t *fa = q4_fa_create(&fac);
     if (!fa) return -1;
@@ -13063,6 +13174,29 @@ static int eng_flashkv_activate_locked(q4_engine_t *eng) {
     eng->sivf_n_kv_heads      = sivf_heads;
     eng->sivf_head_dim        = sivf_hdim;
     eng->sivf_nprobe_eff      = sivf_np;
+    /* Harmony v5.0 [M2] + HKV #47: Wire bounded 256-FD _L4FDPool & layerwise/ZRA L4 prefill! */
+    if (!eng->hkv_fdpool) {
+        q4_hkv_fdpool_config_t fpc;
+        q4_hkv_fdpool_config_default(&fpc);
+        fpc.max_open_fds = Q4_HKV_FDPOOL_DEFAULT_MAX_FDS; /* Clamped strictly <= 256 FDs */
+        eng->hkv_fdpool = q4_hkv_fdpool_create(&fpc);
+    }
+    if (!eng->hkv_layerwise &&
+        eng->cfg.flashkv_hkv_prefill_mode != (uint8_t)Q4_HKV_PREFILL_MODE_STREAMING) {
+        eng->hkv_layerwise = q4_hkv_layerwise_prefill_create(n_qsa, 1ULL, fa, NULL, NULL, NULL);
+    }
+    if (!eng->hkv_zra &&
+        eng->cfg.flashkv_hkv_prefill_mode != (uint8_t)Q4_HKV_PREFILL_MODE_STREAMING) {
+        q4_hkv_zra_config_t zc;
+        q4_hkv_zra_config_default(&zc);
+        zc.mode         = (q4_hkv_prefill_mode_t)eng->cfg.flashkv_hkv_prefill_mode;
+        zc.n_qsa_layers = n_qsa;
+        zc.prefill_tokens = (max_ctx <= 32768u) ? max_ctx : 32768u;
+        if (eng->sys_mem_total_mb > 0.0) {
+            zc.ram_budget_bytes = (uint64_t)(eng->sys_mem_total_mb * 1024.0 * 1024.0 * 0.10);
+        }
+        eng->hkv_zra = q4_hkv_zra_prefill_create(&zc, NULL, eng->hkv_fdpool, NULL, NULL, NULL);
+    }
     atomic_fetch_add_explicit(&eng->flashkv_lazy_activations, 1ULL, memory_order_relaxed);
 
     if (eng->kv_spill) {
@@ -13235,6 +13369,24 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         if (env_st) {
             local.flashkv_hkv_stagger = fb_parse_bool_str(env_st, true);
         }
+    }
+    if (!local.flashkv_hkv_prefill_mode_explicit) {
+        const char *env_pm = fb_env_first("Q4_HKV_PREFILL_MODE", "HARMONY_HKV_PREFILL_MODE");
+        if (env_pm && env_pm[0]) {
+            local.flashkv_hkv_prefill_mode = q4_parse_hkv_prefill_mode_env(env_pm);
+        }
+    }
+    if (!local.v50_prefetch_mode_explicit) {
+        const char *env_v5pf = getenv("HARMONY_V5_PREFETCH_MODE");
+        local.v50_prefetch_mode = (uint8_t)q4_v50_parse_prefetch_mode(env_v5pf);
+    }
+    if (!local.v50_rba_enable_explicit) {
+        const char *env_rba = getenv("HARMONY_V5_RBA_ENABLE");
+        local.v50_rba_enable = q4_fa_parse_rba_enable_env(env_rba);
+    }
+    if (!local.v50_browsa_enable_explicit) {
+        const char *env_br = getenv("HARMONY_V5_BROWSA_ENABLE");
+        local.v50_browsa_enable = q4_fa_parse_browsa_enable_env(env_br);
     }
     if (!local.flashkv_hkv_refresh_explicit) {
         const char *env_r = fb_env_first("Q4_HKV_REFRESH_INTERVAL", "Q4_FLASHKV_HKV_REFRESH");
@@ -13641,7 +13793,13 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (local.engram_path && local.engram_path[0]) {
         eng->engram = q4_engram_open(local.engram_path, local.engram_threads);
         if (!eng->engram) {
-            fprintf(stderr, "[q4-npu] WARN: failed to open Q4EN/Q4E2 Engram '%s'\n", local.engram_path);
+            /* Harmony v5.0 (Edge0 #334): Fail closed when explicit PLE/Engram artifact fails to load! */
+            fb_set_open_error("Edge0 #334 fail-closed: failed to open explicit Q4EN/Q4E2 PLE/Engram '%s'",
+                              local.engram_path);
+            fprintf(stderr, "[q4-npu] ERROR: failed to open explicit Q4EN/Q4E2 PLE/Engram '%s' (fail-closed)\n",
+                    local.engram_path);
+            q4_engine_close(eng);
+            return NULL;
         } else if (local.engram_cache_mb > 0) {
             if (q4_engram_set_cache_mb(eng->engram, local.engram_cache_mb) != 0 && local.verbose) {
                 fprintf(stderr, "[q4-npu] WARN: failed to allocate %u MiB Engram LRU cache\n",
@@ -13709,11 +13867,32 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (local.kv_resident_toks == 0) local.kv_resident_toks = 16384u;
     if (local.max_context == 0) local.max_context = Q4_DEFAULT_MAX_CTX;
     if (local.max_context > Q4_MAX_CONTEXT_TOKS) local.max_context = Q4_MAX_CONTEXT_TOKS;
-    /* Intelligence-first auto KV (#42/#57): use K8V4_G64 when calibrated 20 KiB kv_v_center
-     * is present, else INT8_SYM (cos=0.9999967 vs 0.9940281 uncentered K8V4)! */
+    /* Intelligence-first auto KV (#42/#57) + Harmony v5.0 (IRIDIS Adreno F16 KV guard):
+     * Never run FP16 KV on Qualcomm Adreno GPUs ("HHHH..." loop) unless explicitly overridden. */
     if (!local.kv_format_explicit && eng->has_rm) {
         local.kv_format = eng->hw.has_kv_v_center ? Q4_KV_FMT_K8V4_G64 : Q4_KV_FMT_INT8_SYM;
     }
+    {
+        const char *allow_f16 = getenv("HARMONY_ALLOW_UNSAFE_ADRENO_F16_KV");
+        const bool is_adreno_platform =
+#if defined(__ANDROID__)
+            true;
+#else
+            false;
+#endif
+        if (!(allow_f16 && strcmp(allow_f16, "1") == 0)) {
+            bool f16_guarded = false;
+            local.kv_format = q4_adreno_guard_kv_format(local.kv_format,
+                                                        is_adreno_platform,
+                                                        eng->hw.has_kv_v_center,
+                                                        &f16_guarded);
+            if (f16_guarded && local.verbose) {
+                fprintf(stderr, "[q4-npu] WARN: IRIDIS Adreno F16 KV guard promoted fp16 -> %s\n",
+                        q4_kv_fmt_to_str(local.kv_format));
+            }
+        }
+    }
+    eng->v50_prefetch_mode = (q4_v50_prefetch_mode_t)local.v50_prefetch_mode;
     /* #245/#294/V7: auto-select --tier2-mode dma40 on TRELLIS32 / FITQ32 / FITQ2_32 packs unless explicit */
     if (!local.tier2_mode_explicit && eng->has_rm) {
         bool has_fitq2 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_FITQ2_32 ||
@@ -15808,8 +15987,15 @@ int q4_engine_check_memory_pressure(q4_engine_t *eng, q4_elastic_result_t *out) 
         return 0;
     }
 
-    const q4_mem_pressure_level_t lvl = q4_mem_pressure_eval(
+    q4_mem_pressure_level_t lvl = q4_mem_pressure_eval(
         &eng->pressure_guard, si.mem_avail_mb, si.swap_total_mb, si.swap_free_mb);
+    /* Harmony v5.0 (IRIDIS 60% MemTotal LMK cutoff): proactively trigger shrink before lmkd kills! */
+    if (lvl < Q4_MEM_PRESSURE_LOW && si.mem_total_mb > 0.0 && si.vm_rss_mb > 0.0) {
+        const uint64_t rss_b = (uint64_t)(si.vm_rss_mb * 1024.0 * 1024.0);
+        if (q4_lmk_exceeds_60pct(rss_b, si.mem_total_mb)) {
+            lvl = Q4_MEM_PRESSURE_LOW;
+        }
+    }
     eng->pressure_guard.last_level = lvl;
 
     if (lvl >= Q4_MEM_PRESSURE_LOW) {
@@ -16392,6 +16578,12 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     if (eng->kv_spill) {
         q4_kv_attach_flashadapter_hooks(eng->kv_spill, NULL);
     }
+    q4_hkv_zra_prefill_destroy(eng->hkv_zra);
+    eng->hkv_zra = NULL;
+    q4_hkv_layerwise_prefill_destroy(eng->hkv_layerwise);
+    eng->hkv_layerwise = NULL;
+    q4_hkv_fdpool_destroy(eng->hkv_fdpool);
+    eng->hkv_fdpool = NULL;
     q4_fa_destroy(eng->flashkv);
     eng->flashkv = NULL;
     if (eng->kv_aead_box) {
@@ -16973,6 +17165,47 @@ struct q4_sivf_index *q4_engine_sivf(q4_engine_t *eng) {
     q4_sivf_index_t *sv = eng->sivf;
     pthread_mutex_unlock(&eng->flashkv_mu);
     return sv;
+}
+
+bool q4_engine_hkv_layerwise_prefill_active(const q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return false;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->flashkv_mu);
+    bool act = (m->hkv_layerwise != NULL || m->hkv_zra != NULL);
+    pthread_mutex_unlock(&m->flashkv_mu);
+    return act;
+}
+
+int q4_engine_hkv_prefill_layer(q4_engine_t *eng,
+                                uint32_t qsa_slot,
+                                uint32_t start_pos,
+                                const float *k_post_rope_nx512,
+                                const float *v_nx512,
+                                const float *idx_k_nx128_opt,
+                                uint32_t n_tokens,
+                                bool finish_layer) {
+    if (!eng || !k_post_rope_nx512 || !v_nx512) return Q4_HKV_ERR_INVALID_ARG;
+    if (q4_engine_flashkv_ensure_active(eng) != 0) return Q4_HKV_ERR_OOM;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_hkv_layerwise_prefill_t *lw = eng->hkv_layerwise;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    if (!lw) return Q4_HKV_ERR_STATE;
+
+    int rc = Q4_HKV_OK;
+    if (start_pos == 0u) {
+        rc = q4_hkv_layerwise_begin_layer(lw, qsa_slot);
+        if (rc != Q4_HKV_OK) return rc;
+    }
+    if (n_tokens > 0u) {
+        rc = q4_hkv_layerwise_ingest(lw, start_pos, k_post_rope_nx512, v_nx512,
+                                     idx_k_nx128_opt, n_tokens);
+        if (rc != Q4_HKV_OK) return rc;
+    }
+    if (finish_layer) {
+        rc = q4_hkv_layerwise_finish_layer(lw);
+    }
+    return rc;
 }
 
 int q4_engine_flashkv_ingest_token(q4_engine_t *eng,
@@ -28785,6 +29018,13 @@ double q4_engine_sys_mem_total_mb(const q4_engine_t *eng) {
 void q4_engine_set_strict_quran_mode(q4_engine_t *eng, bool strict) {
     if (!eng) return;
     atomic_store_explicit(&eng->strict_quran_mode, strict, memory_order_release);
+    if (eng->flashkv) {
+        q4_fa_set_rba_browsa_policy(eng->flashkv,
+                                    eng->cfg.v50_rba_enable,
+                                    eng->cfg.v50_browsa_enable,
+                                    strict,
+                                    Q4_FA_RBA_DEFAULT_SIGMA);
+    }
 }
 
 bool q4_engine_get_strict_quran_mode(const q4_engine_t *eng) {

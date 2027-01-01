@@ -116,6 +116,7 @@ typedef struct ec_d05_stg_slot {
 
     _Atomic uint64_t state_gen;    /* Packed ((uint64_t)gen << 32) | EC_STG_* (ABA-proof CAS!) */
     _Atomic uint8_t  expire_flag;  /* 1 => worker releases to FREE under ec->mu after pread */
+    _Atomic uint32_t held_pins;    /* Harmony v5.0 (Edge0 #238): active ring-slot hold refcount */
     uint32_t         expert_key;   /* layer*E + eid, or EC_INVALID_KEY */
     uint32_t         layer_id;
     uint32_t         read_bytes;
@@ -185,6 +186,9 @@ typedef struct ec_t2_slot {
     uint32_t expert_key;
     uint32_t freq;
     double   decay_score;      /* #281: O(1) multiplicative decayed frequency (H=8 passes) */
+    double   crf_score;        /* Harmony v5.0 (llama.cpp #35306): Decayed-CRF Tier-2 score */
+    uint64_t crf_last_step;    /* Last global Tier-2 CRF access step */
+    _Atomic uint32_t held_pins;/* Harmony v5.0 (Edge0 #238): active consumer hold pin */
     uint32_t prev;
     uint32_t next;
 } ec_t2_slot_t;
@@ -403,6 +407,7 @@ struct q4_expert_cache {
     /* Path 3 (#62/#64): in-place Oryon CPU 6T [2..7] NEON Tier-2 offload */
     q4_tier2_mode_t         t2_mode;
     uint32_t                dma40_evict_rr; /* #951: proportional T1+T2 tie-break RR on dma40 */
+    uint64_t                t2_crf_step;    /* Harmony v5.0 (llama.cpp #35306): monotonic T2 CRF clock */
     _Atomic bool            dmabuf_sync;
     _Atomic bool            t2_gpu_iocoherent; /* Wave-10D (#578): skip 512 MiB kgsl DMA_BUF_IOCTL_SYNC lock */
     _Atomic bool            canary_iocoherent; /* v4.1: startup 128B IOCOHERENT DMA-BUF canary -> auto no_dmabuf_sync */
@@ -3868,11 +3873,32 @@ static void ec_cecar_admit_t1_locked(q4_expert_cache_t *ec, ec_class_t *cl,
     t1l_push_front(ec->t1_slots, &cl->prob, sid);
 }
 
+static inline void ec_t2_crf_touch_locked(q4_expert_cache_t *ec, ec_t2_slot_t *ts) {
+    ec->t2_crf_step++;
+    if (ts->crf_last_step == 0ULL) {
+        ts->crf_score = 1.0;
+    } else {
+        uint64_t dt = (ec->t2_crf_step > ts->crf_last_step)
+                    ? (ec->t2_crf_step - ts->crf_last_step) : 0ULL;
+        double decay = (dt == 0ULL) ? 1.0 : exp2(-(double)dt * (1.0 / 64.0));
+        ts->crf_score = ts->crf_score * decay + 1.0;
+    }
+    ts->crf_last_step = ec->t2_crf_step;
+}
+
+static inline double ec_t2_crf_eval_locked(const q4_expert_cache_t *ec, const ec_t2_slot_t *ts) {
+    if (!ts || ts->crf_last_step == 0ULL || ts->crf_score <= 0.0) return 0.0;
+    uint64_t dt = (ec->t2_crf_step > ts->crf_last_step)
+                ? (ec->t2_crf_step - ts->crf_last_step) : 0ULL;
+    return ts->crf_score * ((dt == 0ULL) ? 1.0 : exp2(-(double)dt * (1.0 / 64.0)));
+}
+
 static void ec_cecar_admit_t2_locked(q4_expert_cache_t *ec, ec_class_t *tcl,
                                      uint32_t tid, uint32_t key, bool cold_prefill,
                                      bool is_prefetch) {
     ec_t2_slot_t *ts = &ec->t2_slots[tid];
     ts->cecar_saved = 0u;
+    ec_t2_crf_touch_locked(ec, ts);
     /* MobiInfer #582: Speculative prefetches always admit at cold PROB tail (never MRU
      * head or PROT) so unconsumed prefetches evict before live demand-confirmed experts. */
     if (is_prefetch) {
@@ -4057,13 +4083,16 @@ static uint32_t pick_t2_victim(q4_expert_cache_t *ec, uint32_t req_cls) {
         uint32_t tail_seen[16];
         int scanned = 0;
         for (uint32_t cur = cl->prob.tail; cur != EC_INVALID_SLOT && scanned < 16; cur = ec->t2_slots[cur].prev) {
-            if (!t2_slot_busy_dsp(ec, cur)) {
+            if (!t2_slot_busy_dsp(ec, cur) &&
+                atomic_load_explicit(&ec->t2_slots[cur].held_pins, memory_order_acquire) == 0u) {
                 if (first_lru == EC_INVALID_SLOT) first_lru = cur;
                 tail_seen[scanned] = cur;
                 const ec_t2_slot_t *ts = &ec->t2_slots[cur];
                 double sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
                                                            ts->decay_score, ts->cold_admit,
                                                            ts->prefetched, scanned);
+                /* Harmony v5.0 (llama.cpp #35306): blend Decayed-CRF Tier-2 retention score */
+                sc += ec_t2_crf_eval_locked(ec, ts);
                 uint32_t fr = ts->freq;
                 if (best_any == EC_INVALID_SLOT || sc < best_any_score || (sc == best_any_score && fr < best_any_freq)) {
                     best_any = cur; best_any_score = sc; best_any_freq = fr;
@@ -4127,12 +4156,14 @@ static uint32_t pick_t2_victim(q4_expert_cache_t *ec, uint32_t req_cls) {
         best_any    = EC_INVALID_SLOT; best_any_freq    = UINT32_MAX; best_any_score    = 0.0;
         scanned = 0;
         for (uint32_t cur = cl->prot.tail; cur != EC_INVALID_SLOT && scanned < 16; cur = ec->t2_slots[cur].prev) {
-            if (!t2_slot_busy_dsp(ec, cur)) {
+            if (!t2_slot_busy_dsp(ec, cur) &&
+                atomic_load_explicit(&ec->t2_slots[cur].held_pins, memory_order_acquire) == 0u) {
                 if (first_lru == EC_INVALID_SLOT) first_lru = cur;
                 const ec_t2_slot_t *ts = &ec->t2_slots[cur];
                 double sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
                                                            ts->decay_score, ts->cold_admit,
                                                            ts->prefetched, scanned);
+                sc += ec_t2_crf_eval_locked(ec, ts);
                 uint32_t fr = ts->freq;
                 if (best_any == EC_INVALID_SLOT || sc < best_any_score || (sc == best_any_score && fr < best_any_freq)) {
                     best_any = cur; best_any_score = sc; best_any_freq = fr;
@@ -10029,6 +10060,7 @@ uint32_t q4_ecache_attach_d05_staging(q4_expert_cache_t *ec,
         s->synced_ok    = 0u;
         atomic_init(&s->state_gen, ec_stg_pack(1u, EC_STG_FREE));
         atomic_init(&s->expire_flag, 0u);
+        atomic_init(&s->held_pins, 0u);
     }
     /* P0-1: If D0.5 staging was tail-carved from an attached T2 DMA-BUF chunk (same fd),
      * extend that chunk's backing_size_bytes to cover the full [dsp_addr, stg_end) VA span
@@ -10101,6 +10133,8 @@ uint32_t q4_ecache_d05_enqueue(q4_expert_cache_t *ec,
             uint32_t sst = ec_stg_state(sg);
             if (sst == EC_STG_FREE || s->expert_key == EC_INVALID_KEY) continue;
             if (s->layer_id == target_layer) continue;
+            /* Harmony v5.0 (Edge0 #238): Never cancel or recycle a held staging ring slot! */
+            if (atomic_load_explicit(&s->held_pins, memory_order_acquire) > 0u) continue;
             if (sst == EC_STG_PENDING) {
                 uint64_t exp = sg;
                 if (atomic_compare_exchange_strong_explicit(

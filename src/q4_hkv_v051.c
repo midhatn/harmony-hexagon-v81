@@ -3094,10 +3094,24 @@ void q4_hkv_fdpool_config_default(q4_hkv_fdpool_config_t *out_cfg) {
     out_cfg->enable_rlimit_clamp = true;
 }
 
+int q4_hkv_validate_xq_policy(uint32_t page_bytes,
+                              uint64_t scratch_bytes,
+                              uint32_t sbox_width_blks,
+                              bool require_certified_xq) {
+    if (page_bytes != Q4_FA_PAGE_BYTES) return Q4_HKV_ERR_INVALID_ARG;
+    if (scratch_bytes > Q4_HKV_XQ_CERTIFIED_SCRATCH_BYTES) return Q4_HKV_ERR_BUDGET;
+    if (sbox_width_blks == 0u) return Q4_HKV_ERR_INVALID_ARG;
+    if (require_certified_xq && sbox_width_blks > Q4_HKV_SBOX_CERTIFIED_MAX_WIDTH) {
+        /* HKV #24/#26/#49: SBOX-64 suffers up to 33% recall loss; cap <= 32 blks on certified .xq */
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    return Q4_HKV_OK;
+}
+
 static uint32_t fdpool_resolve_cap(uint32_t requested, bool enable_rlimit_clamp) {
     uint32_t cap = (requested == 0u) ? Q4_HKV_FDPOOL_DEFAULT_MAX_FDS : requested;
     if (cap < Q4_HKV_FDPOOL_MIN_FDS) cap = Q4_HKV_FDPOOL_MIN_FDS;
-    if (cap > Q4_HKV_FDPOOL_MAX_FDS) cap = Q4_HKV_FDPOOL_MAX_FDS;
+    if (cap > Q4_HKV_FDPOOL_MAX_FDS) cap = Q4_HKV_FDPOOL_MAX_FDS; /* Hard 256-FD EMFILE cap */
 
     if (enable_rlimit_clamp) {
         struct rlimit rl;
@@ -3980,31 +3994,36 @@ int q4_hkv_zra_append_qchunk(q4_hkv_zra_prefill_t *ctx,
     return Q4_HKV_OK;
 }
 
-int q4_hkv_zra_attend_qchunk_gqa(q4_hkv_zra_prefill_t *ctx,
-                                 uint32_t q_start_pos,
-                                 const float *q_post_rope_nx16x256,
-                                 uint32_t n_q_tokens,
-                                 float attn_scale,
-                                 float *out_ctx_nx16x256) {
+int q4_hkv_zra_attend_qchunk_gqa_ex(q4_hkv_zra_prefill_t *ctx,
+                                    uint32_t q_start_pos,
+                                    const float *q_post_rope_nxqhx256,
+                                    uint32_t n_q_tokens,
+                                    uint32_t q_heads,
+                                    uint32_t kv_heads,
+                                    float attn_scale,
+                                    float *out_ctx_nxqhx256) {
     if (!ctx || ctx->active_layer == UINT32_MAX || !ctx->k_buf || !ctx->v_buf) {
         return Q4_HKV_ERR_STATE;
     }
+    if (q_heads == 0u || kv_heads == 0u || kv_heads > Q4_FA_KV_HEADS ||
+        (q_heads % kv_heads) != 0u || (q_heads / kv_heads) > 16u) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
     if (n_q_tokens == 0u) return Q4_HKV_OK;
-    if (!q_post_rope_nx16x256 || !out_ctx_nx16x256) return Q4_HKV_ERR_INVALID_ARG;
+    if (!q_post_rope_nxqhx256 || !out_ctx_nxqhx256) return Q4_HKV_ERR_INVALID_ARG;
     if (hkv_f32_nonfinite(attn_scale) || attn_scale <= 0.0f) return Q4_HKV_ERR_INVALID_ARG;
     if ((uint64_t)q_start_pos + (uint64_t)n_q_tokens > (uint64_t)ctx->active_filled_tokens) {
         return Q4_HKV_ERR_INVALID_ARG;
     }
 
-    const uint32_t q_heads   = 16u;
-    const uint32_t q_per_kv  = 8u;
-    const size_t   q_stride  = (size_t)q_heads * (size_t)Q4_FA_HEAD_DIM;
+    const uint32_t q_per_kv = q_heads / kv_heads; /* Supports 8:1 and HKV #65 high-GQA 16:1 */
+    const size_t   q_stride = (size_t)q_heads * (size_t)Q4_FA_HEAD_DIM;
 
     /* Zero L4 reads: attend strictly over transient in-memory single-layer KV [0..pos] */
     for (uint32_t qi = 0u; qi < n_q_tokens; ++qi) {
         const uint32_t pos = q_start_pos + qi;
-        const float *q_tok = q_post_rope_nx16x256 + (size_t)qi * q_stride;
-        float       *o_tok = out_ctx_nx16x256 + (size_t)qi * q_stride;
+        const float *q_tok = q_post_rope_nxqhx256 + (size_t)qi * q_stride;
+        float       *o_tok = out_ctx_nxqhx256 + (size_t)qi * q_stride;
         if (hkv_buf_nonfinite(q_tok, (uint32_t)q_stride)) return Q4_HKV_ERR_NONFINITE;
 
         for (uint32_t qh = 0u; qh < q_heads; ++qh) {
@@ -4051,6 +4070,17 @@ int q4_hkv_zra_attend_qchunk_gqa(q4_hkv_zra_prefill_t *ctx,
 
     ctx->stats.q_chunks_attended++;
     return Q4_HKV_OK;
+}
+
+int q4_hkv_zra_attend_qchunk_gqa(q4_hkv_zra_prefill_t *ctx,
+                                 uint32_t q_start_pos,
+                                 const float *q_post_rope_nx16x256,
+                                 uint32_t n_q_tokens,
+                                 float attn_scale,
+                                 float *out_ctx_nx16x256) {
+    return q4_hkv_zra_attend_qchunk_gqa_ex(ctx, q_start_pos, q_post_rope_nx16x256,
+                                           n_q_tokens, 16u, Q4_FA_KV_HEADS,
+                                           attn_scale, out_ctx_nx16x256);
 }
 
 int q4_hkv_zra_archive_and_release_layer(q4_hkv_zra_prefill_t *ctx,

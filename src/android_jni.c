@@ -566,7 +566,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     }
     ecfg.ram_budget_mb     = (ramBudgetMb > 0) ? (uint32_t)ramBudgetMb : 0u;
     ecfg.lm_head_shortlist = (enableShortlist != 0);
-    ecfg.idle_power_ms     = 15000u;
+    /* Harmony v5.0 (llama.cpp #35557): 2s idle HAP_DCVS_V2_POWER_SAVER_MODE (was 15000 ms). */
+    ecfg.idle_power_ms     = 2000u;
     /* #85: Optional HARMONY_VERBOSE env enables engine diagnostic logging in JNI builds. */
     {
         const char *verb_env = getenv("HARMONY_VERBOSE");
@@ -685,6 +686,34 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.flashkv_hkv_allow_ri16_explicit = true;
     ecfg.flashkv_hkv_stagger             = v42_cfg.hkv_stagger;
     ecfg.flashkv_hkv_stagger_explicit    = true;
+    {
+        const char *pm_env = getenv("Q4_HKV_PREFILL_MODE");
+        if (pm_env && pm_env[0]) {
+            ecfg.flashkv_hkv_prefill_mode          = q4_parse_hkv_prefill_mode_env(pm_env);
+            ecfg.flashkv_hkv_prefill_mode_explicit = true;
+        }
+        const char *pf_env = getenv("HARMONY_V5_PREFETCH_MODE");
+        if (pf_env && pf_env[0]) {
+            ecfg.v50_prefetch_mode_explicit = true;
+            if (strcasecmp(pf_env, "off") == 0 || strcmp(pf_env, "0") == 0) {
+                ecfg.v50_prefetch_mode = 0u;
+            } else if (strcasecmp(pf_env, "b_bias") == 0 || strcasecmp(pf_env, "bias") == 0) {
+                ecfg.v50_prefetch_mode = 2u;
+            } else {
+                ecfg.v50_prefetch_mode = 1u;
+            }
+        }
+        const char *rba_env = getenv("HARMONY_V5_RBA_ENABLE");
+        if (rba_env && rba_env[0]) {
+            ecfg.v50_rba_enable          = q4_fa_parse_rba_enable_env(rba_env);
+            ecfg.v50_rba_enable_explicit = true;
+        }
+        const char *br_env = getenv("HARMONY_V5_BROWSA_ENABLE");
+        if (br_env && br_env[0]) {
+            ecfg.v50_browsa_enable          = q4_fa_parse_browsa_enable_env(br_env);
+            ecfg.v50_browsa_enable_explicit = true;
+        }
+    }
 
     LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, frspec=%s, engram_lru=%u MiB, warmseed=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefetch_d05=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%, hkv_r=%u(stagger=%d,tau=%.2f,ri16=%d), kv_aead=%d, strict_fp=%d)",
          ecfg.max_context, ecfg.kv_resident_toks,
@@ -788,7 +817,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
         hcfg.default_draft_tree = def_tree;
     }
-    hcfg.idle_power_ms = 15000u;
+    hcfg.idle_power_ms = 2000u; /* Harmony v5.0 (llama.cpp #35557): 2s idle NPU power saver */
     hcfg.api_key       = ocfg.api_key;
     v42_cfg.no_dmabuf_sync = ecfg.no_dmabuf_sync;
 
@@ -1098,7 +1127,14 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
         return -1;
     }
 
-    /* Step 2: Atomic whole-state spill (.q4state v2, 0 B kept pinned in RAM) */
+    /* Step 2: Atomic whole-state spill (.q4state v2, 0 B kept pinned in RAM)
+     * Harmony v5.0 [M2]: If Q4_KV_AEAD_SHRED_ON_SUSPEND=1 (or no resume state file is exported),
+     * execute 0 ms ephemeral KV AEAD crypto-shred on suspend! */
+    const char *shred_susp = getenv("Q4_KV_AEAD_SHRED_ON_SUSPEND");
+    const bool  want_shred_susp = (shred_susp && shred_susp[0] &&
+                                   strcmp(shred_susp, "0") != 0 &&
+                                   strcasecmp(shred_susp, "false") != 0 &&
+                                   strcasecmp(shred_susp, "off") != 0);
     q4_suspend_stats_t sstats;
     memset(&sstats, 0, sizeof(sstats));
     if (state_path && state_path[0]) {
@@ -1113,6 +1149,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
             LOGE("nativeSuspendEngine: q4_engine_export_live_state_file failed");
             return -2;
         }
+    }
+    if (want_shred_susp || !state_path || !state_path[0]) {
+        uint64_t shred_ns = 0ULL;
+        (void)q4_http_shred_kv_aead(srv, "native_suspend", true, &shred_ns);
     }
     free(state_path);
 
@@ -1263,6 +1303,34 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     ecfg.flashkv_hkv_allow_ri16_explicit = true;
     ecfg.flashkv_hkv_stagger             = resume_v42_cfg.hkv_stagger;
     ecfg.flashkv_hkv_stagger_explicit    = true;
+    {
+        const char *pm_env = getenv("Q4_HKV_PREFILL_MODE");
+        if (pm_env && pm_env[0]) {
+            ecfg.flashkv_hkv_prefill_mode          = q4_parse_hkv_prefill_mode_env(pm_env);
+            ecfg.flashkv_hkv_prefill_mode_explicit = true;
+        }
+        const char *pf_env = getenv("HARMONY_V5_PREFETCH_MODE");
+        if (pf_env && pf_env[0]) {
+            ecfg.v50_prefetch_mode_explicit = true;
+            if (strcasecmp(pf_env, "off") == 0 || strcmp(pf_env, "0") == 0) {
+                ecfg.v50_prefetch_mode = 0u;
+            } else if (strcasecmp(pf_env, "b_bias") == 0 || strcasecmp(pf_env, "bias") == 0) {
+                ecfg.v50_prefetch_mode = 2u;
+            } else {
+                ecfg.v50_prefetch_mode = 1u;
+            }
+        }
+        const char *rba_env = getenv("HARMONY_V5_RBA_ENABLE");
+        if (rba_env && rba_env[0]) {
+            ecfg.v50_rba_enable          = q4_fa_parse_rba_enable_env(rba_env);
+            ecfg.v50_rba_enable_explicit = true;
+        }
+        const char *br_env = getenv("HARMONY_V5_BROWSA_ENABLE");
+        if (br_env && br_env[0]) {
+            ecfg.v50_browsa_enable          = q4_fa_parse_browsa_enable_env(br_env);
+            ecfg.v50_browsa_enable_explicit = true;
+        }
+    }
     ecfg.kv_aead_box                     = q4_http_get_kv_aead_box(srv);
 
     /* Step 2 (§A.3): Fast resume with async T2 warm expert preload */

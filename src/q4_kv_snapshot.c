@@ -1640,3 +1640,58 @@ void q4_kv_snapshot_get_stats(const q4_kv_snapshot_store_t *store,
     out->restore_zero_heap_hits = s->stat_restore_zero_heap_hits;
     pthread_mutex_unlock(&s->mu);
 }
+
+static void kvs_wr_le32_buf(uint8_t dst[4], uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16u) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24u) & 0xFFu);
+}
+
+/* Harmony v5.0 (IRIDIS KvPrefixCache invalidation key):
+ * Derives a domain-separated SHA-256 invalidation key over (base_id || ctx_len ||
+ * batch_k || mmproj_sha256 || gpu_driver_fp || os_build_fp). */
+int q4_iridis_prefix_invalidation_key(const q4_cache_identity_t *base_id,
+                                      const q4_iridis_cache_env_t *env,
+                                      uint8_t out_key_sha256[32]) {
+    if (!out_key_sha256) return -1;
+    memset(out_key_sha256, 0, 32u);
+    if (!base_id || !env || env->ctx_len == 0u || env->batch_k == 0u) return -1;
+    uint8_t base_fp[32];
+    if (q4_cache_identity_derive_fp(base_id, base_fp) != 0) return -1;
+
+    static const char k_dom[] = "HARMONY_IRIDIS_KV_PREFIX_ENV_V5";
+    q4_sha256_ctx_t ctx;
+    q4_sha256_init(&ctx);
+    q4_sha256_update(&ctx, k_dom, sizeof(k_dom));
+    q4_sha256_update(&ctx, base_fp, sizeof(base_fp));
+
+    uint8_t le[4];
+    kvs_wr_le32_buf(le, env->ctx_len);
+    q4_sha256_update(&ctx, le, 4u);
+    kvs_wr_le32_buf(le, env->batch_k);
+    q4_sha256_update(&ctx, le, 4u);
+    q4_sha256_update(&ctx, env->mmproj_sha256, sizeof(env->mmproj_sha256));
+
+    size_t g_len = strnlen(env->gpu_driver_fp, sizeof(env->gpu_driver_fp));
+    kvs_wr_le32_buf(le, (uint32_t)g_len);
+    q4_sha256_update(&ctx, le, 4u);
+    if (g_len > 0u) q4_sha256_update(&ctx, env->gpu_driver_fp, g_len);
+
+    size_t o_len = strnlen(env->os_build_fp, sizeof(env->os_build_fp));
+    kvs_wr_le32_buf(le, (uint32_t)o_len);
+    q4_sha256_update(&ctx, le, 4u);
+    if (o_len > 0u) q4_sha256_update(&ctx, env->os_build_fp, o_len);
+
+    q4_sha256_final(&ctx, out_key_sha256);
+    return 0;
+}
+
+int q4_cache_identity_bind_iridis_env(q4_cache_identity_t *io_id,
+                                      const q4_iridis_cache_env_t *env) {
+    if (!io_id || !env) return -1;
+    uint8_t bound_key[32];
+    if (q4_iridis_prefix_invalidation_key(io_id, env, bound_key) != 0) return -1;
+    memcpy(io_id->quant_profile_hash, bound_key, sizeof(bound_key));
+    return 0;
+}

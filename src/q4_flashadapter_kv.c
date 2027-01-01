@@ -715,6 +715,113 @@ static bool fa_pos_in_sorted_or_small(uint32_t pos, const uint32_t *arr, uint32_
     return false;
 }
 
+int q4_fa_attend_pages_gqa_ex(const float *q_post_rope_qhx256,
+                              uint32_t q_heads,
+                              uint32_t kv_heads,
+                              const q4_fa_ufs_page_t *const *pages,
+                              uint32_t n_pages,
+                              const uint16_t *sidecar_k_f16,
+                              const uint16_t *sidecar_v_f16,
+                              const uint32_t *sidecar_pos,
+                              uint32_t n_sidecar_toks,
+                              uint32_t max_visible_tok,
+                              float attn_scale,
+                              float *out_qhx256) {
+    if (!q_post_rope_qhx256 || !out_qhx256) return Q4_FA_ERR_INVALID_ARG;
+    if (q_heads == 0u || kv_heads == 0u || kv_heads > Q4_FA_KV_HEADS ||
+        (q_heads % kv_heads) != 0u || (q_heads / kv_heads) > Q4_FA_MAX_GQA_RATIO) {
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (q_heads == Q4_FA_Q_HEADS && kv_heads == Q4_FA_KV_HEADS) {
+        return q4_fa_attend_pages_gqa8(q_post_rope_qhx256, pages, n_pages,
+                                       sidecar_k_f16, sidecar_v_f16, sidecar_pos,
+                                       n_sidecar_toks, max_visible_tok, attn_scale,
+                                       out_qhx256);
+    }
+    if (n_pages > 0u && !pages) return Q4_FA_ERR_INVALID_ARG;
+    if (n_sidecar_toks > 0u && (!sidecar_k_f16 || !sidecar_v_f16 || !sidecar_pos)) {
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (fa_f32_nonfinite(attn_scale) || attn_scale <= 0.0f) return Q4_FA_ERR_INVALID_ARG;
+    if (fa_buf_has_nonfinite(q_post_rope_qhx256, q_heads * Q4_FA_HEAD_DIM)) {
+        return Q4_FA_ERR_NONFINITE;
+    }
+
+    const uint32_t q_per_kv = q_heads / kv_heads;
+    /* Process in batches of up to 8 Q heads per KV head using exact GQA8 kernel or
+     * direct online softmax over dequantized pages + FP16 sidecar (supports 16:1 GQA!). */
+    for (uint32_t qh = 0u; qh < q_heads; ++qh) {
+        const uint32_t kvh = qh / q_per_kv;
+        const float *qv    = q_post_rope_qhx256 + (size_t)qh * Q4_FA_HEAD_DIM;
+        float       *ov    = out_qhx256 + (size_t)qh * Q4_FA_HEAD_DIM;
+
+        double m = -DBL_MAX;
+        double l = 0.0;
+        double acc[Q4_FA_HEAD_DIM];
+        memset(acc, 0, sizeof(acc));
+
+        float k_dec[Q4_FA_HEAD_DIM];
+        float v_dec[Q4_FA_HEAD_DIM];
+        for (uint32_t pi = 0u; pi < n_pages; ++pi) {
+            const q4_fa_ufs_page_t *pg = pages[pi];
+            if (!pg) return Q4_FA_ERR_INVALID_ARG;
+            const uint32_t base_pos = pg->hdr.page_id * Q4_FA_TOKENS_PER_PAGE;
+            const uint32_t n_valid  = pg->hdr.valid_tokens;
+            for (uint32_t t = 0u; t < n_valid && t < Q4_FA_TOKENS_PER_PAGE; ++t) {
+                const uint32_t pos = base_pos + t;
+                if (pos >= max_visible_tok) continue;
+                bool dup_side = false;
+                for (uint32_t s = 0u; s < n_sidecar_toks; ++s) {
+                    if (sidecar_pos[s] == pos) { dup_side = true; break; }
+                }
+                if (dup_side) continue;
+                if (q4_tq_dequant_k4_head(&pg->tokens[t].k[kvh], k_dec) != Q4_TQ_OK ||
+                    q4_tq_dequant_v3_head(&pg->tokens[t].v[kvh], v_dec) != Q4_TQ_OK) {
+                    return Q4_FA_ERR_TORN_PAGE;
+                }
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) dot += (double)qv[d] * (double)k_dec[d];
+                const double sc = dot * (double)attn_scale;
+                if (sc > m) {
+                    const double rs = (l > 0.0) ? exp(m - sc) : 0.0;
+                    l = l * rs + 1.0;
+                    for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) acc[d] = acc[d] * rs + (double)v_dec[d];
+                    m = sc;
+                } else {
+                    const double w = exp(sc - m);
+                    l += w;
+                    for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) acc[d] += w * (double)v_dec[d];
+                }
+            }
+        }
+        for (uint32_t s = 0u; s < n_sidecar_toks; ++s) {
+            if (sidecar_pos[s] >= max_visible_tok) continue;
+            const uint16_t *ks = sidecar_k_f16 + ((size_t)s * Q4_FA_KV_HEADS + kvh) * Q4_FA_HEAD_DIM;
+            const uint16_t *vs = sidecar_v_f16 + ((size_t)s * Q4_FA_KV_HEADS + kvh) * Q4_FA_HEAD_DIM;
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                const float kf = q4_tq_f16_to_f32(ks[d]);
+                v_dec[d]       = q4_tq_f16_to_f32(vs[d]);
+                dot += (double)qv[d] * (double)kf;
+            }
+            const double sc = dot * (double)attn_scale;
+            if (sc > m) {
+                const double rs = (l > 0.0) ? exp(m - sc) : 0.0;
+                l = l * rs + 1.0;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) acc[d] = acc[d] * rs + (double)v_dec[d];
+                m = sc;
+            } else {
+                const double w = exp(sc - m);
+                l += w;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) acc[d] += w * (double)v_dec[d];
+            }
+        }
+        const double inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+        for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) ov[d] = (float)(acc[d] * inv_l);
+    }
+    return Q4_FA_OK;
+}
+
 int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
                             const q4_fa_ufs_page_t *const *pages,
                             uint32_t n_pages,
@@ -2119,6 +2226,324 @@ int q4_fa_select_topk_pages_from_r4_hkv(const float *r4_scores,
     return Q4_FA_OK;
 }
 
+/* =========================================================================
+ * Harmony v5.0 (Track 5.0-0C): Millie-2 Eq. 4 Residency-Biased Attention (RBA)
+ * & HKV #58 BrowSA / mnemo-kv page_frac=3/32 Adaptive Page Budget
+ * ========================================================================= */
+
+static bool fa_parse_v50_enable_env(const char *env_val, bool default_val) {
+    if (!env_val || env_val[0] == '\0') return default_val;
+    if (strcmp(env_val, "0") == 0 || strcasecmp(env_val, "off") == 0 ||
+        strcasecmp(env_val, "false") == 0 || strcasecmp(env_val, "no") == 0 ||
+        strcasecmp(env_val, "disable") == 0 || strcasecmp(env_val, "disabled") == 0) {
+        return false;
+    }
+    return true;
+}
+
+bool q4_fa_parse_rba_enable_env(const char *env_val) {
+    return fa_parse_v50_enable_env(env_val, true);
+}
+
+bool q4_fa_parse_browsa_enable_env(const char *env_val) {
+    return fa_parse_v50_enable_env(env_val, true);
+}
+
+uint32_t q4_fa_browsa_adaptive_page_budget(const float *r4_scores,
+                                           uint32_t n_r4_blocks,
+                                           uint32_t n_kv_toks,
+                                           uint32_t base_topk_pages,
+                                           bool browsa_enabled,
+                                           bool sacred_quran_mode,
+                                           float *out_conc_opt) {
+    if (out_conc_opt) *out_conc_opt = 1.0f;
+    if (base_topk_pages == 0u || n_kv_toks == 0u) return base_topk_pages;
+    /* Strict <= 16K 0-ULP native guarantee + 100% Sacred Quran full-budget bypass! */
+    if (!browsa_enabled || sacred_quran_mode || n_kv_toks < Q4_FA_BROWSA_MIN_CTX_TOKENS) {
+        return base_topk_pages;
+    }
+    const uint32_t n_pages = ((n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
+    if (n_pages <= base_topk_pages || !r4_scores || n_r4_blocks == 0u) {
+        return base_topk_pages;
+    }
+
+    uint32_t k_base = (base_topk_pages <= Q4_FA_MAX_PREFETCH_PAGES)
+                    ? base_topk_pages : Q4_FA_MAX_PREFETCH_PAGES;
+    if (k_base > n_pages) k_base = n_pages;
+
+    /* Extract top-k raw page scores to evaluate BrowSA block-level score concentration. */
+    fa_pscore_t heap[Q4_FA_MAX_PREFETCH_PAGES];
+    uint32_t hsz = 0u;
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        float sc = fa_raw_page_score_from_r4(r4_scores, n_r4_blocks, p);
+        if (fa_f32_nonfinite(sc)) sc = 0.0f;
+        fa_pscore_t cand = { sc, p };
+        fa_heap_push_or_replace(heap, &hsz, k_base, cand);
+    }
+    if (hsz < 8u) return base_topk_pages;
+    qsort(heap, hsz, sizeof(fa_pscore_t), fa_cmp_pscore_desc);
+
+    const uint32_t q_cnt = hsz / 4u;
+    double sum_top_q = 0.0;
+    double sum_all   = 0.0;
+    for (uint32_t i = 0u; i < hsz; ++i) {
+        double v = (heap[i].score > 0.0f) ? (double)heap[i].score : 0.0;
+        sum_all += v;
+        if (i < q_cnt) sum_top_q += v;
+    }
+    const double mean_all   = sum_all / (double)hsz;
+    const double mean_top_q = sum_top_q / (double)q_cnt;
+    float conc = 1.0f;
+    if (mean_all > 1e-8) {
+        double r = mean_top_q / mean_all;
+        if (r < 1.0) r = 1.0;
+        if (r > 16.0) r = 16.0;
+        conc = (float)r;
+    }
+    if (out_conc_opt) *out_conc_opt = conc;
+
+    /* Diffuse / flat attention (conc <= 1.25): preserve FULL base_topk_pages (0 recall loss). */
+    if (conc <= 1.25f) return base_topk_pages;
+
+    /* mnemo-kv adaptive page_frac = 3/32 (9.375% of 4 KiB pages) blended with BrowSA concentration:
+     *   - Sharp concentration (conc >= 2.0) trims toward min(b_frac, 50%..75% of base_topk_pages)
+     *   - Always clamped strictly inside [Q4_FA_BROWSA_MIN_PAGES, base_topk_pages] & 4 KiB pages! */
+    const uint64_t b_frac_u64 = ((uint64_t)n_pages * (uint64_t)Q4_FA_BROWSA_PAGE_FRAC_NUM +
+                                 (uint64_t)(Q4_FA_BROWSA_PAGE_FRAC_DEN - 1u)) /
+                                (uint64_t)Q4_FA_BROWSA_PAGE_FRAC_DEN;
+    uint32_t b_frac = (b_frac_u64 > (uint64_t)base_topk_pages)
+                    ? base_topk_pages : (uint32_t)b_frac_u64;
+
+    float alpha = (conc - 1.25f) / 0.75f; /* 0.0 at conc=1.25 -> 1.0 at conc>=2.0 */
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+
+    uint32_t min_floor = Q4_FA_BROWSA_MIN_PAGES;
+    if (min_floor > base_topk_pages) min_floor = base_topk_pages;
+    uint32_t target_sharp = base_topk_pages / 2u;
+    if (b_frac < target_sharp) target_sharp = b_frac;
+    if (target_sharp < min_floor) target_sharp = min_floor;
+
+    uint32_t eff = (uint32_t)((double)base_topk_pages -
+                              (double)alpha * (double)(base_topk_pages - target_sharp) + 0.5);
+    if (b_frac < eff) eff = b_frac;
+    if (eff < min_floor) eff = min_floor;
+    if (eff > base_topk_pages) eff = base_topk_pages;
+    return eff;
+}
+
+float q4_fa_rba_compute_sigma_bonus(const float *r4_scores,
+                                    uint32_t n_r4_blocks,
+                                    uint32_t n_kv_toks,
+                                    bool rba_enabled,
+                                    bool sacred_quran_mode,
+                                    float requested_sigma,
+                                    uint32_t min_ctx_tokens,
+                                    float *out_std_opt) {
+    if (out_std_opt) *out_std_opt = 0.0f;
+    if (!rba_enabled || sacred_quran_mode || !r4_scores || n_r4_blocks == 0u || n_kv_toks == 0u) {
+        return 0.0f;
+    }
+    /* Hard >= 64K context floor (caller cannot lower below 65536 -> <= 16K stays 0-ULP native!). */
+    const uint32_t eff_min_ctx = (min_ctx_tokens >= Q4_FA_RBA_MIN_CTX_TOKENS)
+                               ? min_ctx_tokens : Q4_FA_RBA_MIN_CTX_TOKENS;
+    if (n_kv_toks < eff_min_ctx) return 0.0f;
+
+    /* Hard +0.5 sigma ceiling (prevents +1.0 sigma coding dip). */
+    float eff_sigma = (!fa_f32_nonfinite(requested_sigma) && requested_sigma > 0.0f)
+                    ? requested_sigma : Q4_FA_RBA_DEFAULT_SIGMA;
+    if (eff_sigma > Q4_FA_RBA_MAX_SIGMA) eff_sigma = Q4_FA_RBA_MAX_SIGMA;
+
+    const uint32_t n_pages = ((n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
+    if (n_pages < 2u) return 0.0f;
+
+    /* Exact double-precision Welford population mean & std over finite raw page scores. */
+    double mean = 0.0;
+    double m2   = 0.0;
+    uint32_t cnt = 0u;
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        const float raw = fa_raw_page_score_from_r4(r4_scores, n_r4_blocks, p);
+        if (fa_f32_nonfinite(raw)) continue;
+        cnt++;
+        const double x = (double)raw;
+        const double delta = x - mean;
+        mean += delta / (double)cnt;
+        m2   += delta * (x - mean);
+    }
+    if (cnt < 2u) return 0.0f;
+    const double var = m2 / (double)cnt;
+    if (!(var > 0.0) || !isfinite(var)) return 0.0f;
+    const double std = sqrt(var);
+    if (!(std > 1e-8) || !isfinite(std)) return 0.0f;
+
+    if (out_std_opt) *out_std_opt = (float)std;
+    const double bonus = (double)eff_sigma * std;
+    if (!(bonus > 0.0) || !isfinite(bonus)) return 0.0f;
+    return (float)bonus;
+}
+
+int q4_fa_select_topk_pages_from_r4_rba(const float *r4_scores,
+                                        uint32_t n_r4_blocks,
+                                        uint32_t n_kv_toks,
+                                        uint32_t topk_pages,
+                                        uint32_t overfetch_pct,
+                                        bool select_m1_p4,
+                                        q4_fa_pd_lru_t *ctrl_opt,
+                                        bool commit_update,
+                                        q4_fa_rba_is_resident_fn res_fn_opt,
+                                        void *res_ctx_opt,
+                                        bool rba_enabled,
+                                        bool sacred_quran_mode,
+                                        float rba_sigma_bonus,
+                                        uint32_t rba_min_ctx_tokens,
+                                        uint32_t *out_page_ids,
+                                        float *out_page_scores_opt,
+                                        uint32_t *out_n_pages,
+                                        uint32_t *out_misses_opt,
+                                        bool *out_rba_applied_opt,
+                                        float *out_rba_bonus_opt) {
+    if (out_rba_applied_opt) *out_rba_applied_opt = false;
+    if (out_rba_bonus_opt)   *out_rba_bonus_opt   = 0.0f;
+
+    const float rba_bonus = q4_fa_rba_compute_sigma_bonus(
+        r4_scores, n_r4_blocks, n_kv_toks,
+        rba_enabled, sacred_quran_mode,
+        rba_sigma_bonus, rba_min_ctx_tokens, NULL);
+
+    /* Exact 0-ULP native delegation when ctx < 64K (incl. <= 16K), Sacred Quran, or disabled! */
+    if (!(rba_bonus > 0.0f) || (!ctrl_opt && !res_fn_opt)) {
+        return q4_fa_select_topk_pages_from_r4_hkv(
+            r4_scores, n_r4_blocks, n_kv_toks,
+            topk_pages, overfetch_pct, select_m1_p4,
+            ctrl_opt, commit_update,
+            out_page_ids, out_page_scores_opt, out_n_pages, out_misses_opt);
+    }
+
+    if (out_misses_opt) *out_misses_opt = 0u;
+    if (!out_page_ids || !out_n_pages) return Q4_FA_ERR_INVALID_ARG;
+    *out_n_pages = 0u;
+    if (topk_pages == 0u || overfetch_pct > Q4_FA_OVERFETCH_MAX_PCT) return Q4_FA_ERR_INVALID_ARG;
+    if (n_kv_toks == 0u) return Q4_FA_OK;
+    if (n_kv_toks > Q4_FA_MAX_CTX_TOKENS) return Q4_FA_ERR_CTX_OVERFLOW;
+    if (n_r4_blocks > 0u && !r4_scores) return Q4_FA_ERR_INVALID_ARG;
+
+    const uint32_t n_pages = ((n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
+    uint32_t k_base = (topk_pages <= Q4_FA_MAX_PREFETCH_PAGES) ? topk_pages : Q4_FA_MAX_PREFETCH_PAGES;
+    if (k_base > n_pages) k_base = n_pages;
+
+    uint64_t k_want_u64 = (uint64_t)topk_pages +
+                          (((uint64_t)topk_pages * (uint64_t)overfetch_pct) / 100ULL);
+    if (k_want_u64 > Q4_FA_MAX_PREFETCH_PAGES) k_want_u64 = Q4_FA_MAX_PREFETCH_PAGES;
+    uint32_t k_cap = (uint32_t)k_want_u64;
+    if (k_cap > n_pages) k_cap = n_pages;
+
+    float l_bar = 0.0f;
+    float lam_t = 0.0f;
+    bool apply_pd_bonus = false;
+    if (ctrl_opt) {
+        fa_pscore_t raw_heap[Q4_FA_MAX_PREFETCH_PAGES];
+        uint32_t raw_hsz = 0u;
+        for (uint32_t p = 0u; p < n_pages; ++p) {
+            fa_pscore_t cand = { fa_raw_page_score_from_r4(r4_scores, n_r4_blocks, p), p };
+            fa_heap_push_or_replace(raw_heap, &raw_hsz, k_base, cand);
+        }
+        if (raw_hsz > 1u) {
+            const float s_min = raw_heap[0].score;
+            float s_max = s_min;
+            for (uint32_t i = 1u; i < raw_hsz; ++i) {
+                if (raw_heap[i].score > s_max) s_max = raw_heap[i].score;
+            }
+            l_bar = fabsf(s_max - s_min);
+            if (fa_f32_nonfinite(l_bar)) l_bar = 0.0f;
+        }
+        const float scale_l = (l_bar > ctrl_opt->cfg.ell0) ? l_bar : ctrl_opt->cfg.ell0;
+        lam_t = (ctrl_opt->cfg.beta + ctrl_opt->pi) * scale_l;
+        if (fa_f32_nonfinite(lam_t) || lam_t < 0.0f) lam_t = 0.0f;
+        apply_pd_bonus = (lam_t > 0.0f && ctrl_opt->lru_used > 0u);
+    }
+
+    fa_pscore_t heap[Q4_FA_MAX_PREFETCH_PAGES];
+    uint32_t hsz = 0u;
+    const uint32_t tail_page = (n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE;
+    const bool has_tail = ((n_kv_toks % Q4_FA_TOKENS_PER_PAGE) != 0u);
+    bool any_res_boosted = false;
+
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        float sc = fa_raw_page_score_from_r4(r4_scores, n_r4_blocks, p);
+        const bool in_pd  = (ctrl_opt != NULL && q4_fa_pd_lru_contains(ctrl_opt, p));
+        const bool in_res = in_pd || (res_fn_opt != NULL && res_fn_opt(res_ctx_opt, p));
+        if (apply_pd_bonus && in_pd) sc += lam_t;
+        if (in_res) {
+            sc += rba_bonus;
+            any_res_boosted = true;
+        }
+        if (has_tail && p == tail_page) sc += 1.0e9f;
+        fa_pscore_t cand = { sc, p };
+        fa_heap_push_or_replace(heap, &hsz, k_cap, cand);
+    }
+    if (hsz > 1u) {
+        qsort(heap, hsz, sizeof(fa_pscore_t), fa_cmp_pscore_desc);
+    }
+
+    uint32_t n_sel = 0u;
+    if (select_m1_p4) {
+        uint32_t seed_ids[Q4_FA_MAX_PREFETCH_PAGES];
+        for (uint32_t i = 0u; i < hsz; ++i) seed_ids[i] = heap[i].page_id;
+        int erc = q4_fa_expand_span_m1_p4(seed_ids, hsz, n_pages, k_cap, out_page_ids, &n_sel);
+        if (erc != Q4_FA_OK) return erc;
+        if (out_page_scores_opt) {
+            for (uint32_t i = 0u; i < n_sel; ++i) {
+                const uint32_t p = out_page_ids[i];
+                float sc = fa_raw_page_score_from_r4(r4_scores, n_r4_blocks, p);
+                const bool in_pd  = (ctrl_opt != NULL && q4_fa_pd_lru_contains(ctrl_opt, p));
+                const bool in_res = in_pd || (res_fn_opt != NULL && res_fn_opt(res_ctx_opt, p));
+                if (apply_pd_bonus && in_pd) sc += lam_t;
+                if (in_res) sc += rba_bonus;
+                if (has_tail && p == tail_page) sc += 1.0e9f;
+                out_page_scores_opt[i] = sc;
+            }
+        }
+    } else {
+        n_sel = hsz;
+        for (uint32_t i = 0u; i < n_sel; ++i) {
+            out_page_ids[i] = heap[i].page_id;
+            if (out_page_scores_opt) out_page_scores_opt[i] = heap[i].score;
+        }
+    }
+    *out_n_pages = n_sel;
+    if (out_rba_applied_opt) *out_rba_applied_opt = any_res_boosted;
+    if (out_rba_bonus_opt)   *out_rba_bonus_opt   = any_res_boosted ? rba_bonus : 0.0f;
+
+    if (ctrl_opt) {
+        uint32_t misses = 0u;
+        uint32_t hits   = 0u;
+        for (uint32_t i = 0u; i < n_sel; ++i) {
+            if (q4_fa_pd_lru_contains(ctrl_opt, out_page_ids[i])) hits++;
+            else misses++;
+        }
+        if (out_misses_opt) *out_misses_opt = misses;
+        if (commit_update) {
+            if (ctrl_opt->steps > 0ULL || ctrl_opt->lru_used > 0u) {
+                float pi_next = ctrl_opt->pi + ctrl_opt->cfg.eta * ((float)misses - ctrl_opt->cfg.kappa);
+                if (fa_f32_nonfinite(pi_next) || pi_next < 0.0f) pi_next = 0.0f;
+                if (pi_next > Q4_FA_PD_LRU_PI_MAX) pi_next = Q4_FA_PD_LRU_PI_MAX;
+                ctrl_opt->pi = pi_next;
+            }
+            for (uint32_t i = n_sel; i > 0u; --i) {
+                fa_pd_lru_touch(ctrl_opt, out_page_ids[i - 1u]);
+            }
+            ctrl_opt->last_lambda  = lam_t;
+            ctrl_opt->last_l_bar   = l_bar;
+            ctrl_opt->last_misses  = misses;
+            ctrl_opt->last_hits    = hits;
+            ctrl_opt->steps++;
+            ctrl_opt->total_misses += (uint64_t)misses;
+            ctrl_opt->total_hits   += (uint64_t)hits;
+        }
+    }
+    return Q4_FA_OK;
+}
+
 uint32_t q4_fa_recommended_residual_group_pages(uint32_t n_qsa_layers,
                                                 uint32_t max_ctx_toks,
                                                 uint64_t max_res_bytes) {
@@ -2377,8 +2802,17 @@ struct q4_flashadapter_kv {
     uint64_t           spill_file_gen;
     uint64_t           idx_spill_file_gen;
 
-    /* Reusable 4 KiB-aligned bounce buffer for sync pwrite / sync cold-miss pread */
+    /* Reusable 4 KiB-aligned bounce buffers:
+     *   sync_io_buf  : sync cold-miss pread under lock
+     *   write_io_buf : HKV #54 deadlock-free unlocked pwrite buffer (serialized by write_in_progress) */
     q4_fa_ufs_page_t       *sync_io_buf;
+    q4_fa_ufs_page_t       *write_io_buf;
+    bool                    write_in_progress;
+
+    /* HKV #62: Latched spill write error state */
+    int32_t                 last_async_write_err;
+    uint64_t                async_write_err_count;
+    bool                    write_fault_latched;
 
     /* Optional v4.1 Task V41-5 O_DIRECT Cold QSAIndexer Spill File (256K-1M contexts) */
     char                    idx_spill_path[512];
@@ -3028,6 +3462,12 @@ static int fa_idx_flush_open_page_locked(q4_flashadapter_kv_t *fa, uint32_t qsa_
     rc = fa_pwrite_idx_page4k(fa->idx_spill_fd, fa->idx_spill_o_direct, off, pg);
     if (rc != Q4_FA_OK) {
         fa->stats.io_errors++;
+        fa->last_async_write_err  = (int32_t)rc;
+        fa->async_write_err_count++;
+        fa->write_fault_latched   = true;
+        fa->stats.last_async_write_err  = fa->last_async_write_err;
+        fa->stats.async_write_err_count = fa->async_write_err_count;
+        fa->stats.write_fault_latched   = true;
         return rc;
     }
     if (is_new) {
@@ -3324,6 +3764,11 @@ void q4_fa_config_default(q4_fa_config_t *cfg) {
     cfg->idx_spill_path             = NULL;
     cfg->persistent_archive         = false;
     cfg->spill_dir                  = NULL;
+    cfg->enable_rba                 = true;
+    cfg->enable_browsa              = true;
+    cfg->rba_sacred_quran_lock      = false;
+    cfg->rba_sigma_bonus            = Q4_FA_RBA_DEFAULT_SIGMA;
+    cfg->rba_min_ctx_tokens         = Q4_FA_RBA_MIN_CTX_TOKENS;
 }
 
 int q4_fa_validate_config(const q4_fa_config_t *cfg) {
@@ -3491,13 +3936,15 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
         return NULL;
     }
 
-    fa->cache_slab  = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, slab_bytes);
-    fa->sync_io_buf = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
-    fa->slots       = (fa_cache_slot_t *)calloc(fa->cache_cap, sizeof(fa_cache_slot_t));
-    fa->ht_keys     = (uint64_t *)malloc(htk_bytes);
-    fa->ht_slots    = (uint32_t *)malloc(hts_bytes);
-    fa->layers      = (fa_layer_state_t *)calloc(cfg->n_qsa_layers, sizeof(fa_layer_state_t));
-    if (!fa->cache_slab || !fa->sync_io_buf || !fa->slots || !fa->ht_keys || !fa->ht_slots || !fa->layers) {
+    fa->cache_slab   = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, slab_bytes);
+    fa->sync_io_buf  = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
+    fa->write_io_buf = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
+    fa->slots        = (fa_cache_slot_t *)calloc(fa->cache_cap, sizeof(fa_cache_slot_t));
+    fa->ht_keys      = (uint64_t *)malloc(htk_bytes);
+    fa->ht_slots     = (uint32_t *)malloc(hts_bytes);
+    fa->layers       = (fa_layer_state_t *)calloc(cfg->n_qsa_layers, sizeof(fa_layer_state_t));
+    if (!fa->cache_slab || !fa->sync_io_buf || !fa->write_io_buf ||
+        !fa->slots || !fa->ht_keys || !fa->ht_slots || !fa->layers) {
         q4_fa_destroy(fa);
         return NULL;
     }
@@ -3681,6 +4128,8 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
     fa->stats.res_ram_bytes = total_res_ram_bytes +
         (fa->res_scratch_a ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL) +
         (fa->res_scratch_b ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL);
+    fa->stats.rba_enabled    = cfg->enable_rba;
+    fa->stats.browsa_enabled = cfg->enable_browsa;
 
     /* Probe backend honestly (Rule 0: never claim io_uring if kernel/seccomp rejects it). */
     fa->io_uring_probed = true;
@@ -3729,6 +4178,7 @@ void q4_fa_destroy(q4_flashadapter_kv_t *fa) {
     }
     free(fa->cache_slab);
     free(fa->sync_io_buf);
+    free(fa->write_io_buf);
     free(fa->idx_sync_io_buf);
     free(fa->res_scratch_a);
     free(fa->res_scratch_b);
@@ -3908,14 +4358,18 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
     if (fa_ensure_spill_file_locked(fa) != Q4_FA_OK) return Q4_FA_ERR_IO;
 
-    /* Wait BEFORE overwriting disk or cache so no active prefetch load or
-     * unlocked attention reader pin observes a torn/mismatched page or moment! */
+    /* HKV #54 deadlock-free DirectIOScheduler R/W locking discipline:
+     * Wait for any prior write or active prefetch/reader pin on this page,
+     * serialize write_io_buf via write_in_progress, then RELEASE fa->mu across
+     * the blocking pwrite() syscall so async reader workers never deadlock! */
     const uint64_t key = fa_make_key(qsa_slot, page_id);
-    uint32_t s = fa_ht_find(fa, key);
-    while (s != Q4_FA_INVALID_U32 &&
-           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
+    for (;;) {
+        uint32_t s = fa_ht_find(fa, key);
+        bool busy = fa->write_in_progress ||
+                    (s != Q4_FA_INVALID_U32 &&
+                     (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u));
+        if (!busy) break;
         pthread_cond_wait(&fa->cv_slot, &fa->mu);
-        s = fa_ht_find(fa, key);
     }
 
     uint64_t off = ls->page_disk_off[page_id];
@@ -3926,36 +4380,63 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
         }
         off = fa->next_disk_off;
     }
-    memcpy(fa->sync_io_buf, packed_page, sizeof(q4_fa_ufs_page_t));
+
+    q4_fa_ufs_page_t *wbuf = fa->write_io_buf ? fa->write_io_buf : fa->sync_io_buf;
+    memcpy(wbuf, packed_page, sizeof(q4_fa_ufs_page_t));
     bool page_sealed = false;
     int seal_rc = fa_aead_seal_page_inplace(&fa->aead_hooks, fa->has_aead_hooks,
-                                            fa->sync_io_buf, &page_sealed);
+                                            wbuf, &page_sealed);
     if (seal_rc != Q4_FA_OK) {
         fa->stats.io_errors++;
+        fa->last_async_write_err  = (int32_t)seal_rc;
+        fa->async_write_err_count++;
+        fa->write_fault_latched   = true;
+        fa->stats.last_async_write_err  = fa->last_async_write_err;
+        fa->stats.async_write_err_count = fa->async_write_err_count;
+        fa->stats.write_fault_latched   = true;
         return seal_rc;
     }
-    int rc = fa_pwrite_page4k(fa->spill_fd, fa->spill_o_direct, off, fa->sync_io_buf);
+
+    /* Snapshot fd/o_direct and reserve disk offset if new while locked; unlock for pwrite! */
+    const int  spill_fd       = fa->spill_fd;
+    const bool spill_o_direct = fa->spill_o_direct;
+    fa->write_in_progress = true;
+    pthread_mutex_unlock(&fa->mu);
+
+    int rc = fa_pwrite_page4k(spill_fd, spill_o_direct, off, wbuf);
+
+    pthread_mutex_lock(&fa->mu);
+    fa->write_in_progress = false;
     if (rc != Q4_FA_OK) {
         fa->stats.io_errors++;
+        fa->last_async_write_err  = (int32_t)rc;
+        fa->async_write_err_count++;
+        fa->write_fault_latched   = true;
+        fa->stats.last_async_write_err  = fa->last_async_write_err;
+        fa->stats.async_write_err_count = fa->async_write_err_count;
+        fa->stats.write_fault_latched   = true;
+        pthread_cond_broadcast(&fa->cv_slot);
         return rc;
     }
     if (page_sealed) fa->stats.aead_pages_sealed++;
     if (is_new) {
         ls->page_disk_off[page_id] = off;
-        fa->next_disk_off += (uint64_t)Q4_FA_PAGE_BYTES;
+        if (off + (uint64_t)Q4_FA_PAGE_BYTES > fa->next_disk_off) {
+            fa->next_disk_off = off + (uint64_t)Q4_FA_PAGE_BYTES;
+        }
     }
     fa->stats.pages_spilled++;
     fa->stats.ufs_bytes_written += Q4_FA_PAGE_BYTES;
 
-    /* Keep Hit-Priority LRU coherent if cached (fa->mu stayed locked since wait). */
-    s = fa_ht_find(fa, key);
+    /* Keep Hit-Priority LRU coherent if cached. */
+    uint32_t s = fa_ht_find(fa, key);
     if (s != Q4_FA_INVALID_U32 &&
         (fa->slots[s].state == FA_SLOT_READY || fa->slots[s].state == FA_SLOT_ERROR)) {
         memcpy(&fa->cache_slab[s], packed_page, sizeof(q4_fa_ufs_page_t));
         fa->slots[s].state    = FA_SLOT_READY;
         fa->slots[s].last_err = Q4_FA_OK;
-        pthread_cond_broadcast(&fa->cv_slot);
     }
+    pthread_cond_broadcast(&fa->cv_slot);
     return Q4_FA_OK;
 }
 
@@ -4572,6 +5053,18 @@ int q4_fa_read_page4k_cached(q4_flashadapter_kv_t *fa,
     return rrc;
 }
 
+typedef struct fa_rba_live_res_ctx_s {
+    const q4_flashadapter_kv_t *fa;
+    uint32_t                    qsa_slot;
+} fa_rba_live_res_ctx_t;
+
+static bool fa_rba_live_is_resident_locked(void *user_ctx, uint32_t page_id) {
+    const fa_rba_live_res_ctx_t *rc = (const fa_rba_live_res_ctx_t *)user_ctx;
+    if (!rc || !rc->fa) return false;
+    const uint32_t s = fa_ht_find(rc->fa, fa_make_key(rc->qsa_slot, page_id));
+    return (s != Q4_FA_INVALID_U32 && rc->fa->slots[s].state == FA_SLOT_READY);
+}
+
 int q4_fa_begin_premoe_prefetch(q4_flashadapter_kv_t *fa,
                                 uint32_t qsa_slot,
                                 const float *pred_q_ix_512_opt,
@@ -4659,12 +5152,19 @@ int q4_fa_begin_premoe_prefetch(q4_flashadapter_kv_t *fa,
     }
 
     uint32_t n_pred = 0u;
-    int trc = q4_fa_select_topk_pages_from_r4_hkv(r4_sc, n_r4, n_kv,
-                                                  fa->topk_pages, fa->cfg.overfetch_pct,
+    const uint32_t eff_topk_pred = q4_fa_browsa_adaptive_page_budget(
+        r4_sc, n_r4, n_kv, fa->topk_pages,
+        fa->cfg.enable_browsa, fa->cfg.rba_sacred_quran_lock, NULL);
+    fa_rba_live_res_ctx_t rba_ctx_pred = { fa, qsa_slot };
+    int trc = q4_fa_select_topk_pages_from_r4_rba(r4_sc, n_r4, n_kv,
+                                                  eff_topk_pred, fa->cfg.overfetch_pct,
                                                   fa->cfg.hkv_select_m1p4,
                                                   ls->pd_lru, false,
+                                                  fa_rba_live_is_resident_locked, &rba_ctx_pred,
+                                                  fa->cfg.enable_rba, fa->cfg.rba_sacred_quran_lock,
+                                                  fa->cfg.rba_sigma_bonus, fa->cfg.rba_min_ctx_tokens,
                                                   out_ticket->predicted_pages, NULL,
-                                                  &n_pred, NULL);
+                                                  &n_pred, NULL, NULL, NULL);
     free(r4_sc);
     if (trc != Q4_FA_OK) {
         pthread_mutex_unlock(&fa->mu);
@@ -4836,11 +5336,29 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             }
         }
 
-        int trc = q4_fa_select_topk_pages_from_r4_hkv(r4_sc, n_r4, n_kv,
-                                                      fa->topk_pages, 0u,
+        const uint32_t eff_topk_d0 = q4_fa_browsa_adaptive_page_budget(
+            r4_sc, n_r4, n_kv, fa->topk_pages,
+            fa->cfg.enable_browsa, fa->cfg.rba_sacred_quran_lock, NULL);
+        vr.browsa_eff_topk_pages = eff_topk_d0;
+        if (eff_topk_d0 < fa->topk_pages) fa->stats.browsa_adaptations++;
+        bool  rba_app = false;
+        float rba_bon = 0.0f;
+        fa_rba_live_res_ctx_t rba_ctx_d0 = { fa, qsa_slot };
+        int trc = q4_fa_select_topk_pages_from_r4_rba(r4_sc, n_r4, n_kv,
+                                                      eff_topk_d0, 0u,
                                                       fa->cfg.hkv_select_m1p4,
                                                       ls->pd_lru, (ls->pd_lru != NULL),
-                                                      exact_pages, NULL, &n_exact, &pd_misses);
+                                                      fa_rba_live_is_resident_locked, &rba_ctx_d0,
+                                                      fa->cfg.enable_rba, fa->cfg.rba_sacred_quran_lock,
+                                                      fa->cfg.rba_sigma_bonus, fa->cfg.rba_min_ctx_tokens,
+                                                      exact_pages, NULL, &n_exact, &pd_misses,
+                                                      &rba_app, &rba_bon);
+        vr.rba_applied       = rba_app;
+        vr.rba_sigma_applied = rba_bon;
+        if (rba_app) fa->stats.rba_activations++;
+        else if (fa->cfg.enable_rba && !fa->cfg.rba_sacred_quran_lock && n_kv < Q4_FA_RBA_MIN_CTX_TOKENS) {
+            fa->stats.rba_bypassed_short_ctx++;
+        }
         free(r4_sc);
         if (trc != Q4_FA_OK) {
             pthread_mutex_unlock(&fa->mu);
@@ -5913,6 +6431,11 @@ int q4_fa_export_archive_manifest(q4_flashadapter_kv_t *fa,
 
     q4_fa_drain_prefetch(fa);
     pthread_mutex_lock(&fa->mu);
+    if (fa->write_fault_latched) {
+        /* HKV #62: Fail closed on archive export after any latched spill write failure! */
+        pthread_mutex_unlock(&fa->mu);
+        return (fa->last_async_write_err != 0) ? fa->last_async_write_err : Q4_FA_ERR_IO;
+    }
     if (!fa->cfg.persistent_archive || fa->unlinked_on_open || fa->idx_unlinked_on_open) {
         pthread_mutex_unlock(&fa->mu);
         return Q4_FA_ERR_INVALID_ARG;
@@ -6388,6 +6911,33 @@ int q4_fa_attach_archive_manifest(q4_flashadapter_kv_t *fa,
     return Q4_FA_OK;
 }
 
+int q4_fa_get_async_io_error(const q4_flashadapter_kv_t *fa,
+                             int32_t *out_last_err,
+                             uint64_t *out_err_count) {
+    if (!fa) return Q4_FA_ERR_INVALID_ARG;
+    q4_flashadapter_kv_t *m = (q4_flashadapter_kv_t *)fa;
+    pthread_mutex_lock(&m->mu);
+    int32_t  le  = m->last_async_write_err;
+    uint64_t cnt = m->async_write_err_count;
+    bool     flt = m->write_fault_latched;
+    pthread_mutex_unlock(&m->mu);
+    if (out_last_err)  *out_last_err  = le;
+    if (out_err_count) *out_err_count = cnt;
+    return flt ? ((le != 0) ? le : Q4_FA_ERR_IO) : Q4_FA_OK;
+}
+
+void q4_fa_clear_async_io_error(q4_flashadapter_kv_t *fa) {
+    if (!fa) return;
+    pthread_mutex_lock(&fa->mu);
+    fa->last_async_write_err         = Q4_FA_OK;
+    fa->async_write_err_count        = 0ULL;
+    fa->write_fault_latched          = false;
+    fa->stats.last_async_write_err   = Q4_FA_OK;
+    fa->stats.async_write_err_count  = 0ULL;
+    fa->stats.write_fault_latched    = false;
+    pthread_mutex_unlock(&fa->mu);
+}
+
 int q4_fa_get_pd_lru_state(const q4_flashadapter_kv_t *fa,
                            uint32_t qsa_slot,
                            q4_fa_pd_lru_state_t *out_state) {
@@ -6403,4 +6953,25 @@ int q4_fa_get_pd_lru_state(const q4_flashadapter_kv_t *fa,
     q4_fa_pd_lru_get_state(ls->pd_lru, out_state);
     pthread_mutex_unlock(&m->mu);
     return Q4_FA_OK;
+}
+
+void q4_fa_set_rba_browsa_policy(q4_flashadapter_kv_t *fa,
+                                 bool rba_enabled,
+                                 bool browsa_enabled,
+                                 bool sacred_quran_lock,
+                                 float rba_sigma_bonus) {
+    if (!fa) return;
+    pthread_mutex_lock(&fa->mu);
+    fa->cfg.enable_rba            = rba_enabled;
+    fa->cfg.enable_browsa         = browsa_enabled;
+    fa->cfg.rba_sacred_quran_lock = sacred_quran_lock;
+    if (!fa_f32_nonfinite(rba_sigma_bonus) && rba_sigma_bonus > 0.0f) {
+        fa->cfg.rba_sigma_bonus = (rba_sigma_bonus <= Q4_FA_RBA_MAX_SIGMA)
+                                ? rba_sigma_bonus : Q4_FA_RBA_MAX_SIGMA;
+    } else {
+        fa->cfg.rba_sigma_bonus = Q4_FA_RBA_DEFAULT_SIGMA;
+    }
+    fa->stats.rba_enabled    = rba_enabled;
+    fa->stats.browsa_enabled = browsa_enabled;
+    pthread_mutex_unlock(&fa->mu);
 }

@@ -61,6 +61,11 @@ extern "C" {
 #define Q4_THERMAL_LADDER_T3_THRESH          0.96f
 #define Q4_THERMAL_LADDER_HYSTERESIS         0.04f
 
+/* Mobiinfer #820/#830: 13-second sustained THERMAL_STATUS_CRITICAL transient hysteresis.
+ * Prevents instant hard-unload on short skin/SoC hotspots (< 13 s); only authorizes
+ * hard-unload once CRITICAL persists continuously for >= 13,000 ms (or immediate EMERGENCY). */
+#define Q4_THERMAL_CRITICAL_UNLOAD_HYSTERESIS_MS 13000ULL
+
 /* Portable CDSP power_mode mirror values (kept 1:1 with dsp/q4_dcvs.h Q4_POWER_MODE_*) */
 #define Q4_THERMAL_CDSP_MODE_TURBO           1u
 #define Q4_THERMAL_CDSP_MODE_DECODE_BW_OPT   3u
@@ -192,6 +197,18 @@ q4_thermal_wait_rc_t q4_thermal_guard_check_and_cooldown(q4_thermal_guard_t *g,
 
 void q4_thermal_guard_get_stats(const q4_thermal_guard_t *g,
                                 q4_thermal_guard_stats_t *out);
+
+/* Mobiinfer #820/#830: Evaluate whether THERMAL_STATUS_CRITICAL has persisted continuously
+ * for >= Q4_THERMAL_CRITICAL_UNLOAD_HYSTERESIS_MS (13,000 ms) before authorizing hard-unload.
+ * Returns true immediately for >= EMERGENCY, false for transient CRITICAL < 13 s, and resets
+ * cleanly whenever status drops below CRITICAL. Thread-safe; accepts explicit monotonic now_ms. */
+bool q4_thermal_guard_should_hard_unload(q4_thermal_guard_t *g,
+                                         int32_t thermal_status,
+                                         uint64_t now_ms,
+                                         uint64_t *out_sustained_ms_opt);
+
+/* Reset sustained CRITICAL hysteresis window (e.g., on model reload/resume). */
+void q4_thermal_guard_reset_critical_hysteresis(q4_thermal_guard_t *g);
 
 /* ============================================================================
  * RAM-Tiered ZRAM-Safe Hysteresis Watermarks (/proc/meminfo MemAvailable)

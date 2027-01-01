@@ -155,7 +155,8 @@ typedef enum q4_va_deny_reason_e {
     Q4_VA_DENY_VA32_OVERFLOW     = 8,
     Q4_VA_DENY_EXPERT_CAP        = 9,
     Q4_VA_DENY_VA40_OVERFLOW     = 10,
-    Q4_VA_DENY_DUPLICATE_FD      = 11
+    Q4_VA_DENY_DUPLICATE_FD      = 11,
+    Q4_VA_DENY_VA_COLLISION      = 12 /* llama.cpp#36343: overlapping/duplicate 64-bit DSP VA */
 } q4_va_deny_reason_t;
 
 typedef struct q4_va_ledger_entry_s {
@@ -424,6 +425,15 @@ bool q4_vmem_policy_set_pinned(q4_vmem_policy_t *p, uint64_t key, bool pinned);
 void q4_vmem_policy_get_stats(const q4_vmem_policy_t *p, q4_vmem_stats_t *out);
 
 const char *q4_vmem_tier_name(q4_vmem_tier_t tier);
+
+/* llama.cpp #36343/#36494: Full 64-bit bit-56 preserving Hexagon buffer/VA hash
+ * (eliminates 32-bit truncation 4 GiB collisions on 40-bit/64-bit addresses) +
+ * strict 64-mapping hardware slot cap helper. */
+uint64_t q4_va_hash_key_u64(uint64_t va_or_addr, uint64_t size_bytes);
+bool     q4_va_ledger_check_64_mapping_cap(const q4_fastrpc_va_ledger_t *ledger,
+                                           uint64_t dsp_va,
+                                           uint64_t size_bytes,
+                                           q4_va_deny_reason_t *out_reason);
 
 #ifdef __cplusplus
 }

@@ -149,7 +149,75 @@ const char *q4_tlb_reason_name(q4_tlb_reason_t r) {
         case Q4_TLB_PERIODIC_CYCLE:  return "periodic_cycle";
         case Q4_TLB_GRAM_STAGNATION: return "gram_stagnation";
         case Q4_TLB_VOCAB_COLLAPSE:  return "vocab_collapse";
+        case Q4_TLB_WRAP_LOOP_300W:  return "wrap_loop_300w";
         case Q4_TLB_NONE:
         default:                     return "none";
     }
+}
+
+static bool tlb_check_wrap_span(const int32_t *w, uint32_t n) {
+    const uint32_t span = Q4_TLB_WRAP_SPAN_LEN;
+    if (n < 2u * span) return false;
+    const int32_t *tail = w + (n - span);
+    const uint32_t limit = n - 2u * span;
+    for (uint32_t j = 0u; j <= limit; ++j) {
+        if (w[j] == tail[0] && w[j + span - 1u] == tail[span - 1u] &&
+            memcmp(w + j, tail, (size_t)span * sizeof(int32_t)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool q4_tlb_push_piece(q4_think_loop_breaker_t *lb,
+                       int32_t token_id,
+                       const char *piece_utf8,
+                       size_t piece_len,
+                       int stream_kind,
+                       bool sacred_quran_mode) {
+    if (!lb || !lb->enabled) return false;
+    if (sacred_quran_mode) return false; /* 100% Sacred Quran verbatim isolation */
+
+    bool base_hit = q4_tlb_push_token(lb, token_id, stream_kind);
+    if (base_hit) return true;
+
+    if (stream_kind != 1 && stream_kind != 2) return lb->wrap_triggered;
+
+    /* Count UTF-8 whitespace-delimited words for Edge0 #237 300-word wrap threshold */
+    if (piece_utf8 && piece_len > 0u) {
+        for (size_t i = 0u; i < piece_len; ++i) {
+            unsigned char c = (unsigned char)piece_utf8[i];
+            bool is_ws = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+            if (!is_ws && !lb->wrap_prev_in_word) {
+                lb->wrap_words_seen++;
+                lb->wrap_prev_in_word = true;
+            } else if (is_ws) {
+                lb->wrap_prev_in_word = false;
+            }
+        }
+    } else {
+        lb->wrap_words_seen++;
+    }
+
+    if (lb->wrap_ring_len >= Q4_TLB_WINDOW_CAP) {
+        const uint32_t keep = Q4_TLB_WINDOW_CAP - 128u;
+        memmove(lb->wrap_ring, lb->wrap_ring + (Q4_TLB_WINDOW_CAP - keep),
+                (size_t)keep * sizeof(int32_t));
+        lb->wrap_ring_len = keep;
+    }
+    lb->wrap_ring[lb->wrap_ring_len++] = token_id;
+
+    if (!lb->wrap_triggered && lb->wrap_words_seen >= Q4_TLB_WRAP_WORD_THRESH) {
+        if (tlb_check_wrap_span(lb->wrap_ring, lb->wrap_ring_len)) {
+            lb->wrap_triggered = true;
+            lb->triggered      = true;
+            lb->reason         = Q4_TLB_WRAP_LOOP_300W;
+            return true;
+        }
+    }
+    return lb->wrap_triggered && !lb->broken;
+}
+
+bool q4_tlb_wrap_recovery_triggered(const q4_think_loop_breaker_t *lb) {
+    return (lb != NULL) && lb->enabled && lb->wrap_triggered;
 }

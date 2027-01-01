@@ -30,12 +30,16 @@ extern "C" {
 #define Q4_TLB_STAGNATION_MIN_TOK 288u
 #define Q4_TLB_COLLAPSE_WINDOW    128u
 #define Q4_TLB_COLLAPSE_MAX_UNIQ  8u
+/* Edge0 #237/#341: 300-word "wrap" loop recovery detector */
+#define Q4_TLB_WRAP_WORD_THRESH   300u
+#define Q4_TLB_WRAP_SPAN_LEN      48u
 
 typedef enum q4_tlb_reason {
     Q4_TLB_NONE              = 0,
     Q4_TLB_PERIODIC_CYCLE    = 1, /* period p in [4..64] repeated >= 4 consecutive cycles */
     Q4_TLB_GRAM_STAGNATION   = 2, /* 32-gram repeated >= 3 times inside trailing 384 think toks */
-    Q4_TLB_VOCAB_COLLAPSE    = 3  /* <= 8 unique tokens across trailing 128 think tokens */
+    Q4_TLB_VOCAB_COLLAPSE    = 3, /* <= 8 unique tokens across trailing 128 think tokens */
+    Q4_TLB_WRAP_LOOP_300W    = 4  /* Edge0 #237: >= 300-word degenerate wrap loop recovery */
 } q4_tlb_reason_t;
 
 typedef struct q4_think_loop_breaker {
@@ -49,6 +53,12 @@ typedef struct q4_think_loop_breaker {
     uint32_t        total_think_toks; /* total committed thought tokens observed */
     uint32_t        win_len;          /* valid tokens currently stored in win[] */
     int32_t         win[Q4_TLB_WINDOW_CAP];
+    /* Edge0 #237/#341: word-level wrap loop tracking (300+ word degenerate cycles) */
+    uint32_t        wrap_words_seen;
+    uint32_t        wrap_ring_len;
+    bool            wrap_prev_in_word;
+    bool            wrap_triggered;
+    int32_t         wrap_ring[Q4_TLB_WINDOW_CAP];
 } q4_think_loop_breaker_t;
 
 /* Initialize loop-breaker state.
@@ -66,6 +76,19 @@ void q4_tlb_reset(q4_think_loop_breaker_t *lb, bool start_in_think);
  * `stream_kind`: 0 = control/special, 1 = inside <think>, 2 = visible final answer.
  * Returns true if the loop-breaker is currently triggered and waiting to inject </think>. */
 bool q4_tlb_push_token(q4_think_loop_breaker_t *lb, int32_t token_id, int stream_kind);
+
+/* Edge0 #237/#341: Observe decoded UTF-8 token piece alongside token_id for 300-word
+ * "wrap" loop recovery (catches long-period reasoning/visible wrap cycles).
+ * Never fires when sacred_quran_mode is true! */
+bool q4_tlb_push_piece(q4_think_loop_breaker_t *lb,
+                       int32_t token_id,
+                       const char *piece_utf8,
+                       size_t piece_len,
+                       int stream_kind,
+                       bool sacred_quran_mode);
+
+/* True iff Edge0 #237 300-word wrap loop recovery triggered. */
+bool q4_tlb_wrap_recovery_triggered(const q4_think_loop_breaker_t *lb);
 
 /* True iff loop was triggered inside <think>, think_end_id is valid, and </think> has not yet been injected. */
 bool q4_tlb_should_inject_close(const q4_think_loop_breaker_t *lb);

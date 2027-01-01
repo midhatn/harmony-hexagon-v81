@@ -3765,17 +3765,69 @@ static __attribute__((noinline, unused)) uint32_t qsa_m_topk_emit_equal_tie(
 }
 #endif /* __hexagon__ && __HVX__ && __HVX_LENGTH__ == 128 */
 
+/* qsa-hisparse #6: Hard fast_topk upper bound (4096) + zero-scratch exact min-heap
+ * fallback so inputs with n > 4096 or tight scratch_cap_u32 NEVER overflow scratch_u32! */
+#define Q4_QSA_FAST_TOPK_MAX_N 4096u
+
+static inline int qsa_m_topk_cand_worse(uint32_t uk_a, uint32_t blk_a,
+                                        uint32_t uk_b, uint32_t blk_b) {
+    return (uk_a < uk_b) || (uk_a == uk_b && blk_a > blk_b);
+}
+
+static __attribute__((noinline, unused)) uint32_t qsa_m_topk_emit_exact_bounded_heap(
+    const float *in_scores, const uint32_t *in_blks, uint32_t n, uint32_t k_cap,
+    float *out_scores, uint32_t *out_blks) {
+    uint32_t h_uk[516];
+    uint32_t hsz = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const float    sc  = in_scores[i];
+        const uint32_t blk = in_blks[i];
+        const uint32_t uk  = qsa_m_f32_to_ukey32_scalar(sc);
+        if (hsz < k_cap) {
+            uint32_t pos = hsz++;
+            while (pos > 0u) {
+                const uint32_t p = (pos - 1u) >> 1;
+                if (!qsa_m_topk_cand_worse(uk, blk, h_uk[p], out_blks[p])) break;
+                h_uk[pos]       = h_uk[p];
+                out_blks[pos]   = out_blks[p];
+                out_scores[pos] = out_scores[p];
+                pos = p;
+            }
+            h_uk[pos]       = uk;
+            out_blks[pos]   = blk;
+            out_scores[pos] = sc;
+        } else if (qsa_m_topk_cand_worse(h_uk[0], out_blks[0], uk, blk)) {
+            uint32_t pos = 0u;
+            for (;;) {
+                const uint32_t l = (pos << 1) + 1u;
+                if (l >= hsz) break;
+                const uint32_t r = l + 1u;
+                const uint32_t w = (r < hsz && qsa_m_topk_cand_worse(h_uk[r], out_blks[r], h_uk[l], out_blks[l]))
+                                 ? r : l;
+                if (!qsa_m_topk_cand_worse(h_uk[w], out_blks[w], uk, blk)) break;
+                h_uk[pos]       = h_uk[w];
+                out_blks[pos]   = out_blks[w];
+                out_scores[pos] = out_scores[w];
+                pos = w;
+            }
+            h_uk[pos]       = uk;
+            out_blks[pos]   = blk;
+            out_scores[pos] = sc;
+        }
+    }
+    return hsz;
+}
+
 /* K6 (MobiInfer#391/#601/#806): Exact 2-Bit HVX Top-K (k16/k32, BR_MAX=32) + Pairwise vdeal
  * Dual-Threshold Mask Emitter! Selects EXACT top k_cap (<= 516) items from (in_scores, in_blks)
  * with 100% BIT-EXACT tie-breaking (score DESC, blk ASC, -0.0f==+0.0f, NaN rejected).
- * Caller supplies scratch_u32 of >= (n + 1548) uint32_t elems (minimum), or >=
- * (align64(n) + max(align64(n)/2, 1548)) uint32_t elems to enable 64-lane k16 search/masks
- * (4.20x-9.77x faster on v79/v81/v85, 0 B extra permanent RAM/VTCM, allocframe <= 704 B). */
+ * qsa-hisparse #6: Enforces n <= Q4_QSA_FAST_TOPK_MAX_N (4096) and scratch_cap_u32 bounds,
+ * falling back seamlessly to qsa_m_topk_emit_exact_bounded_heap with 0 buffer overflow! */
 static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact_ex(
     const float *in_scores, const uint32_t *in_blks, uint32_t n, uint32_t k_cap,
     uint32_t *scratch_u32, size_t scratch_cap_u32,
     float *out_scores, uint32_t *out_blks) {
-    if (!in_scores || !in_blks || !scratch_u32 || !out_scores || !out_blks || n == 0u || k_cap == 0u) {
+    if (!in_scores || !in_blks || !out_scores || !out_blks || n == 0u || k_cap == 0u) {
         return 0u;
     }
     if (k_cap > 516u) k_cap = 516u;
@@ -3785,8 +3837,14 @@ static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact_ex(
         return n;
     }
 
+    const size_t n_pad64  = ((size_t)n + 63u) & ~(size_t)63u;
+    const size_t min_need = n_pad64 + 1548u;
+    if (!scratch_u32 || n > Q4_QSA_FAST_TOPK_MAX_N || scratch_cap_u32 < min_need) {
+        return qsa_m_topk_emit_exact_bounded_heap(in_scores, in_blks, n, k_cap,
+                                                  out_scores, out_blks);
+    }
+
 #if defined(__hexagon__) && defined(__HVX__) && (__HVX_LENGTH__ == 128)
-    const size_t n_pad64    = ((size_t)n + 63u) & ~(size_t)63u;
     const size_t k16_u32    = n_pad64 >> 1;
     uint32_t    *ukey_scr   = scratch_u32;
     /* k16 is only live when stop_bit >= 16 (bracket <= 32 lives on stack); if stop_bit < 0

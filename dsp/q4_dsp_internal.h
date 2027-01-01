@@ -576,6 +576,27 @@ typedef int (*q4_host_kv_load_fn)(void *user, uint32_t slot, uint32_t pos,
 /* Wave-9 Pillar 1: Optional synchronous KV mailbox handler for host-ref 1M paging tests. */
 typedef int (*q4_host_kv_mb_fn)(void *user, q4_miss_mailbox_t *mb);
 
+/* qsa-hisparse #11: 8-slot dual-pending C4 index group tracker (prevents token-286
+ * divergence across chunk/prefix-restore/speculative boundaries). */
+#define Q4_QSA_C4_PENDING_SLOTS 8u
+
+typedef struct {
+    uint32_t blk_id;
+    uint8_t  filled_mask;    /* bitmask of tokens 0..3 populated in this C4 group */
+    uint8_t  dual_pending;   /* 1 when staged across an active prefix/speculative boundary */
+    uint8_t  committed;      /* 1 once all 4 tokens pooled & written to ix_pooled */
+    uint8_t  pad0;
+} q4_qsa_c4_pending_slot_t;
+
+typedef struct {
+    q4_qsa_c4_pending_slot_t slots[Q4_QSA_C4_PENDING_SLOTS];
+    uint32_t                 head;
+    uint32_t                 active_dual_count;
+    uint32_t                 committed_prefix_len;
+    uint8_t                  prefix_valid;
+    uint8_t                  pad[3];
+} q4_qsa_c4_pending_ring_t;
+
 /* Per-layer QSA indexer runtime state (10 trunk + 1 MTP = 11 instances). */
 typedef struct {
     float    *ix_pooled;          /* [(ix_cap_blocks) * 128] FP32 (lazily grown or external) */
@@ -602,6 +623,8 @@ typedef struct {
     /* Wave-9 Pillar 1: 4-block recent BF16 mirror for EXT_VA40 causal tail scoring */
     uint32_t  ext40_rec_blk[4];
     uint16_t  ext40_rec_bf16[4][Q4_QSA_IDX_DIM];
+    /* Harmony v5.0 (qsa-hisparse #11): 8-slot dual-pending C4 index group tracker */
+    q4_qsa_c4_pending_ring_t c4_pending;
 } q4_qsa_idx_state_t;
 
 /* Non-mutating verify replay record (saves ~60 MiB DDR checkpoint writes!). */
@@ -1915,6 +1938,12 @@ int      q4_deltanet_flush_deferred(q4_engine_ctx_t *ctx);
 void     q4_deltanet_flush_deferred_and_drop(q4_engine_ctx_t *ctx);
 void     q4_deltanet_drop_deferred(q4_engine_ctx_t *ctx);
 void     q4_deltanet_ckpt_note_bf16(const q4_state_desc_t *st, const void *ckpt_buf, uint32_t bf16_mask);
+
+/* Harmony v5.0 (qsa-hisparse #13): GDN handoff flush guard before QSA/snapshot/verify boundaries. */
+#define Q4_GDN_HANDOFF_FLUSH_DEFERRED    (1u << 0)
+#define Q4_GDN_HANDOFF_MATERIALIZE_F32   (1u << 1)
+#define Q4_GDN_HANDOFF_DCACHE_CLEAN      (1u << 2)
+int      q4_deltanet_guard_handoff_flush(q4_engine_ctx_t *ctx, uint32_t handoff_flags);
 uint32_t q4_deltanet_ckpt_lookup_bf16(const q4_state_desc_t *st, const void *ckpt_buf);
 int      q4_deltanet_proj_ba_ws_f16(q4_engine_ctx_t *ctx,
                                     const q4_tensor_view_t *w_beta,
