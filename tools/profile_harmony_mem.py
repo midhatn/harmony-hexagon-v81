@@ -5,7 +5,7 @@
 
 Track 4.2-9D: Executes repeat runs of Harmony engine workloads across all five
 pillars — LLM (`q4-npu`), Image (`q4-img` / FLUX.2), Voice (`q4-audio` /
-Cohere + Supertonic-3), OCR (`q4-ocr` / Nuqta & Waraqa), and AV Video
+Cohere 2.0 + Smart Turn v3.2), OCR (`q4-ocr` / Waraqa), and AV Video
 (`q4-av-video`) — on either a local Linux host or an ADB-connected Android
 device (`--adb-serial <DEVICE_SERIAL>`).
 
@@ -1982,34 +1982,20 @@ def build_modality_presets(
                 modality="voice",
                 cmd=(
                     f"{shlex.quote(q4_audio)} "
-                    f"--asr {shlex.quote(model_dir + '/cohere_transcribe_2.q4aud')} "
+                    f"--asr {shlex.quote(model_dir + '/cohere_transcribe_2_nano.q4aud')} "
                     f"--wav {shlex.quote(assets_dir + '/sample_bilingual.wav')} "
                     f"--lang auto --threads 6"
-                ),
-                env=dict(env),
-            ),
-            WorkloadSpec(
-                label="voice_supertonic3_tts",
-                modality="voice",
-                cmd=(
-                    f"{shlex.quote(q4_audio)} "
-                    f"--tts {shlex.quote(model_dir + '/supertonic3.q4aud')} "
-                    f"--text 'Harmony offline speech synthesis test.' "
-                    f"--tts-lang en --tts-speed 1.0 "
-                    f"--out-wav {shlex.quote(out_dir + '/st3_scorecard.wav')} "
-                    f"--threads 6 "
-                    f"&& rm -f {shlex.quote(out_dir + '/st3_scorecard.wav')}"
                 ),
                 env=dict(env),
             ),
         ],
         "ocr": [
             WorkloadSpec(
-                label="ocr_nuqta_waraqa",
+                label="ocr_waraqa_turath",
                 modality="ocr",
                 cmd=(
                     f"{shlex.quote(q4_ocr)} "
-                    f"--model {shlex.quote(model_dir + '/nuqta_0.8b.q4vlocr')} "
+                    f"--model {shlex.quote(model_dir + '/waraqa_turath_h96_q8.q4ocr')} "
                     f"--image {shlex.quote(assets_dir + '/sample_page.png')} "
                     f"--threads 4 --json"
                 ),

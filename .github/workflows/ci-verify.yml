@@ -172,11 +172,10 @@ jobs:
               pathlib.Path("tests"),
               pathlib.Path("tools"),
               pathlib.Path("hw_quant/audio"),
-              pathlib.Path("hw_quant/dflash2_v5"),
               pathlib.Path("hw_quant/image"),
               pathlib.Path("hw_quant/ocr"),
-              pathlib.Path("hw_quant/v6"),
               pathlib.Path("hw_quant/v7"),
+              pathlib.Path("hw_quant/v7/_compat"),
               pathlib.Path("hw_quant/video"),
           ]
           count = 0
@@ -735,9 +734,11 @@ jobs:
             cat "${LOG_DIR}/lane_b.log"
             [[ "${rc_1}" -eq 0 && "${rc_2}" -eq 0 ]]
           else
+            mapfile -t V7_TESTS < <(ls -1 hw_quant/v7/test_*.py | sort)
+            MID=$(( (${#V7_TESTS[@]} + 1) / 2 ))
             (
               set -euo pipefail
-              for t in hw_quant/dflash2_v5/test_*.py; do
+              for t in "${V7_TESTS[@]:0:${MID}}"; do
                 echo "=== Running ${t} ==="
                 if grep -q "unittest.TestCase" "${t}"; then
                   python3 -B -m unittest "${t}"
@@ -750,7 +751,7 @@ jobs:
 
             (
               set -euo pipefail
-              for t in hw_quant/v6/test_*.py hw_quant/v7/test_*.py; do
+              for t in "${V7_TESTS[@]:${MID}}"; do
                 echo "=== Running ${t} ==="
                 if grep -q "unittest.TestCase" "${t}"; then
                   python3 -B -m unittest "${t}"
@@ -766,15 +767,15 @@ jobs:
             wait "${pid_2}"; rc_2=$?
             set -e
 
-            echo "--- Lane C: dflash2_v5 (rc=${rc_1}) ---"
+            echo "--- Lane C: hw_quant/v7 part 1/2 (rc=${rc_1}) ---"
             cat "${LOG_DIR}/lane_c.log"
-            echo "--- Lane D: v6 + v7 (rc=${rc_2}) ---"
+            echo "--- Lane D: hw_quant/v7 part 2/2 (rc=${rc_2}) ---"
             cat "${LOG_DIR}/lane_d.log"
             [[ "${rc_1}" -eq 0 && "${rc_2}" -eq 0 ]]
           fi
 
   hw-quant-python:
-    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, v6, v7, video)
+    name: Python hw_quant Unit Suites (audio, image, ocr, v7, video)
     needs: [changes, hw-quant-python-shard]
     if: always() && !cancelled()
     runs-on: ubuntu-latest

@@ -52,9 +52,8 @@ import numpy as np
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = THIS_DIR.parent.parent
-HW_QUANT_V4_DIR = REPO_ROOT / "hw_quant" / "v4"
-for _p in (str(THIS_DIR), str(HW_QUANT_V4_DIR)):
+COMPAT_DIR = THIS_DIR / "_compat"
+for _p in (str(THIS_DIR), str(COMPAT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 

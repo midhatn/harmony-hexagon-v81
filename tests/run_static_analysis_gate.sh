@@ -204,7 +204,7 @@ if [[ "${RUN_SANITIZER}" == "1" ]]; then
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/dsp_img" \
                 -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_ocr" \
                 -I"${ROOT_DIR}/src_audio" \
-                -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+                -I"${ROOT_DIR}/hw_quant/engram" \
                 -c "${ROOT_DIR}/tests/formal/cbmc_contracts.c" -o "${SAN_OBJ_DIR}/cbmc_contracts.o" && \
             "${SAN_CC}" ${SAN_COMMON} -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
                 -c "${ROOT_DIR}/src_img/q4_img_loader.c" -o "${SAN_OBJ_DIR}/q4_img_loader.o" && \
@@ -309,7 +309,7 @@ if [[ "${RUN_CBMC}" == "1" ]]; then
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/dsp_img" \
                 -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_ocr" \
                 -I"${ROOT_DIR}/src_audio" \
-                -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+                -I"${ROOT_DIR}/hw_quant/engram" \
                 --function "${fn}" "${CBMC_DROP_UNUSED[@]}" \
                 --bounds-check --pointer-check --div-by-zero-check \
                 "${CBMC_OVF_FLAGS[@]}" \
@@ -370,10 +370,14 @@ if [[ "${RUN_ANALYZER}" == "1" ]]; then
         mkdir -p "${GEN_INC}"
         if [[ -f "${ROOT_DIR}/src/build/web_index_hex.h" ]]; then
             cp "${ROOT_DIR}/src/build/web_index_hex.h" "${GEN_INC}/web_index_hex.h"
-        elif [[ -f "${ROOT_DIR}/web/index.html" ]]; then
+        else
             python3 -B - "${ROOT_DIR}/web/index.html" "${GEN_INC}/web_index_hex.h" <<'PYEOF'
-import sys
-data = open(sys.argv[1], "rb").read()
+import os, sys
+data = (
+    open(sys.argv[1], "rb").read()
+    if os.path.isfile(sys.argv[1])
+    else b"<!doctype html><html><body><h1>Harmony q4-npu</h1></body></html>"
+)
 out = [
     "#ifndef Q4_WEB_INDEX_HEX_H\n#define Q4_WEB_INDEX_HEX_H\n",
     "#include <stddef.h>\n#include <stdint.h>\n",
@@ -463,7 +467,7 @@ PYEOF
                 [[ -f "${tf}" ]] && TOOLS_SRCS+=("${tf}")
             done
             if [[ ${#TOOLS_SRCS[@]} -gt 0 ]]; then
-                TOOLS_FLAGS="-std=c11 -O1 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/tools -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
+                TOOLS_FLAGS="-std=c11 -O1 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/tools -I${ROOT_DIR}/hw_quant/engram"
                 append_module_tus "tools" "${TOOLS_FLAGS}" "${TOOLS_SRCS[@]}"
             fi
         fi
@@ -486,7 +490,7 @@ PYEOF
                 [[ -f "${df}" ]] && DSP_SRCS+=("${df}")
             done
             if [[ ${#DSP_SRCS[@]} -gt 0 ]]; then
-                DSP_FLAGS="-std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DQ4_HOST_REF -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/dsp_img -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
+                DSP_FLAGS="-std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DQ4_HOST_REF -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/dsp_img -I${ROOT_DIR}/hw_quant/engram"
                 append_module_tus "dsp" "${DSP_FLAGS}" "${DSP_SRCS[@]}"
             fi
         fi

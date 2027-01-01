@@ -1995,17 +1995,24 @@ static int test_v152_kernels(q4_img_session_t *sess) {
         w_bad_sg.qtype       = Q4_IMG_QT_FP8_E4M3;
         w_bad_sg.layout_mode = Q4_LAYOUT_ROW_MAJOR;
         w_bad_sg.scale_group = 32u;
-        q4_img_gemm_out_t out_bad;
-        int rc_sg = q4_img_gemm_prep_rowslice_out(&w_bad_sg, 0u, 64u, NULL, 64u, 0u, &out_bad);
+        q4_img_gemm_multi_out_t out_bad;
+        memset(&out_bad, 0, sizeof(out_bad));
+        int rc_sg = q4_img_gemm_prep_rowslice_out(&w_bad_sg, 0u, 64u, &out_bad);
 
         q4_img_weight_ref_t w_bad_k = w_bad_sg;
         w_bad_k.scale_group = 64u;
         w_bad_k.k_cols      = 96u;
-        int rc_k = q4_img_gemm_prep_rowslice_out(&w_bad_k, 0u, 64u, NULL, 64u, 0u, &out_bad);
+        int rc_k = q4_img_gemm_prep_rowslice_out(&w_bad_k, 0u, 64u, &out_bad);
 
-        int ok_414 = (rc_sg == Q4_ERR_INVALID_ARG && rc_k == Q4_ERR_INVALID_ARG);
-        printf("[V152] %-26s rc_sg=%d rc_k=%d %s\n",
-               "FP8_ROW_SLICE_SG64_GUARD", rc_sg, rc_k, ok_414 ? "PASS" : "FAIL");
+        q4_img_weight_ref_t w_ok = w_bad_sg;
+        w_ok.scale_group = 64u;
+        w_ok.k_cols      = 128u;
+        int rc_ok = q4_img_gemm_prep_rowslice_out(&w_ok, 32u, 64u, &out_bad);
+
+        int ok_414 = (rc_sg == Q4_ERR_INVALID_ARG && rc_k == Q4_ERR_INVALID_ARG &&
+                      rc_ok == Q4_OK && out_bad.override_scales_va64 == (0x10000ULL + 128ULL * 128ULL + 32ULL * 2ULL * 4ULL));
+        printf("[V152] %-26s rc_sg=%d rc_k=%d rc_ok=%d %s\n",
+               "FP8_ROW_SLICE_SG64_GUARD", rc_sg, rc_k, rc_ok, ok_414 ? "PASS" : "FAIL");
         if (!ok_414) fails++;
     }
 

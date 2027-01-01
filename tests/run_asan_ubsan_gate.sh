@@ -90,10 +90,14 @@ GEN_INC="${BUILD_DIR}/gen_inc"
 mkdir -p "${GEN_INC}"
 if [[ -f "${ROOT_DIR}/src/build/web_index_hex.h" ]]; then
     cp "${ROOT_DIR}/src/build/web_index_hex.h" "${GEN_INC}/web_index_hex.h"
-elif [[ -f "${ROOT_DIR}/web/index.html" ]]; then
+else
     python3 -B - "${ROOT_DIR}/web/index.html" "${GEN_INC}/web_index_hex.h" <<'PYEOF'
-import sys
-data = open(sys.argv[1], "rb").read()
+import os, sys
+data = (
+    open(sys.argv[1], "rb").read()
+    if os.path.isfile(sys.argv[1])
+    else b"<!doctype html><html><body><h1>Harmony q4-npu</h1></body></html>"
+)
 out = [
     "#ifndef Q4_WEB_INDEX_HEX_H\n#define Q4_WEB_INDEX_HEX_H\n",
     "#include <stddef.h>\n#include <stdint.h>\n",
@@ -431,7 +435,7 @@ if suite_enabled "fuzz"; then
     # shellcheck disable=SC2086
     "${CC}" ${SAN_FLAGS} -Wall -Wextra -Werror -Wno-unknown-pragmas -DQ4_HOST_REF \
         -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" \
-        -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+        -I"${ROOT_DIR}/hw_quant/engram" \
         -c "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c" \
         -o "${BUILD_DIR}/q4_dequant_bridge.c.o"
 
@@ -534,7 +538,7 @@ if suite_enabled "fuzz"; then
             # shellcheck disable=SC2086
             clang ${LF_SAN} -Wall -Wextra -Wno-unknown-pragmas -DQ4_HOST_REF \
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" \
-                -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+                -I"${ROOT_DIR}/hw_quant/engram" \
                 -c "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c" -o "${LF_DIR}/q4_dequant_bridge.c.o"
             LF_OBJS+=("${LF_DIR}/q4_dequant_bridge.c.o")
             for s in q4_img_loader.c q4_img_math.c q4_img_flux2k_v8.c q4_img_scheduler.c q4_img_vae.c q4_img_fastrpc.c; do

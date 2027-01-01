@@ -44,10 +44,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 THIS_DIR = Path(__file__).resolve().parent
-HW_QUANT_DIR = THIS_DIR.parent
-V5_DIR = HW_QUANT_DIR / "v5"
-V6_DIR = HW_QUANT_DIR / "v6"
-for _d in (str(THIS_DIR), str(V6_DIR), str(V5_DIR)):
+V5_DIR = THIS_DIR / "_compat"
+V6_DIR = THIS_DIR / "_compat"
+for _d in (str(THIS_DIR), str(V6_DIR)):
     if _d not in sys.path:
         sys.path.insert(0, _d)
 

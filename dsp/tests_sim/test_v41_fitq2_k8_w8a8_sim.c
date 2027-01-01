@@ -51,7 +51,7 @@ extern void *memalign(size_t alignment, size_t size);
 #include "q4_fitq_v81.h"
 #include "hvx_fitq2_v81.h"
 #include "q4_vtcm_layout.h"
-#include "../../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 
 #ifndef Q4_FITQ_HMX_W8A8_MIN_BK
 #define Q4_FITQ_HMX_W8A8_MIN_BK 33u

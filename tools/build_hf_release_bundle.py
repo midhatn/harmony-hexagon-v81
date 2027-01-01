@@ -112,14 +112,12 @@ DEFAULT_CANONICAL_NAMES = {
 
 # Exact recipe scripts packaged under `<out-dir>/recipe/` (relative to repo root)
 RECIPE_SOURCES: Tuple[Tuple[str, str, bool], ...] = (
-    ("hw_quant/v4/colab_v4_v104_driver.py", "colab_v4_v104_driver.py", True),
-    ("hw_quant/v4/merge_v4_fitq_q4rm.py", "merge_v4_fitq_q4rm.py", True),
-    ("hw_quant/v4/fitq_ref.h", "fitq_ref.h", True),
-    ("hw_quant/v4/export_ac_dense_sidecars.py", "export_ac_dense_sidecars.py", True),
-    ("hw_quant/v4/eval_engram_q4_ceiling.py", "eval_engram_q4_ceiling.py", True),
+    ("include/fitq_ref.h", "fitq_ref.h", True),
+    ("include/fitq2_ref.h", "fitq2_ref.h", True),
+    ("hw_quant/v7/fitq2_manifest_reader.py", "fitq2_manifest_reader.py", True),
+    ("hw_quant/v7/pack_v7_fitq2_q4rm.py", "pack_v7_fitq2_q4rm.py", True),
     ("tools/pack_p12_q4rm.py", "pack_p12_q4rm.py", True),
     ("hw_quant/engram/pack_engram_page4k_q4.py", "pack_engram_page4k_q4.py", True),
-    ("hw_quant/v4/rco_fitq_gate.py", "rco_fitq_gate.py", False),
     ("hw_quant/engram/engram_page4k_ref.h", "engram_page4k_ref.h", False),
     ("hw_quant/engram/pack_engram_page4k_i8.py", "pack_engram_page4k_i8.py", False),
 )
@@ -1025,8 +1023,8 @@ def verify_staged_bundle(
     if sums_lines != expected_sums:
         raise ValueError("SHA256SUMS.txt does not match manifest.json entries 1:1")
     for req_rec in (
-        "colab_v4_v104_driver.py", "merge_v4_fitq_q4rm.py", "fitq_ref.h",
-        "export_ac_dense_sidecars.py", "eval_engram_q4_ceiling.py",
+        "fitq_ref.h", "fitq2_ref.h",
+        "fitq2_manifest_reader.py", "pack_v7_fitq2_q4rm.py",
         "pack_p12_q4rm.py", "pack_engram_page4k_q4.py", "REPRODUCE.md",
     ):
         if not (recipe_dir / req_rec).is_file():
@@ -1251,8 +1249,8 @@ def run_selftest() -> None:
 
         # Verify ALL required recipe/ files, LICENSE, NOTICE, SHA256SUMS.txt, and YAML frontmatter in README.md
         for req_recipe in (
-            "colab_v4_v104_driver.py", "merge_v4_fitq_q4rm.py", "fitq_ref.h",
-            "export_ac_dense_sidecars.py", "eval_engram_q4_ceiling.py",
+            "fitq_ref.h", "fitq2_ref.h",
+            "fitq2_manifest_reader.py", "pack_v7_fitq2_q4rm.py",
             "pack_p12_q4rm.py", "pack_engram_page4k_q4.py", "eval_kld.json", "REPRODUCE.md",
         ):
             assert (out_dir / "recipe" / req_recipe).is_file(), f"Missing recipe/{req_recipe}"

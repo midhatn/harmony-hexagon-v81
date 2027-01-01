@@ -20,9 +20,9 @@
 #include "q4_fitq_v81.h"
 #include "hvx_fitq2_v81.h"
 #include "q4_act_l1d.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 #ifndef __hexagon__
-#include "../hw_quant/v4/fitq_ref.h"
+#include "fitq_ref.h"
 #endif
 #include <stdlib.h>
 #include <string.h>

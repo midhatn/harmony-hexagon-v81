@@ -43,10 +43,9 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
 THIS_DIR = Path(__file__).resolve().parent
-HW_QUANT_DIR = THIS_DIR.parent
-V6_DIR = HW_QUANT_DIR / "v6"
-if str(V6_DIR) not in sys.path:
-    sys.path.insert(0, str(V6_DIR))
+COMPAT_DIR = THIS_DIR / "_compat"
+if str(COMPAT_DIR) not in sys.path:
+    sys.path.insert(0, str(COMPAT_DIR))
 
 import build_v6b_calib as b6  # noqa: E402
 

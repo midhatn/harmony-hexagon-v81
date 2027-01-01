@@ -30,11 +30,6 @@ src/build/
 src_img/build/
 src_ocr/build/
 src_audio/build/
-src_reflex/build/
-probe/build/
-bench_scaling/build/
-bench_scaling/tmp/
-bench_scaling/bench_harmony_scaling
 tools/q4_recv_arm64
 q4-npu
 q4-img

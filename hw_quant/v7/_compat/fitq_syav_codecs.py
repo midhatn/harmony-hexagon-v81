@@ -722,6 +722,7 @@ def run_selftest() -> int:
     print("=== Harmony Quant v4 FITQ SyAv/Q3 Exact Int8 Parity & Unit Self-Test ===")
     print("  (Synthetic random tiles/matrices used strictly for bit-exact parity & shape verification.)")
     this_dir = Path(__file__).resolve().parent
+    inc_dir = this_dir.parents[2] / "include"
     gcc = _find_gcc()
     ext = ".dll" if os.name == "nt" else ".so"
     rng = np.random.default_rng(20261209)
@@ -731,7 +732,7 @@ def run_selftest() -> int:
         so_path = Path(td) / f"harness{ext}"
         c_path.write_text(_C_HARNESS, encoding="utf-8")
         cmd = [gcc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-shared",
-               f"-I{this_dir}", str(c_path), "-o", str(so_path)]
+               f"-I{inc_dir}", str(c_path), "-o", str(so_path)]
         if os.name != "nt":
             cmd.insert(1, "-fPIC")
         subprocess.run(cmd, check=True)

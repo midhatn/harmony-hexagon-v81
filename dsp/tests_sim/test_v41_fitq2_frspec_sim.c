@@ -43,7 +43,7 @@ extern void *memalign(size_t alignment, size_t size);
 #include "q4_flashadapter_kv.h"
 #include "q4_turboquant_kv.h"
 #include "q4_vtcm_layout.h"
-#include "../../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 
 extern int q4_qsa_tq_k4v3_pack_page(uint16_t layer_slot,
                                     uint32_t page_id,

@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FITQ2_HDR = REPO_ROOT / "hw_quant" / "v4" / "fitq2_ref.h"
+FITQ2_HDR = REPO_ROOT / "include" / "fitq2_ref.h"
 C11_TEST_SRC = REPO_ROOT / "hw_quant" / "v7" / "test_fitq2_conformance.c"
 
 # Frozen FITQ 2.0 hash multipliers (FORMAT.md §2)
@@ -444,7 +444,6 @@ class TestFitq2Conformance(unittest.TestCase):
             cmd_std = [
                 cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 f"-I{REPO_ROOT / 'include'}",
-                f"-I{REPO_ROOT / 'hw_quant' / 'v4'}",
                 str(C11_TEST_SRC), "-lm", "-o", str(exe_std),
             ]
             c_res = subprocess.run(cmd_std, capture_output=True, text=True)
@@ -466,7 +465,6 @@ class TestFitq2Conformance(unittest.TestCase):
                 "-DQ4_TEST_LINK_DEQUANT_REF",
                 f"-I{REPO_ROOT / 'include'}",
                 f"-I{REPO_ROOT / 'dsp'}",
-                f"-I{REPO_ROOT / 'hw_quant' / 'v4'}",
                 str(C11_TEST_SRC),
                 str(REPO_ROOT / "dsp" / "q4_dequant_ref.c"),
                 str(REPO_ROOT / "dsp" / "q4_iq_tables.c"),

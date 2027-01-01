@@ -32,7 +32,7 @@ extern void *memalign(size_t alignment, size_t size);
 #include "q4_dsp_internal.h"
 #include "q4_fitq_v81.h"
 #include "hvx_fitq2_v81.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 
 static uint32_t xs32(uint32_t *st) {
     uint32_t x = *st;

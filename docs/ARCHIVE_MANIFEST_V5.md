@@ -4,19 +4,22 @@
 # Harmony v5.0 Archive Manifest (Phase 0 Track 5.0-0A / Tier-A9)
 
 This manifest records the exact pre-archive inventory, byte sizes, and SHA-256 digests
-of the historical v3/v4 research, benchmark, and legacy web trees scheduled for removal
-from `main` in **Engine PR-1b** (immediately following the PR-1 purge and dependency
-decoupling).
+of the historical v3/v4 research, benchmark, and legacy web trees archived and removed
+from `main` in **Engine PR-1b** (following PR-1 `#462` merge `ce0248f`).
 
 - **Snapshot Base Commit:** `80d322e0614e7d5310ae198e5f7c044722a016af` (`harmony-hexagon-v81` pre-v5.0)
 - **Recovery:** Every archived directory remains permanently retrievable from git history
   via `git checkout 80d322e0614e7d5310ae198e5f7c044722a016af -- <path>`.
-- **PR-1b Pre-Removal Decoupling Prerequisites:**
-  1. Relocate `hw_quant/v3/fnt_ref.h`, `hw_quant/v4/fitq_ref.h`, and
-     `hw_quant/v4/fitq2_ref.h` into `include/` and update all `#include` paths.
-  2. Decouple `hw_quant/v7/` Python helpers from `hw_quant/v4` and `hw_quant/v6` imports.
-  3. Update `src/build_host.sh` and sanitizer/static gates to emit an empty stub
-     `web_index_hex.h` cleanly when `web/index.html` is absent.
+- **PR-1b Decoupling Actions Completed:**
+  1. Relocated `hw_quant/v3/fnt_ref.h`, `hw_quant/v4/fitq_ref.h`, and
+     `hw_quant/v4/fitq2_ref.h` into `include/` and updated all `#include` paths.
+  2. Relocated the 7 self-contained Python helper/plan modules imported by `hw_quant/v7/`
+     into `hw_quant/v7/_compat/` so all `hw_quant/v7/` unit suites run with zero external
+     legacy directory dependencies.
+  3. Updated `src/build_host.sh`, `tests/run_asan_ubsan_gate.sh`, and
+     `tests/run_static_analysis_gate.sh` to emit a minimal loopback HTML stub into
+     `web_index_hex.h` when `web/index.html` is absent.
+  4. Removed `hw_quant/{v3,v4,v5,v6,dflash2_v5}`, `probe/`, `bench_scaling/`, and `web/`.
 
 ## Summary by Directory
 

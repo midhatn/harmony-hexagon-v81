@@ -145,12 +145,10 @@ V30_SPDX_PREFIXES: Tuple[str, ...] = (
     "src_ocr/",
     "src_audio/",
     "hw_quant/audio/",
-    "hw_quant/v6/",
     "hw_quant/v7/",
     "hw_quant/image/",
     "hw_quant/ocr/",
     "hw_quant/video/",
-    "hw_quant/dflash2_v5/",
     "hw_quant/test_lmhead_w2_packer.py",
     "hw_quant/pack_lmhead_w2_fwht128_sidecar.py",
     "hw_quant/lm_head_sketch_ceiling.py",
@@ -174,11 +172,9 @@ V30_HW_QUANT_GLOBS: Tuple[str, ...] = (
     "hw_quant/audio/test_*.py",
     "hw_quant/test_lmhead_w2_packer.py",
     "hw_quant/v7/test_*.py",
-    "hw_quant/v6/test_*.py",
     "hw_quant/image/test_*.py",
     "hw_quant/ocr/test_*.py",
     "hw_quant/video/test_*.py",
-    "hw_quant/dflash2_v5/test_*.py",
 )
 
 # ---------------------------------------------------------------------------

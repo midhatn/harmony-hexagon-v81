@@ -38,11 +38,11 @@ import numpy as np
 
 THIS_DIR = Path(__file__).resolve().parent
 HW_QUANT_DIR = THIS_DIR.parent
-V5_DIR = HW_QUANT_DIR / "v5"
-V6_DIR = HW_QUANT_DIR / "v6"
+V5_DIR = THIS_DIR / "_compat"
+V6_DIR = THIS_DIR / "_compat"
 REPO_ROOT = HW_QUANT_DIR.parent
 TOOLS_DIR = REPO_ROOT / "tools"
-for _d in (str(THIS_DIR), str(V6_DIR), str(V5_DIR), str(TOOLS_DIR)):
+for _d in (str(THIS_DIR), str(V6_DIR), str(TOOLS_DIR)):
     if _d not in sys.path:
         sys.path.insert(0, _d)
 
@@ -50,11 +50,69 @@ import build_stratified_frspec_vocab as frv  # noqa: E402
 import build_v7_calib as b7  # noqa: E402
 import cluster_v7_experts as cve  # noqa: E402
 import pack_p12_q4rm as p12  # noqa: E402
+import plan_v5a_width_map as p5  # noqa: E402
 import plan_v7_width_map as p7  # noqa: E402
 import probe_degrade_one_kl as pdk  # noqa: E402
 import recalibrate_router_norms_v7 as rrn  # noqa: E402
 import shutil  # noqa: E402
-import test_v6_plan as tv6  # noqa: E402
+
+
+def _make_synthetic_sens() -> dict[str, Any]:
+    """Build a strictly concave, schema-faithful synthetic sensitivity dict for offline unit testing."""
+    domains = ["code", "chat"]
+    units: dict[str, dict[str, float]] = {"head": {"t6": 0.0005, "8": 0.0001}}
+    route_counts: dict[str, dict[str, list[int]]] = {d: {} for d in domains}
+    routed_energy: dict[str, dict[str, dict[str, list[float]]]] = {
+        "gate_up": {d: {} for d in domains},
+        "down": {d: {} for d in domains},
+    }
+    expert_errors: dict[str, list[float]] = {}
+
+    def _curve(k4: float) -> dict[str, float]:
+        return {
+            "2": k4 * 15.0,
+            "2.5": k4 * 7.8,
+            "3": k4 * 4.2,
+            "3.5": k4 * 2.0,
+            "4": k4,
+            "t5": k4 * 0.25,
+            "t6": k4 * 0.07,
+            "8": k4 * 0.017,
+        }
+
+    for lid in range(p5.NUM_LAYERS):
+        scale = 1.0 + 0.02 * (39 - lid)
+        units[f"L{lid}.attn_hyper_connection.input_mix_weight_down"] = _curve(0.00015 * scale)
+        units[f"L{lid}.mlp_hyper_connection.input_mix_weight_down"] = _curve(0.00025 * scale)
+        units[f"L{lid}.mlp.shared_expert.gate_proj"] = _curve(0.00020 * scale)
+        units[f"L{lid}.mlp.shared_expert.down_proj"] = _curve(0.00028 * scale)
+        units[f"L{lid}.experts.gate_up"] = _curve(0.00060 * scale)
+        units[f"L{lid}.experts.down"] = _curve(0.00080 * scale)
+        if lid in p5.GDN_LAYERS:
+            units[f"L{lid}.linear_attn.in_proj_qkv"] = _curve(0.00035)
+            units[f"L{lid}.linear_attn.out_proj"] = _curve(0.00055 * scale)
+        else:
+            units[f"L{lid}.self_attn.q_proj"] = _curve(0.00040)
+            q_mul = 5.0 if lid in (11, 15, 19) else 1.0
+            units[f"L{lid}.self_attn.o_proj"] = _curve(0.00070 * q_mul)
+        if lid == 1:
+            units["L1.ple.key_proj"] = _curve(0.0010)
+
+        for d in domains:
+            rc = [100 + ((e * 17 + lid * 3) % 500) for e in range(p5.EXPERTS_PER_LAYER)]
+            route_counts[d][str(lid)] = rc
+            routed_energy["gate_up"][d][str(lid)] = [float(x) for x in rc]
+            routed_energy["down"][d][str(lid)] = [float(x) for x in rc]
+        expert_errors[f"L{lid}.experts.gate_up"] = [1.0 + (e % 7) * 0.1 for e in range(p5.EXPERTS_PER_LAYER)]
+        expert_errors[f"L{lid}.experts.down"] = [1.0 + (e % 5) * 0.1 for e in range(p5.EXPERTS_PER_LAYER)]
+
+    return {
+        "domains": domains,
+        "units": units,
+        "route_counts": route_counts,
+        "routed_energy": routed_energy,
+        "expert_errors": expert_errors,
+    }
 
 
 def _make_synthetic_vocab_meta(v_full: int = 2048, n_ctrl: int = 20, n_arabic: int = 120) -> dict[str, Any]:
@@ -647,7 +705,7 @@ class TestBuildV7Calib(unittest.TestCase):
 class TestPlanV7WidthMap(unittest.TestCase):
     @staticmethod
     def _make_v7_8dom_sens() -> tuple[dict[str, Any], list[tuple[int, int]]]:
-        sens = tv6._make_synthetic_sens()
+        sens = _make_synthetic_sens()
         domains = ["multilingual", "cua", "chat", "agentic", "code", "stem", "structured", "long_context"]
         sens["domains"] = domains
         base_rc = next(iter(sens["route_counts"].values()))

@@ -39,16 +39,16 @@
 #include "q4_prewake.h"
 #include "q4_8gb_ace_skip.h"
 #include "q4_v8_orchestrator.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 #include "q4_effort_router.h"
 #include "q4_moe_lookahead.h"
 #include "q4_engram_async.h"
 #if defined(Q4_USE_DSP_HOST_REF)
 #include "q4_dsp_internal.h"
 #endif
-#include "../hw_quant/v3/fnt_ref.h"
-#include "../hw_quant/v4/fitq_ref.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fnt_ref.h"
+#include "fitq_ref.h"
+#include "fitq2_ref.h"
 #include "../hw_quant/engram/engram_page4k_ref.h"
 
 #include <arpa/inet.h>
@@ -1588,8 +1588,8 @@ static void test_http_server(void) {
     uint16_t port = q4_http_port(srv);
 
     char *r_root = http_roundtrip(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    CHECK(r_root && strstr(r_root, "200 OK") && strstr(r_root, "Qwen4-35B") &&
-          strstr(r_root, "READ SPEED") && strstr(r_root, "WRITE SPEED"), "GET / serves embedded UI");
+    CHECK(r_root && strstr(r_root, "200 OK") && strstr(r_root, "q4-npu"),
+          "GET / serves embedded HTML status page");
     free(r_root);
 
     char *r_mod = http_roundtrip(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
