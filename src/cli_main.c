@@ -25,6 +25,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +156,7 @@ static void print_usage(const char *prog) {
         "  --tokenize <text>           Print token IDs for <text> (supports --allow-special)\n\n"
         "Decoding & Speculation:\n"
         "  --think off|low|high|xhigh  Qwen4 reasoning effort (default: low, B8)\n"
+        "  --think-newline 0|1|high_only Append dynamic '\\n' after open <think> (vllm-ascend#29435; env Q4_THINK_OPEN_NEWLINE, def: 0)\n"
         "  --thinking-budget <N>       Max reasoning tokens w/ 32-tok soft landing before </think> (alias: --max-think-tokens, 0=unlimited)\n"
         "  --think-eos-ban / --no-think-eos-ban Ban EOS inside <think> so reasoning never exits without an answer (default: on)\n"
         "  --no-preserve-thinking      Strip historical <think> traces from multi-turn prompts (default: preserve)\n"
@@ -423,6 +425,38 @@ static int parse_csv_u32(const char *csv, uint32_t *out, int max_n) {
     return n;
 }
 
+static bool cli_jbuf_reserve(char **buf, size_t *cap, size_t len, size_t add) {
+    if (!buf || !cap) return false;
+    if (add > SIZE_MAX - len - 1u) return false;
+    size_t need = len + add + 1u;
+    if (need <= *cap && *buf != NULL) return true;
+    size_t ncap = (*cap > 0u) ? *cap : 16384u;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2u) { ncap = need; break; }
+        ncap *= 2u;
+    }
+    char *nb = (char *)realloc(*buf, ncap);
+    if (!nb) return false;
+    *buf = nb;
+    *cap = ncap;
+    return true;
+}
+
+static bool cli_jbuf_append_fmt(char **buf, size_t *cap, size_t *len, const char *fmt, ...) {
+    va_list ap1, ap2;
+    va_start(ap1, fmt);
+    va_copy(ap2, ap1);
+    int wn = vsnprintf(NULL, 0u, fmt, ap1);
+    va_end(ap1);
+    if (wn < 0) { va_end(ap2); return false; }
+    if (!cli_jbuf_reserve(buf, cap, *len, (size_t)wn)) { va_end(ap2); return false; }
+    int wn2 = vsnprintf(*buf + *len, *cap - *len, fmt, ap2);
+    va_end(ap2);
+    if (wn2 < 0) return false;
+    *len += (size_t)wn2;
+    return true;
+}
+
 static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                      const char *prefill_csv, int decode_n, const char *json_out_path) {
     uint32_t plens[16];
@@ -442,30 +476,26 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
     printf("--------------------------------------------------------------------------------------------------------------\n");
 
     FILE *jf = json_out_path ? fopen(json_out_path, "wb") : NULL;
-    char jbuf[16384];
-    size_t jpos = 0;
-    {
-        int wn = snprintf(jbuf + jpos, sizeof(jbuf) - jpos,
-                          "{\n  \"version\": \"%s\",\n  \"backend\": \"%s\",\n"
-                          "  \"spec_requested\": \"%s\",\n  \"dma_buf_mb\": %.1f,\n"
-                          "  \"dma_buf_t1_mb\": %.1f,\n  \"dma_buf_t2_mb\": %.1f,\n"
-                          "  \"temp_before_c\": %.1f,\n  \"runs\": [\n",
-                          Q4_VERSION_STR, hw->backend, q4_spec_to_str(base_gp->spec_mode),
-                          (double)hw->dma_buf_total_bytes / 1048576.0,
-                          (double)hw->dma_buf_t1_bytes / 1048576.0,
-                          (double)hw->dma_buf_t2_bytes / 1048576.0,
-                          s_before.thermal_c);
-        if (wn > 0) {
-            size_t avail = sizeof(jbuf) - 1u - jpos;
-            jpos += ((size_t)wn < avail) ? (size_t)wn : avail;
-        }
-    }
+    char *jbuf = NULL;
+    size_t jcap = 0u, jpos = 0u;
+    bool j_ok = cli_jbuf_append_fmt(
+        &jbuf, &jcap, &jpos,
+        "{\n  \"version\": \"%s\",\n  \"backend\": \"%s\",\n"
+        "  \"spec_requested\": \"%s\",\n  \"dma_buf_mb\": %.1f,\n"
+        "  \"dma_buf_t1_mb\": %.1f,\n  \"dma_buf_t2_mb\": %.1f,\n"
+        "  \"temp_before_c\": %.1f,\n  \"runs\": [\n",
+        Q4_VERSION_STR, hw->backend, q4_spec_to_str(base_gp->spec_mode),
+        (double)hw->dma_buf_total_bytes / 1048576.0,
+        (double)hw->dma_buf_t1_bytes / 1048576.0,
+        (double)hw->dma_buf_t2_bytes / 1048576.0,
+        s_before.thermal_c);
 
     bool any_err = false;
+    int emitted_runs = 0;
     for (int i = 0; i < np; i++) {
         uint32_t plen = plens[i];
         int32_t *pids = (int32_t *)malloc(plen * sizeof(int32_t));
-        if (!pids) { if (jf) fclose(jf); return 1; }
+        if (!pids) { free(jbuf); if (jf) fclose(jf); return 1; }
         /* Deterministic realistic printable token sequence (bounded to vocab) */
         uint32_t mod = (hw->vocab_size > 1000) ? 1000u : hw->vocab_size;
         for (uint32_t k = 0; k < plen; k++) {
@@ -492,10 +522,10 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                tm.zero_miss_tok_s, tm.spec_al, tm.spec_accept_pct,
                tm.cache_hit_pct, tm.vm_rss_mb, tm.dma_buf_mb, tm.mem_avail_mb, tm.thermal_c);
 
-        if (jpos + 960 < sizeof(jbuf)) {
-            int wn = snprintf(
-                jbuf + jpos, sizeof(jbuf) - jpos,
-                "    {\"prefill\":%u,\"decode\":%u,\"prompt_s\":%.4f,\"gen_s\":%.4f,"
+        if (j_ok) {
+            j_ok = cli_jbuf_append_fmt(
+                &jbuf, &jcap, &jpos,
+                "%s    {\"prefill\":%u,\"decode\":%u,\"prompt_s\":%.4f,\"gen_s\":%.4f,"
                 "\"read_tok_s\":%.2f,\"write_tok_s\":%.2f,\"zero_miss_tok_s\":%.2f,"
                 "\"spec_mode\":\"%s\",\"spec_al\":%.3f,\"spec_accept_pct\":%.2f,"
                 "\"cache_hit_pct\":%.2f,\"vm_rss_mb\":%.1f,\"dma_buf_mb\":%.1f,"
@@ -505,7 +535,8 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                 "\"adaptive_k4_cycles\":%llu,\"adaptive_k6_cycles\":%llu,\"adaptive_k8_cycles\":%llu,"
                 "\"ema_p_hat\":%.4f,\"tree_cycles\":%llu,\"tree_fork_hits\":%llu,\"tree_mean_forks\":%.3f,"
                 "\"cecar_hits\":%llu,\"cecar_evictions_saved\":%llu,\"pdlru_promotions\":%llu,"
-                "\"ace_experts_skipped\":%llu,\"ace_ufs_bytes_saved\":%llu}%s\n",
+                "\"ace_experts_skipped\":%llu,\"ace_ufs_bytes_saved\":%llu}",
+                (emitted_runs > 0) ? ",\n" : "",
                 tm.prompt_tokens, tm.gen_tokens, tm.prompt_s, tm.gen_s,
                 tm.read_tok_s, tm.write_tok_s, tm.zero_miss_tok_s,
                 tm.spec_mode, tm.spec_al, tm.spec_accept_pct,
@@ -527,33 +558,34 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                 (unsigned long long)tm.cecar_evictions_saved,
                 (unsigned long long)tm.pdlru_promotions,
                 (unsigned long long)tm.ace_experts_skipped,
-                (unsigned long long)tm.ace_ufs_bytes_saved,
-                (i + 1 < np) ? "," : "");
-            if (wn > 0) {
-                size_t avail = sizeof(jbuf) - 1u - jpos;
-                jpos += ((size_t)wn < avail) ? (size_t)wn : avail;
-            }
+                (unsigned long long)tm.ace_ufs_bytes_saved);
+            if (j_ok) emitted_runs++;
         }
     }
 
     q4_sys_info_t s_after;
     q4_read_sys_info(&s_after);
-    if (jpos + 1u < sizeof(jbuf)) {
-        int wn = snprintf(jbuf + jpos, sizeof(jbuf) - jpos,
-                          "  ],\n  \"temp_after_c\": %.1f,\n  \"mem_avail_after_mb\": %.1f\n}\n",
-                          s_after.thermal_c, s_after.mem_avail_mb);
-        if (wn > 0) {
-            size_t avail = sizeof(jbuf) - 1u - jpos;
-            jpos += ((size_t)wn < avail) ? (size_t)wn : avail;
-        }
+    if (j_ok) {
+        j_ok = cli_jbuf_append_fmt(
+            &jbuf, &jcap, &jpos,
+            "%s  ],\n  \"temp_after_c\": %.1f,\n  \"mem_avail_after_mb\": %.1f\n}\n",
+            (emitted_runs > 0) ? "\n" : "",
+            s_after.thermal_c, s_after.mem_avail_mb);
     }
 
-    printf("\n%s", jbuf);
-    if (jf) {
-        fwrite(jbuf, 1, jpos, jf);
-        fclose(jf);
-        fprintf(stderr, "[q4-npu] wrote benchmark JSON -> %s\n", json_out_path);
+    if (j_ok && jbuf) {
+        printf("\n%s", jbuf);
+        if (jf) {
+            fwrite(jbuf, 1, jpos, jf);
+            fclose(jf);
+            fprintf(stderr, "[q4-npu] wrote benchmark JSON -> %s\n", json_out_path);
+        }
+    } else {
+        any_err = true;
+        if (jf) fclose(jf);
+        fprintf(stderr, "[q4-npu] ERROR: out of memory formatting benchmark JSON\n");
     }
+    free(jbuf);
     return any_err ? 1 : 0;
 }
 
@@ -1733,6 +1765,18 @@ int main(int argc, char **argv) {
             if (!q4_think_from_str(argv[++i], &gp.think_effort)) {
                 fprintf(stderr, "Invalid --think value (use off|low|high|xhigh)\n"); return 2;
             }
+        } else if (strcmp(a, "--think-newline") == 0) {
+            NEED_ARG();
+            const char *tnl = argv[++i];
+            if (strcmp(tnl, "0") != 0 && strcmp(tnl, "1") != 0 &&
+                strcmp(tnl, "high_only") != 0) {
+                fprintf(stderr, "Invalid --think-newline value (use 0|1|high_only)\n"); return 2;
+            }
+#ifdef _WIN32
+            (void)_putenv_s("Q4_THINK_OPEN_NEWLINE", tnl);
+#else
+            (void)setenv("Q4_THINK_OPEN_NEWLINE", tnl, 1);
+#endif
         } else if (strcmp(a, "--spec") == 0 || strcmp(a, "--speculative") == 0) {
             NEED_ARG();
             if (!q4_spec_from_str(argv[++i], &gp.spec_mode)) {
@@ -2450,6 +2494,7 @@ int main(int argc, char **argv) {
         eopts.n_images              = n_images;
         eopts.videos                = (n_videos > 0u) ? vid_descs : NULL;
         eopts.n_videos              = n_videos;
+        eopts.think_open_newline    = q4_think_open_newline_default(gp.think_effort);
 
         q4_tokenizer_t *tk = q4_engine_tokenizer(eng);
         int32_t *pids = NULL;

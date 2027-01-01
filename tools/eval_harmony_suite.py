@@ -2115,17 +2115,23 @@ def summarize_results(
         acc = round(raw_acc, 2)
         ci_lo, ci_hi = wilson_ci(k, n)
         raw_macro_accs.append(raw_acc)
+        # Issue #428: exclude errored tasks (wall_s=0, ttft_s=0, gen_tokens=0) from
+        # latency/token/rollout averages while keeping full n for accuracy & Wilson CI.
+        ok_items = [x for x in items if not x.error]
+        n_ok = len(ok_items)
+        n_errors = n - n_ok
         buckets_summary[bname] = {
             "n": n,
+            "n_errors": n_errors,
             "passed": k,
             "acc_pct": acc,
             "wilson_ci_low_pct": ci_lo,
             "wilson_ci_high_pct": ci_hi,
-            "trunc_pct": round(100.0 * sum(1 for x in items if x.truncated) / n, 2) if n else 0.0,
-            "mean_rollouts": round(sum(x.rsi_rollouts for x in items) / n, 3) if n else 1.0,
-            "mean_tokens": round(sum(x.gen_tokens for x in items) / n, 1) if n else 0.0,
-            "median_ttft_s": round(statistics.median([x.ttft_s for x in items]), 4) if n else 0.0,
-            "mean_wall_s": round(sum(x.wall_s for x in items) / n, 3) if n else 0.0,
+            "trunc_pct": round(100.0 * sum(1 for x in ok_items if x.truncated) / n_ok, 2) if n_ok else 0.0,
+            "mean_rollouts": round(sum(x.rsi_rollouts for x in ok_items) / n_ok, 3) if n_ok else 0.0,
+            "mean_tokens": round(sum(x.gen_tokens for x in ok_items) / n_ok, 1) if n_ok else 0.0,
+            "median_ttft_s": round(statistics.median([x.ttft_s for x in ok_items]), 4) if n_ok else 0.0,
+            "mean_wall_s": round(sum(x.wall_s for x in ok_items) / n_ok, 3) if n_ok else 0.0,
         }
 
     n_total = len(results)
@@ -2134,11 +2140,14 @@ def summarize_results(
     m_lo, m_hi = wilson_ci(k_total, n_total)
     macro_acc = round(sum(raw_macro_accs) / len(raw_macro_accs), 2) if raw_macro_accs else 0.0
 
-    tot_tokens = sum(x.gen_tokens for x in results)
-    tot_decode_s = sum(max(0.0, x.wall_s - x.ttft_s) for x in results)
+    ok_results = [x for x in results if not x.error]
+    n_ok_total = len(ok_results)
+    n_errors_total = n_total - n_ok_total
+    tot_tokens = sum(x.gen_tokens for x in ok_results)
+    tot_decode_s = sum(max(0.0, x.wall_s - x.ttft_s) for x in ok_results)
     agg_decode_tps = round(tot_tokens / tot_decode_s, 2) if tot_decode_s > 0 else 0.0
-    med_ttft = round(statistics.median([x.ttft_s for x in results]), 4) if results else 0.0
-    mean_rollouts = round(sum(x.rsi_rollouts for x in results) / n_total, 3) if n_total else 1.0
+    med_ttft = round(statistics.median([x.ttft_s for x in ok_results]), 4) if ok_results else 0.0
+    mean_rollouts = round(sum(x.rsi_rollouts for x in ok_results) / n_ok_total, 3) if n_ok_total else 0.0
 
     comparison: dict[str, Any] | None = None
     if baseline_results:
@@ -2181,6 +2190,7 @@ def summarize_results(
         "overlap_8gram_pct": overlap_8gram_pct,
         "overall": {
             "n": n_total,
+            "n_errors": n_errors_total,
             "passed": k_total,
             "micro_acc_pct": micro_acc,
             "wilson_ci_low_pct": m_lo,

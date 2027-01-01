@@ -475,11 +475,14 @@ def discover_and_compare(
             elif "name" in item:
                 tensor_meta[item["name"]] = item
 
-    valid_exts = {".npy", ".bin", ".f32", ".f16", ".bf16", ".i32", ".u32", ".i64", ".u64", ".json"}
+    # Issue #449: explicit deterministic priority order (never iterate an unordered set!)
+    valid_exts = (".npy", ".f32", ".bin", ".f16", ".bf16", ".i32", ".u32", ".i64", ".u64", ".json")
+    valid_ext_set = set(valid_exts)
+    ext_rank = {ext: idx for idx, ext in enumerate(valid_exts)}
     skip_names = {"manifest.json", "inputs.json", "prompt.json", "config.json"}
     ref_files = sorted(
         p for p in ref_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in valid_exts and p.name.lower() not in skip_names
+        if p.is_file() and p.suffix.lower() in valid_ext_set and p.name.lower() not in skip_names
     )
 
     comparisons: List[Dict[str, Any]] = []
@@ -539,8 +542,16 @@ def discover_and_compare(
         ("conv_state_clean", "conv_state_rollback"),
     ]
     for a_stem, b_stem in rb_pairs:
-        a_f = next((p for p in got_dir.glob(f"{a_stem}.*") if p.suffix.lower() in valid_exts), None)
-        b_f = next((p for p in got_dir.glob(f"{b_stem}.*") if p.suffix.lower() in valid_exts), None)
+        a_cands = sorted(
+            (p for p in got_dir.glob(f"{a_stem}.*") if p.suffix.lower() in valid_ext_set),
+            key=lambda p: (ext_rank[p.suffix.lower()], p.name),
+        )
+        b_cands = sorted(
+            (p for p in got_dir.glob(f"{b_stem}.*") if p.suffix.lower() in valid_ext_set),
+            key=lambda p: (ext_rank[p.suffix.lower()], p.name),
+        )
+        a_f = a_cands[0] if a_cands else None
+        b_f = b_cands[0] if b_cands else None
         if a_f and b_f:
             aa, ar = load_tensor(a_f)
             ba, br = load_tensor(b_f)
@@ -733,7 +744,16 @@ def run_self_test() -> int:
         ok_l, _, _ = discover_and_compare(ref, got)
         assert not ok_l, "Top-1 logit flip MUST fail!"
 
-    print("[PASS] test_parity.py self-test: all 4 assertions passed (clean, 1-ULP rollback, NaN, top-1 flip).")
+        # Issue #449: deterministic extension resolution when both .f32 and .bin exist for same stem
+        np.save(got / "final_logits.npy", logits)
+        mtp = rng.standard_normal(512).astype(np.float32)
+        np.save(ref / "mtp_logits.npy", mtp)
+        (got / "mtp_logits.f32").write_bytes(mtp.tobytes())
+        (got / "mtp_logits.bin").write_bytes(b"\x00" * (512 * 4))  # corrupt .bin must NOT shadow .f32!
+        ok_det, rep_det, _ = discover_and_compare(ref, got)
+        assert ok_det and rep_det["n_pass"] == 7, f"#449 deterministic .f32-before-.bin failed: {rep_det}"
+
+    print("[PASS] test_parity.py self-test: all 5 assertions passed (clean, 1-ULP rollback, NaN, top-1 flip, #449 ext priority).")
     return 0
 
 

@@ -1194,7 +1194,6 @@ int q4_tree_verify_sample_stoch_t_gt_0_ws(const q4_spec_tree_t *tree,
         bool accepted_any = false;
         uint32_t excl_toks[Q4_TREE_MAX_NODES];
         uint32_t n_excl = 0u;
-        double cur_p_mass = (sum_p > 0.0) ? 1.0 : 0.0;
 
         /* Sequential SpecInfer rejection using exact uncalibrated q_prob & O(1) sibling_norm */
         for (uint32_t i = 0u; i < n_ch; i++) {
@@ -1205,7 +1204,8 @@ int q4_tree_verify_sample_stoch_t_gt_0_ws(const q4_spec_tree_t *tree,
             const double norm_q = (meta->sibling_norm[cid] > 1e-7f)
                                 ? (double)meta->sibling_norm[cid] : 1e-7;
             const double q_c    = (meta->q_prob[cid] > 0.0f) ? (double)meta->q_prob[cid] : 0.0;
-            const double q_cond = (q_c > 0.0) ? (q_c / norm_q) : 0.0;
+            double       q_cond = (q_c > 0.0) ? (q_c / norm_q) : 0.0;
+            if (q_cond > 1.0) q_cond = 1.0;
             const double p_c    = p_res[tok];
 
             double alpha = (q_cond > 0.0) ? (p_c / q_cond) : 0.0;
@@ -1249,15 +1249,50 @@ int q4_tree_verify_sample_stoch_t_gt_0_ws(const q4_spec_tree_t *tree,
                     double diff = p_res[v] - qv;
                     p_res[v] = (diff > 0.0) ? (diff * inv) : 0.0;
                 }
-                cur_p_mass = 1.0;
             }
-            /* If new_sum == 0.0 (exact p_res == q_cond_vec), retain previous valid p_res
-             * so fallback sampling still draws from exact target support (never token 0). */
             excl_toks[n_excl++] = (uint32_t)tok;
+            if (new_sum == 0.0) {
+                /* Issue #402: zero all rejected tokens in p_res so fallback sampling
+                 * can NEVER resample an already-rejected sibling token. */
+                for (uint32_t e = 0u; e < n_excl; e++) {
+                    if (excl_toks[e] < vocab) p_res[excl_toks[e]] = 0.0;
+                }
+                double rem_mass = 0.0;
+                for (uint32_t v = 0u; v < vocab; v++) rem_mass += p_res[v];
+                if (rem_mass > 0.0) {
+                    const double inv_rem = 1.0 / rem_mass;
+                    for (uint32_t v = 0u; v < vocab; v++) p_res[v] *= inv_rem;
+                }
+            }
         }
 
         if (!accepted_any) {
-            out_win->next_tok = sample_from_unnorm_vec(p_res, vocab, cur_p_mass, rng_state);
+            /* Issue #402: guarantee rejected tokens are zeroed before final residual draw */
+            for (uint32_t e = 0u; e < n_excl; e++) {
+                if (excl_toks[e] < vocab) p_res[excl_toks[e]] = 0.0;
+            }
+            double final_mass = 0.0;
+            for (uint32_t v = 0u; v < vocab; v++) final_mass += p_res[v];
+            if (final_mass > 0.0) {
+                out_win->next_tok = sample_from_unnorm_vec(p_res, vocab, final_mass, rng_state);
+            } else {
+                /* Non-excluded argmax fallback when every positive-support token was rejected */
+                int32_t best_non_ex = -1;
+                double  best_p      = -1.0;
+                for (uint32_t v = 0u; v < vocab; v++) {
+                    bool was_ex = false;
+                    for (uint32_t e = 0u; e < n_excl; e++) {
+                        if (excl_toks[e] == v) { was_ex = true; break; }
+                    }
+                    if (was_ex) continue;
+                    double pv = (isfinite(p_row[v]) && p_row[v] > 0.0f) ? (double)p_row[v] : 0.0;
+                    if (best_non_ex < 0 || pv > best_p) {
+                        best_p      = pv;
+                        best_non_ex = (int32_t)v;
+                    }
+                }
+                out_win->next_tok = (best_non_ex >= 0) ? best_non_ex : 0;
+            }
             return 0;
         }
     }

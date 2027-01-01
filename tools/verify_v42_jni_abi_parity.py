@@ -2567,7 +2567,33 @@ def run_verification(args: argparse.Namespace) -> Tuple[bool, List[CheckResult]]
         static_res, expected_exports_by_key = check_static_jni_3way_parity(engine_root, android_root)
         results.extend(static_res)
     else:
+        if getattr(args, "require_android_root", False):
+            results.append(
+                CheckResult(
+                    name="jni_3way:android_root",
+                    passed=False,
+                    summary="--require-android-root set but --android-root was omitted (fail-closed)",
+                    failures=[
+                        "--require-android-root passed without --android-root; Kotlin external fun <-> C <-> .map "
+                        "3-way parity cannot run without an Android checkout."
+                    ],
+                )
+            )
+            return False, results
         # Engine-only mode: parse C exports & verify against .map files
+        # Issue #409: emit explicit warning so engine-only runs never look like full 3-way Kotlin<->C<->.map parity.
+        results.append(
+            CheckResult(
+                name="jni_3way:scope_notice",
+                passed=True,
+                summary="ENGINE-ONLY (--android-root omitted; Kotlin external fun <-> .map leg skipped)",
+                warnings=[
+                    "--android-root was not provided: verified engine C JNIEXPORT <-> .map parity only; "
+                    "Kotlin external fun <-> C <-> .map 3-way parity and ENGINE_VERSION.json checks were skipped. "
+                    "Pass --android-root <path> (and --require-android-root in cross-repo CI) to verify all 3 legs."
+                ],
+            )
+        )
         for spec in JNI_BRIDGE_SPECS:
             c_path = engine_root / spec.c_relpath
             map_path = engine_root / spec.map_relpath
@@ -2751,6 +2777,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="Run built-in fail-closed synthetic self-test")
     ap.add_argument("--engine-root", default=".", help="Path to harmony-hexagon-v81 checkout")
     ap.add_argument("--android-root", default=None, help="Path to harmony-android checkout")
+    ap.add_argument(
+        "--require-android-root",
+        action="store_true",
+        help="Fail closed if --android-root is omitted (prevents silent engine-only degradation in cross-repo CI)",
+    )
     ap.add_argument(
         "--verify-binaries",
         action="store_true",

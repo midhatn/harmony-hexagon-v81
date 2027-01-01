@@ -745,6 +745,8 @@ def verify_q4rm(
             for p in range(int(td.n_planes)):
                 if td.plane_off[p] % Q4_ALIGN_HVX != 0:
                     plane_128_bad += 1
+                    if plane_128_bad <= 5:
+                        issues.append(f"{lbl}: plane_off[{p}]={td.plane_off[p]} not 128B-aligned")
             if td.file_offset + td.byte_size > fsize:
                 issues.append(f"{lbl}: out of bounds ({td.file_offset}+{td.byte_size} > {fsize})")
             ranges.append((int(td.file_offset), int(td.file_offset + td.byte_size), lbl))
@@ -771,10 +773,19 @@ def verify_q4rm(
                 issues.append(f"Expert {lbl}: payload_bytes={ed.payload_bytes} > total_bytes={ed.total_bytes}")
             if (ed.gate_off % 128) or (ed.up_off % 128) or (ed.down_off % 128):
                 exp_sub_128_bad += 1
+                if exp_sub_128_bad <= 5:
+                    issues.append(
+                        f"Expert {lbl}: sub-offsets (gate={ed.gate_off}, up={ed.up_off}, down={ed.down_off}) not 128B-aligned"
+                    )
             if ed.layout_mode == Q4_LAYOUT_HVX_PLANAR:
                 for p in range(5):
                     if (ed.gate_plane_off[p] % 128) or (ed.up_plane_off[p] % 128) or (ed.down_plane_off[p] % 128):
                         exp_sub_128_bad += 1
+                        if exp_sub_128_bad <= 5:
+                            issues.append(
+                                f"Expert {lbl}: planar plane_off[{p}] (gate={ed.gate_plane_off[p]}, "
+                                f"up={ed.up_plane_off[p]}, down={ed.down_plane_off[p]}) not 128B-aligned"
+                            )
             if ed.file_offset + ed.total_bytes > fsize:
                 issues.append(f"Expert {lbl}: out of bounds")
             for qt in (ed.gate_qtype, ed.up_qtype, ed.down_qtype):

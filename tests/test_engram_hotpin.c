@@ -31,6 +31,7 @@
 #include "q4_runtime.h"
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
@@ -3121,6 +3122,30 @@ static bool test12_v42_issue_298_hardening(void) {
         q4_ple_row_lru_destroy(valid_lru);
         CHECK(q4_warmseed_v1_write_file(p_sym, ws_ids, 4u) == Q4_HOTPIN_ERR_IO,
               "P1-8: q4_warmseed_v1_write_file followed symlink");
+
+        /* Issue #410: atomic temp+fsync+rename write overwrites cleanly with zero stray .tmp.* files */
+        const uint32_t ws_ids2[4] = { 10u, 20u, 30u, 40u };
+        CHECK(q4_warmseed_v1_write_file(p_q4ws, ws_ids2, 4u) == Q4_HOTPIN_OK,
+              "#410: atomic q4_warmseed_v1_write_file overwrite failed");
+        {
+            DIR *dp = opendir("/tmp");
+            bool stray_tmp = false;
+            const char *base_q4ws = strrchr(p_q4ws, '/');
+            base_q4ws = base_q4ws ? (base_q4ws + 1) : p_q4ws;
+            char tmp_prefix[256];
+            snprintf(tmp_prefix, sizeof(tmp_prefix), "%s.tmp.", base_q4ws);
+            if (dp) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != NULL) {
+                    if (strncmp(de->d_name, tmp_prefix, strlen(tmp_prefix)) == 0) {
+                        stray_tmp = true;
+                        break;
+                    }
+                }
+                closedir(dp);
+            }
+            CHECK(!stray_tmp, "#410: atomic warmseed write left stray .tmp.* file behind");
+        }
 
         /* (c) q4_embed_hotpin_open_file on symlink */
         unlink(p_sym);

@@ -43,7 +43,7 @@ int main(void) {
     for (int d = 0; d < 7; ++d) {
         q4_build_probs_masked(trow, V, NULL, &sp, hist, 300u + (size_t)d, p_probs);
         q4_build_probs_masked(drow, V, NULL, &dsp, hist, 300u + (size_t)d, q_probs);
-        (void)q4_spec_coupled_verify_logits(trow, V, NULL, &sp, hist, 300u + (size_t)d, drafts[d], 0x1689BEEFULL + d, &chosenA[d]);
+        (void)q4_spec_coupled_sample(p_probs, NULL, V, drafts[d], 0x1689BEEFULL + (uint64_t)d, NULL, &chosenA[d]);
     }
     uint64_t tA0 = q4_now_ns();
     int parity_fail = 0;
@@ -52,7 +52,7 @@ int main(void) {
         for (int d = 0; d < 7; ++d) {
             q4_build_probs_masked(trow, V, NULL, &sp, hist, 300u + (size_t)d, p_probs);
             q4_build_probs_masked(drow, V, NULL, &dsp, hist, 300u + (size_t)d, q_probs);
-            (void)q4_spec_coupled_verify_logits(trow, V, NULL, &sp, hist, 300u + (size_t)d, drafts[d], 0x1689BEEFULL + (uint64_t)d, &chosenA[d]);
+            (void)q4_spec_coupled_sample(p_probs, NULL, V, drafts[d], 0x1689BEEFULL + (uint64_t)d, NULL, &chosenA[d]);
         }
     }
     uint64_t tA1 = q4_now_ns();
@@ -64,16 +64,18 @@ int main(void) {
         }
     }
     uint64_t tB1 = q4_now_ns();
-    /* direct parity on identical rows: BEFORE-probs + coupled vs AFTER-no-probs coupled */
-    for (int s = 0; s < 2; ++s) {
+    /* Issue #415: direct non-tautological parity on identical rows:
+     * BEFORE (q4_build_probs_masked -> q4_spec_coupled_sample) vs
+     * AFTER  (q4_spec_coupled_verify_logits directly on target logits). */
+    for (int s = 0; s < 4; ++s) {
         fill_logits(trow, V, (uint32_t)s); fill_logits(drow, V, (uint32_t)(s + 1));
         for (int d = 0; d < 7; ++d) {
+            const uint64_t step_seed = 0x1689BEEFULL + (uint64_t)s * 17ULL + (uint64_t)d;
             q4_build_probs_masked(trow, V, NULL, &sp, hist, 300u + (size_t)d, p_probs);
-            q4_build_probs_masked(drow, V, NULL, &dsp, hist, 300u + (size_t)d, q_probs);
-            int32_t a = 0, b = 0;
-            (void)q4_spec_coupled_verify_logits(trow, V, NULL, &sp, hist, 300u + (size_t)d, drafts[d], 0x1689BEEFULL + (uint64_t)d, &a);
-            (void)q4_spec_coupled_verify_logits(trow, V, NULL, &sp, hist, 300u + (size_t)d, drafts[d], 0x1689BEEFULL + (uint64_t)d, &b);
-            if (a != b) parity_fail++;
+            int32_t a = -1, b = -2;
+            bool acc_a = q4_spec_coupled_sample(p_probs, NULL, V, drafts[d], step_seed, NULL, &a);
+            bool acc_b = q4_spec_coupled_verify_logits(trow, V, NULL, &sp, hist, 300u + (size_t)d, drafts[d], step_seed, &b);
+            if (a != b || acc_a != acc_b) parity_fail++;
         }
     }
     double msA = (double)(tA1 - tA0) * 1e-6; double msB = (double)(tB1 - tB0) * 1e-6;

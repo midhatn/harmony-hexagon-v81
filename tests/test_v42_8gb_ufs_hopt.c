@@ -1073,6 +1073,8 @@ static void test_pillar4_hopt_and_calibrated_lattice(void) {
         zmeta.q_prob[0] = 1.0f; zmeta.sibling_norm[0] = 1.0f;
         zmeta.q_prob[1] = 0.99f; zmeta.sibling_norm[1] = 0.50f; /* q_cond > p -> triggers new_sum == 0 */
         bool zero0_safe = true;
+        bool never_resampled_rejected = true;
+        int  rejected_trials = 0;
         uint64_t rng2 = 0x123456789ABCDEF0ULL;
         for (int it = 0; it < 200; it++) {
             q4_tree_win_path_t zw;
@@ -1083,6 +1085,10 @@ static void test_pillar4_hopt_and_calibrated_lattice(void) {
             }
             int32_t em = (zw.n_accepted > 0u) ? zw.accepted_toks[0] : zw.next_tok;
             if (em != 3 && em != 4) { zero0_safe = false; break; }
+            if (zw.n_accepted == 0u) {
+                rejected_trials++;
+                if (zw.next_tok == 3) never_resampled_rejected = false;
+            }
         }
         /* Also verify unnormalized q_unnorm (sum=10) runs cleanly via _ws */
         q4_tree_win_path_t uw;
@@ -1090,6 +1096,8 @@ static void test_pillar4_hopt_and_calibrated_lattice(void) {
                                                         V, 1u, &rng2, ws_buf, &uw);
         CHECK(zero0_safe && urc == 0,
               "[P2-2] zero-alloc _ws normalizes q_row and never falls back to token 0 when new_sum==0");
+        CHECK(rejected_trials > 0 && never_resampled_rejected,
+              "[#402] new_sum==0 fallback zeroes rejected excl_toks and NEVER resamples rejected token 3");
     }
 
     /* 5. Live E2E q4_generate() parity under Q4_TREE_CALIB_TAU=1.5 vs --spec off */

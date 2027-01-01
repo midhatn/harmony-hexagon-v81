@@ -81,12 +81,29 @@ pick_first_glob() {
     _dir="$1"
     _pat="$2"
     _best=""
-    # Sort descending so newest versioned file (e.g. V4_fitq_10g) wins cleanly.
+    _cand_list=""
+    _cnt=0
+    # Sort version-descending under LC_ALL=C so newest versioned file
+    # (e.g. V4_fitq_10g > V4_fitq_2g, V10 > V9) wins deterministically (#430).
     for _f in "${_dir}"/${_pat}; do
         if [ -f "${_f}" ]; then
             _best="${_f}"
+            _cnt=$((_cnt + 1))
+            if [ "${_cnt}" -eq 1 ]; then
+                _cand_list="${_f}"
+            else
+                _cand_list="${_cand_list}
+${_f}"
+            fi
         fi
     done
+    if [ "${_cnt}" -gt 1 ]; then
+        if _sorted="$(printf '%s\n' "${_cand_list}" | LC_ALL=C sort -V -r 2>/dev/null)"; then
+            _best="$(printf '%s\n' "${_sorted}" | sed -n '1p')"
+        else
+            _best="$(printf '%s\n' "${_cand_list}" | LC_ALL=C sort -r | sed -n '1p')"
+        fi
+    fi
     printf '%s' "${_best}"
 }
 

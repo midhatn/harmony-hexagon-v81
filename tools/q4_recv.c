@@ -77,10 +77,18 @@
 #define Q4_MAX_TOKEN_LEN    128
 #define Q4_MAX_NAME_LEN     255
 #define Q4_MAX_SLOTS        8
+#define Q4_MAX_CONNS        64
 #define Q4_IO_SLICE         (1u << 20) /* 1 MiB recv/hash slice */
 #define Q4_MIN_CHUNK_BYTES  4096u
 #define Q4_MAX_CHUNK_BYTES  (64u << 20)
 #define Q4_MAX_NUM_CHUNKS   (1u << 24)
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 
 typedef struct {
     uint32_t magic;
@@ -425,11 +433,14 @@ static int preallocate_file(int fd, uint64_t size) {
 }
 
 static int sha256_file_clean(const char *path, uint64_t *out_size, uint8_t out[32], bool verbose) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0) {
         int e = errno; close(fd); errno = e; return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd); errno = EINVAL; return -1;
     }
     uint64_t total = (uint64_t)st.st_size;
     if (out_size) *out_size = total;
@@ -644,9 +655,18 @@ static int xfer_open_or_resume(q4_xfer_t *x, const char *final_path,
 
     mkdir_p_parent(final_path);
 
+    {
+        struct stat st_fin;
+        if (lstat(final_path, &st_fin) == 0 && !S_ISREG(st_fin.st_mode)) {
+            fprintf(stderr, "[err] refusing non-regular destination: %s\n", final_path);
+            xfer_close(x);
+            return -1;
+        }
+    }
+
     if (check_existing && has_sha256) {
         struct stat st;
-        if (stat(final_path, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == total_size) {
+        if (lstat(final_path, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == total_size) {
             uint8_t got[32];
             fprintf(stderr, "[check] existing %s matches size (%" PRIu64 " B), verifying SHA-256...\n",
                     final_path, total_size);
@@ -675,19 +695,33 @@ static int xfer_open_or_resume(q4_xfer_t *x, const char *final_path,
     }
     x->bitmap_bytes = bm_bytes;
 
-    x->fd_buf = open(x->tmp_path, O_RDWR | O_CREAT, 0644);
+    x->fd_buf = open(x->tmp_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (x->fd_buf < 0) {
         fprintf(stderr, "[err] open(%s): %s\n", x->tmp_path, strerror(errno));
         xfer_close(x);
         return -1;
     }
+    struct stat st_tmp;
+    if (fstat(x->fd_buf, &st_tmp) != 0 || !S_ISREG(st_tmp.st_mode)) {
+        fprintf(stderr, "[err] non-regular tmp file: %s\n", x->tmp_path);
+        xfer_close(x);
+        return -1;
+    }
     if (use_direct) {
 #ifdef O_DIRECT
-        x->fd_direct = open(x->tmp_path, O_RDWR | O_DIRECT, 0644);
+        x->fd_direct = open(x->tmp_path, O_RDWR | O_DIRECT | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (x->fd_direct < 0) {
             fprintf(stderr, "[warn] O_DIRECT unavailable on %s (%s); falling back to buffered+DONTNEED\n",
                     x->tmp_path, strerror(errno));
             x->use_direct = false;
+        } else {
+            struct stat st_dir;
+            if (fstat(x->fd_direct, &st_dir) != 0 || !S_ISREG(st_dir.st_mode) ||
+                st_dir.st_dev != st_tmp.st_dev || st_dir.st_ino != st_tmp.st_ino) {
+                close(x->fd_direct);
+                x->fd_direct = -1;
+                x->use_direct = false;
+            }
         }
 #else
         x->use_direct = false;
@@ -695,13 +729,12 @@ static int xfer_open_or_resume(q4_xfer_t *x, const char *final_path,
     }
 
     bool resumed = false;
-    struct stat st_tmp;
-    if (fstat(x->fd_buf, &st_tmp) == 0 && (uint64_t)st_tmp.st_size == total_size) {
-        int fp = open(x->part_path, O_RDWR);
+    if ((uint64_t)st_tmp.st_size == total_size) {
+        int fp = open(x->part_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (fp >= 0) {
             q4_part_hdr_t on_disk;
             struct stat st_p;
-            if (fstat(fp, &st_p) == 0 &&
+            if (fstat(fp, &st_p) == 0 && S_ISREG(st_p.st_mode) &&
                 (uint64_t)st_p.st_size == sizeof(q4_part_hdr_t) + bm_bytes &&
                 pread_all(fp, (uint8_t *)&on_disk, sizeof(on_disk), 0) == 0 &&
                 on_disk.magic == Q4PART_MAGIC &&
@@ -746,9 +779,15 @@ static int xfer_open_or_resume(q4_xfer_t *x, const char *final_path,
         x->hdr.has_sha256 = has_sha256 ? 1u : 0u;
         if (has_sha256) memcpy(x->hdr.expected_sha256, expected_sha256, 32);
 
-        x->fd_part = open(x->part_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        x->fd_part = open(x->part_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (x->fd_part < 0) {
             fprintf(stderr, "[err] open(%s): %s\n", x->part_path, strerror(errno));
+            xfer_close(x);
+            return -1;
+        }
+        struct stat st_np;
+        if (fstat(x->fd_part, &st_np) != 0 || !S_ISREG(st_np.st_mode)) {
+            fprintf(stderr, "[err] non-regular part file: %s\n", x->part_path);
             xfer_close(x);
             return -1;
         }
@@ -794,6 +833,17 @@ static int xfer_finalize(q4_xfer_t *x, bool verify_full, bool has_expected,
         fprintf(stderr, "[err] incomplete transfer: %u / %u chunks\n",
                 x->done_chunks, x->hdr.num_chunks);
         return -2;
+    }
+    /* Issue #373 #11: never allow FINISH(verify_full=0 / has_sha=0) to bypass an
+     * expected SHA-256 pinned in the INIT / .q4part header. */
+    if (x->hdr.has_sha256 != 0u) {
+        if (has_expected && expected && !ct_eq_bytes(x->hdr.expected_sha256, expected, 32)) {
+            fprintf(stderr, "[FAIL] FINISH SHA-256 disagrees with pinned INIT/part header SHA-256!\n");
+            return -3;
+        }
+        verify_full = true;
+        has_expected = true;
+        expected = x->hdr.expected_sha256;
     }
     (void)fsync(x->fd_buf);
     if (x->fd_part >= 0) (void)fsync(x->fd_part);
@@ -1304,6 +1354,7 @@ static int cmd_pull(int argc, char **argv) {
     }
 
     uint8_t got_sha[32] = {0};
+    bool did_verify = (!skip_final_sha) || (xfer.hdr.has_sha256 != 0u);
     int frc = xfer_finalize(&xfer, !skip_final_sha, has_sha, exp_sha, got_sha, !quiet);
     xfer_close(&xfer);
     if (frc != 0) return 1;
@@ -1313,7 +1364,7 @@ static int cmd_pull(int argc, char **argv) {
     printf("OK path=%s bytes=%" PRIu64 " net_bytes=%" PRIu64 " sec=%.3f mbps=%.2f sha256=%s\n",
            dest_path, total_size, net_b, dt,
            dt > 1e-6 ? ((double)net_b / 1048576.0) / dt : 0.0,
-           skip_final_sha ? "skipped" : hex);
+           did_verify ? hex : "skipped");
     return 0;
 }
 
@@ -1705,6 +1756,7 @@ static void *srv_conn_thread(void *arg) {
 
             uint8_t got_sha[32] = {0};
             uint64_t final_sz = local_x->hdr.total_size;
+            bool did_verify = (verify_full != 0u) || (local_x->hdr.has_sha256 != 0u);
             int frc = xfer_finalize(local_x, verify_full != 0, has_sha != 0, sha, got_sha, !srv->quiet);
             xfer_close(local_x);
             free(local_x);
@@ -1716,7 +1768,7 @@ static void *srv_conn_thread(void *arg) {
             if (st == Q4FT_ST_OK && !srv->quiet) {
                 char hx[65]; sha256_to_hex(got_sha, hx);
                 fprintf(stderr, "[srv] DONE %s (%" PRIu64 " B) sha256=%s\n",
-                        name, final_sz, verify_full ? hx : "skipped");
+                        name, final_sz, did_verify ? hx : "skipped");
             }
             if (send_resp(cfd, st, got_sha, 32) != 0) break;
 
@@ -1733,8 +1785,9 @@ static void *srv_conn_thread(void *arg) {
                 break;
             }
             (void)send_resp(cfd, Q4FT_ST_OK, NULL, 0);
-            atomic_store(&srv->stop, 1);
+            /* Issue #373 #11: shutdown listen_fd BEFORE setting stop=1 (cmd_listen closes lfd after drain). */
             shutdown(srv->listen_fd, SHUT_RDWR);
+            atomic_store(&srv->stop, 1);
             break;
         } else {
             (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
@@ -1867,6 +1920,11 @@ static int cmd_listen(int argc, char **argv) {
             sleep_ms(50);
             continue;
         }
+        if (atomic_load(&srv.active_conns) >= Q4_MAX_CONNS) {
+            close(cfd);
+            sleep_ms(10);
+            continue;
+        }
         conn_arg_t *ca = (conn_arg_t *)malloc(sizeof(*ca));
         if (!ca) { close(cfd); continue; }
         ca->srv = &srv;
@@ -1885,11 +1943,12 @@ static int cmd_listen(int argc, char **argv) {
     }
 
     atomic_store(&srv.stop, 1);
-    close(lfd);
-    /* Wait until ALL connection worker threads have exited before closing slots or returning */
+    shutdown(lfd, SHUT_RDWR);
+    /* Wait until ALL connection worker threads have exited before closing lfd or slots (#373 #11) */
     while (atomic_load(&srv.active_conns) > 0) {
         sleep_ms(10);
     }
+    close(lfd);
     pthread_mutex_lock(&srv.slots_mu);
     for (int i = 0; i < Q4_MAX_SLOTS; ++i) {
         if (srv.slots[i].in_use) {

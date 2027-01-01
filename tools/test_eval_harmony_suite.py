@@ -848,6 +848,45 @@ class TestEvalHarmonySuite(unittest.TestCase):
         summ = ehs.summarize_results(res_list, model="m", mode="R0_base", suite="s", dataset_sha256="0" * 64)
         self.assertEqual(summ["overall"]["macro_acc_pct"], 28.57)
 
+        # 5. Issue #428: errored tasks count against accuracy (n/passed) but MUST NOT deflate latency/tokens
+        err_rows = [
+            ehs.TaskResult(
+                task_id="ok1", suite="s", bucket="math", mode="R0_base",
+                passed=True, score=1.0, predicted="42", expected="42",
+                finish_reason="stop", truncated=False, wall_s=4.0, ttft_s=1.0,
+                gen_tokens=60, decode_tok_s=20.0,
+            ),
+            ehs.TaskResult(
+                task_id="ok2", suite="s", bucket="math", mode="R0_base",
+                passed=True, score=1.0, predicted="7", expected="7",
+                finish_reason="stop", truncated=False, wall_s=6.0, ttft_s=2.0,
+                gen_tokens=100, decode_tok_s=25.0,
+            ),
+            ehs.TaskResult(
+                task_id="err1", suite="s", bucket="math", mode="R0_base",
+                passed=False, score=0.0, predicted="", expected="9",
+                finish_reason="error", truncated=False, wall_s=0.0, ttft_s=0.0,
+                gen_tokens=0, decode_tok_s=0.0, error="TimeoutError: socket timeout",
+            ),
+            ehs.TaskResult(
+                task_id="err2", suite="s", bucket="math", mode="R0_base",
+                passed=False, score=0.0, predicted="", expected="11",
+                finish_reason="error", truncated=False, wall_s=0.0, ttft_s=0.0,
+                gen_tokens=0, decode_tok_s=0.0, error="ConnectionResetError",
+            ),
+        ]
+        s_err = ehs.summarize_results(err_rows, model="m", mode="R0_base", suite="s", dataset_sha256="0" * 64)
+        self.assertEqual(s_err["overall"]["n"], 4)
+        self.assertEqual(s_err["overall"]["n_errors"], 2)
+        self.assertEqual(s_err["overall"]["passed"], 2)
+        self.assertEqual(s_err["overall"]["micro_acc_pct"], 50.0)
+        self.assertEqual(s_err["overall"]["median_ttft_s"], 1.5)
+        bm = s_err["buckets"]["math"]
+        self.assertEqual(bm["n_errors"], 2)
+        self.assertEqual(bm["median_ttft_s"], 1.5)
+        self.assertEqual(bm["mean_wall_s"], 5.0)
+        self.assertEqual(bm["mean_tokens"], 80.0)
+
 
 if __name__ == "__main__":
     unittest.main()

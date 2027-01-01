@@ -331,22 +331,48 @@ class FastRangeHandler(http.server.BaseHTTPRequestHandler):
         end = entry.size - 1
         partial = False
         if rng:
-            m = re.match(r"^bytes=(\d+)-(\d*)$", rng.strip())
-            if not m:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{entry.size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            start = int(m.group(1))
-            end = int(m.group(2)) if m.group(2) else entry.size - 1
-            if entry.size == 0 or start >= entry.size or end < start or end >= entry.size:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{entry.size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            partial = True
+            # RFC 7233 / RFC 9110 §14.1.2 & §14.2 Range parsing (#440):
+            # - Unknown units, syntactically invalid specs, or multi-range requests
+            #   are ignored (serve 200 OK full representation, NOT 416).
+            # - Closed ranges with end >= size clamp end to size - 1 (serve 206).
+            # - Suffix ranges `bytes=-N` serve the last min(N, size) bytes (206),
+            #   or 416 if N == 0 or size == 0.
+            rng_s = rng.strip()
+            if rng_s.lower().startswith("bytes="):
+                spec_str = rng_s[6:].strip()
+                parts = [p.strip() for p in spec_str.split(",")]
+                if len(parts) == 1 and parts[0]:
+                    part = parts[0]
+                    m_suf = re.match(r"^-(\d+)$", part)
+                    m_int = re.match(r"^(\d+)-(\d*)$", part) if not m_suf else None
+                    if m_suf:
+                        suffix_len = int(m_suf.group(1))
+                        if entry.size == 0 or suffix_len == 0:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{entry.size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        start = max(0, entry.size - suffix_len)
+                        end = entry.size - 1
+                        partial = True
+                    elif m_int:
+                        req_start = int(m_int.group(1))
+                        req_end_str = m_int.group(2)
+                        req_end = int(req_end_str) if req_end_str else (entry.size - 1)
+                        if req_end_str and req_end < req_start:
+                            # Syntactically invalid range (last-pos < first-pos): ignore -> 200 OK
+                            pass
+                        elif entry.size == 0 or req_start >= entry.size:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{entry.size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        else:
+                            start = req_start
+                            end = min(req_end, entry.size - 1)
+                            partial = True
 
         length = 0 if entry.size == 0 else (end - start + 1)
 
@@ -1130,6 +1156,42 @@ def cmd_selftest(args: argparse.Namespace) -> int:
             tb_dt = time.monotonic() - tb0
             assert sha256_file(dst_b, verbose=False) == sha_bench
             print(f"[7/9] pull {bench_mb} MiB loopback (4 streams): PASS ({b_out}, wall={tb_dt:.3f}s)")
+
+            # 7b. Issue #440 RFC 7233 / RFC 9110 Range conformance assertions
+            import http.client
+            small_f = src_dir / "range_probe.bin"
+            small_data = _make_deterministic_bytes(1024, b"q4-rfc7233")
+            small_f.write_bytes(small_data)
+            srv.entries[small_f.name] = FastFileEntry(small_f, hashlib.sha256(small_data).hexdigest())
+
+            def _http_range(rng_hdr: str) -> tuple[int, str, bytes]:
+                conn = http.client.HTTPConnection("127.0.0.1", hport, timeout=5)
+                try:
+                    conn.request("GET", f"/files/{small_f.name}", headers={"X-Q4-Token": token, "Range": rng_hdr})
+                    resp = conn.getresponse()
+                    return resp.status, resp.getheader("Content-Range", ""), resp.read()
+                finally:
+                    conn.close()
+
+            # Closed range past EOF must clamp to size-1 and return 206
+            st_c, cr_c, body_c = _http_range("bytes=0-1048575")
+            assert st_c == 206 and cr_c == "bytes 0-1023/1024" and body_c == small_data, (st_c, cr_c, len(body_c))
+            # Suffix range bytes=-128 returns last 128 bytes (206); suffix > size returns whole file (206)
+            st_s, cr_s, body_s = _http_range("bytes=-128")
+            assert st_s == 206 and cr_s == "bytes 896-1023/1024" and body_s == small_data[-128:], (st_s, cr_s)
+            st_s2, cr_s2, body_s2 = _http_range("bytes=-999999")
+            assert st_s2 == 206 and cr_s2 == "bytes 0-1023/1024" and body_s2 == small_data, (st_s2, cr_s2)
+            # Multi-range & unknown unit must be ignored with 200 OK (not 416)
+            st_m, _, body_m = _http_range("bytes=0-15,32-47")
+            assert st_m == 200 and body_m == small_data, (st_m, len(body_m))
+            st_u, _, body_u = _http_range("items=0-5")
+            assert st_u == 200 and body_u == small_data, (st_u, len(body_u))
+            # Unsatisfiable valid ranges return 416 with bytes */1024
+            st_oob, cr_oob, _ = _http_range("bytes=1024-2048")
+            assert st_oob == 416 and cr_oob == "bytes */1024", (st_oob, cr_oob)
+            st_z, cr_z, _ = _http_range("bytes=-0")
+            assert st_z == 416 and cr_z == "bytes */1024", (st_z, cr_z)
+            print("[7b/9] HTTP RFC 7233 Range (clamp-EOF, suffix, multi-range->200, 416): PASS")
         finally:
             srv.shutdown()
             srv.server_close()
@@ -1200,8 +1262,32 @@ def cmd_selftest(args: argparse.Namespace) -> int:
                 expected_sha256=sha_empty, quiet=True,
             )
             assert res_e["status"] == "ok" and (dst_push / f_empty.name).stat().st_size == 0
+
+            # Issue #373 #11: FINISH(verify_full=0, has_sha=0) MUST NOT bypass INIT-pinned SHA-256!
+            f_pin = src_dir / "pinned_sha_bypass.bin"
+            pin_bytes = _make_deterministic_bytes(8192, b"q4-pin-sha")
+            f_pin.write_bytes(pin_bytes)
+            wrong_sha = b"\xff" * 32
+            pin_name = f_pin.name.encode("utf-8")
+            pin_init = struct.pack("<QII32sHH", len(pin_bytes), 4096, 1, wrong_sha, len(tb), len(pin_name)) + tb + pin_name
+            with _connect("127.0.0.1", lport, 1, 5.0) as ps:
+                _send_frame(ps, Q4FT_OP_INIT, pin_init)
+                ist, _ = _recv_resp(ps)
+                assert ist == Q4FT_ST_OK, ist
+                for ci in range(2):
+                    cd = pin_bytes[ci * 4096 : (ci + 1) * 4096]
+                    cm = struct.pack("<IIQ32sHH", ci, len(cd), ci * 4096, hashlib.sha256(cd).digest(), len(tb), len(pin_name)) + tb + pin_name
+                    _send_frame(ps, Q4FT_OP_CHUNK, cm + cd)
+                    cst, _ = _recv_resp(ps)
+                    assert cst == Q4FT_ST_OK, cst
+                # Attempt bypass: verify_full=0, has_sha=0, zero sha!
+                fin_bypass = struct.pack("<II32sHH", 0, 0, b"\x00" * 32, len(tb), len(pin_name)) + tb + pin_name
+                _send_frame(ps, Q4FT_OP_FINISH, fin_bypass)
+                fst, _ = _recv_resp(ps)
+                assert fst == Q4FT_ST_BAD_HASH, f"expected Q4FT_ST_BAD_HASH on SHA bypass, got {fst}"
+            assert not (dst_push / f_pin.name).exists(), "mismatched pinned-SHA file must not be renamed into place"
             print(
-                f"[8/9] push auth/traversal/resume(5/{nchunks})/corrupt-retry/skip/0-byte: PASS"
+                f"[8/9] push auth/traversal/resume(5/{nchunks})/corrupt-retry/skip/0-byte/sha-pin-enforce: PASS"
             )
 
             # 9. Push loopback throughput benchmark + clean OP_SHUTDOWN

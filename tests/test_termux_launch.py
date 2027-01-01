@@ -200,6 +200,63 @@ class TestTermuxLaunch304(unittest.TestCase):
             self.assertNotIn("status-secret-304", c_argv)
             self.assertIn('header = "Authorization: Bearer status-secret-304"', c_stdin)
 
+    def test_pick_first_glob_version_sort_430(self) -> None:
+        """Issue #430: pick_first_glob must pick newest version numerically (10g > 2g, V10 > V9)."""
+        sh_exe = _find_posix_sh()
+        if not sh_exe:
+            self.skipTest("No POSIX sh available in this Windows PATH")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models_v4 = root / "models_v4"
+            models_v10 = root / "models_v10"
+            bin_dir = root / "bin"
+            models_v4.mkdir()
+            models_v10.mkdir()
+            bin_dir.mkdir()
+
+            for fname in (
+                "Qwen4-35B-A3B-Harmony-V4_fitq_2g.q4rm",
+                "Qwen4-35B-A3B-Harmony-V4_fitq_10g.q4rm",
+                "tokenizer.q4t",
+            ):
+                (models_v4 / fname).write_text("stub\n", encoding="utf-8", newline="\n")
+
+            for fname in (
+                "Qwen4-35B-A3B-Harmony-V9_fitq.q4rm",
+                "Qwen4-35B-A3B-Harmony-V10_fitq.q4rm",
+                "tokenizer.q4t",
+            ):
+                (models_v10 / fname).write_text("stub\n", encoding="utf-8", newline="\n")
+
+            argv_log = root / "argv.log"
+            fake_bin = bin_dir / "q4-npu"
+            fake_bin.write_text(
+                "#!/usr/bin/env sh\n"
+                f'printf "%s\\n" "$@" > "{argv_log.as_posix()}"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            for mdir, expected in (
+                (models_v4, "Qwen4-35B-A3B-Harmony-V4_fitq_10g.q4rm"),
+                (models_v10, "Qwen4-35B-A3B-Harmony-V10_fitq.q4rm"),
+            ):
+                env = dict(os.environ)
+                env["LC_COLLATE"] = "en_US.UTF-8"
+                env["HARMONY_BIN"] = fake_bin.as_posix()
+                env["HARMONY_MODEL_DIR"] = mdir.as_posix()
+                env["HARMONY_SKEL_DIR"] = bin_dir.as_posix()
+                proc = _run_posix_script(
+                    sh_exe,
+                    f'sh "{SCRIPT_PATH.as_posix()}" serve --host 127.0.0.1 --port 8091',
+                    env,
+                )
+                self.assertEqual(proc.returncode, 0, f"serve failed: {proc.stderr}\n{proc.stdout}")
+                argv_joined = argv_log.read_text(encoding="utf-8")
+                self.assertIn(expected, argv_joined, f"expected {expected} in {argv_joined}")
+
 
 if __name__ == "__main__":
     unittest.main()

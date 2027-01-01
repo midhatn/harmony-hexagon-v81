@@ -1090,9 +1090,18 @@ typedef struct q4_chat_encode_opts {
     size_t                      n_images;
     const q4_vis_expand_desc_t *videos;               /* Indexed by part.media_idx for Q4_PART_VIDEO */
     size_t                      n_videos;
+    /* vllm-ascend#29435: append tokenizer-encoded "\n" after trailing open <think>
+     * when add_generation_prompt && effort != Q4_THINK_OFF. Appended at END of struct
+     * to preserve ABI offsets; defaults to false (also controlled by Q4_THINK_OPEN_NEWLINE). */
+    bool                        think_open_newline;
 } q4_chat_encode_opts_t;
 
 void    q4_chat_encode_opts_default(q4_chat_encode_opts_t *opts);
+/* Resolve env default for vllm-ascend#29435 (<think>\n) via Q4_THINK_OPEN_NEWLINE:
+ *   unset / "0" -> false (default OFF until Rule-1 A/B decides)
+ *   "1"         -> true for any non-OFF effort (low/high/xhigh)
+ *   "high_only" -> true only for Q4_THINK_HIGH / Q4_THINK_XHIGH */
+bool    q4_think_open_newline_default(q4_think_effort_t effort);
 int     q4_resolve_thinking_controls(bool has_en, bool en,
                                      bool has_ef, q4_think_effort_t ef,
                                      q4_think_effort_t default_ef,
