@@ -3739,6 +3739,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
          * pos == 0, q4_engine_set_vision_ctx() already set; full-s_tok 3D M-RoPE QSA on
          * Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D skels with automatic <=128-tok sub-chunk
          * fallback on legacy skels!). */
+        if (n_prompt > pos && (n_prompt - pos) >= 128u) {
+            (void)q4_engine_ensure_two_pass_arena(eng);
+        }
         if (n_prompt > pos && q4_engine_supports_two_pass(eng)) {
             while (pos < n_prompt) {
                 const uint32_t seg_end = (pc && pc_next_a < pc_n_anchors) ? pc_anchors[pc_next_a] : n_prompt;

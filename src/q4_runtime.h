@@ -4677,6 +4677,7 @@ int      q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                       bool *out_used_fallback);
 
 bool     q4_engine_supports_two_pass(const q4_engine_t *eng);
+int      q4_engine_ensure_two_pass_arena(q4_engine_t *eng);
 uint32_t q4_two_pass_df_start_pos(uint32_t start_pos, uint32_t total_tok);
 bool     q4_two_pass_should_use_dense_batched(uint32_t dsp_caps,
                                               bool dense_unsupported,
