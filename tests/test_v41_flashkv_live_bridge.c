@@ -1356,12 +1356,20 @@ static void test_round2_audit_regressions_p0_p1(void) {
                 free(mblob);
             }
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-#if !defined(__has_feature) || (!__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer))
+#ifdef __has_feature
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define Q4_TEST_FKV_CHECK_VMSIZE 1
+#endif
+#else
+#define Q4_TEST_FKV_CHECK_VMSIZE 1
+#endif
+#ifdef Q4_TEST_FKV_CHECK_VMSIZE
             if (vm_before > 0ULL && vm_after >= vm_before) {
                 const double vm_delta_mb = (double)(vm_after - vm_before) / 1024.0;
                 CHECK(vm_delta_mb < 64.0,
                       "[P0-1] actual OS VmSize delta on 128K/256K activation < 64 MiB (not 1433 MiB!)");
             }
+#undef Q4_TEST_FKV_CHECK_VMSIZE
 #endif
 #endif
             q4_engine_close(eng);

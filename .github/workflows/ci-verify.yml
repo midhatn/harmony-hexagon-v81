@@ -270,8 +270,30 @@ jobs:
             -Idsp -Iinclude dsp/tests_sim/test_golden_host.c \
             dsp/build/libq4_host_ref.a -lm -o dsp/build/test_golden_host
           ccache -s || true
-          if [[ "${{ matrix.shard }}" == "1" ]]; then
-            python3 -B - <<'PYEOF'
+          if [[ "${RUNNER_NAME:-}" == harmony-* ]]; then
+            if [[ "${{ matrix.shard }}" == "1" ]]; then
+              python3 -B - <<'PYEOF'
+          import re, subprocess
+          def list_units(*extra):
+              out = subprocess.check_output(["./dsp/build/test_golden_host", "--list-units", *extra], text=True)
+              return [ln for ln in out.splitlines() if re.match(r"^\d+:run_", ln)]
+          full = list_units()
+          shards = [list_units("--shard", f"{k}/16") for k in range(1, 17)]
+          comb = [u for s in shards for u in s]
+          assert len(comb) == len(full) and set(comb) == set(full), f"16-shard parity mismatch: {len(comb)} vs {len(full)}"
+          print(f"test_golden_host 16-shard parity PASS: {[len(s) for s in shards]} sum={len(comb)}/{len(full)}")
+          PYEOF
+            fi
+            S_LO=$(( (${{ matrix.shard }} - 1) * 4 + 1 ))
+            S_HI=$(( ${{ matrix.shard }} * 4 ))
+            seq "${S_LO}" "${S_HI}" | xargs -P 4 -I{} bash -c '
+              set -euo pipefail
+              echo "=== [DSP sub-shard {}/16] ==="
+              ./dsp/build/test_golden_host --unit-only --shard "{}/16"
+            '
+          else
+            if [[ "${{ matrix.shard }}" == "1" ]]; then
+              python3 -B - <<'PYEOF'
           import re, subprocess
           def list_units(*extra):
               out = subprocess.check_output(["./dsp/build/test_golden_host", "--list-units", *extra], text=True)
@@ -282,8 +304,9 @@ jobs:
           assert len(comb) == len(full) and set(comb) == set(full), f"Shard parity mismatch: {len(comb)} vs {len(full)}"
           print(f"test_golden_host 4-shard parity PASS: {[len(s) for s in shards]} sum={len(comb)}/{len(full)}")
           PYEOF
+            fi
+            ./dsp/build/test_golden_host --unit-only --shard "${{ matrix.shard }}/4"
           fi
-          ./dsp/build/test_golden_host --unit-only --shard "${{ matrix.shard }}/4"
 
   dsp-golden-host:
     name: DSP Golden Reference Unit Suite (test_golden_host)
@@ -727,6 +750,11 @@ jobs:
 
       - name: Run all hw_quant Python unit suites (4 parallel lanes, 100% coverage)
         if: needs.changes.outputs.run_hw_quant == 'true'
+        env:
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "2"
+          MKL_NUM_THREADS: "2"
+          NUMEXPR_NUM_THREADS: "2"
         run: |
           set -euo pipefail
           LOG_DIR="$(mktemp -d /tmp/hwq_ci_logs.XXXXXX)"
