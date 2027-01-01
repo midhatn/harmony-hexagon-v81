@@ -59,13 +59,40 @@ extern "C" {
 #endif
 
 typedef enum q4_madv_rc_e {
-    Q4_MADV_OK            = 0,  /* Hint accepted by kernel (or harmlessly ignored) */
+    Q4_MADV_OK            = 0,  /* Hint accepted by kernel */
     Q4_MADV_SKIPPED_DMABUF= 1,  /* Refused safely: VM_PFNMAP / DMA-BUF guard */
     Q4_MADV_SKIPPED_SMALL = 2,  /* Span smaller than minimum mTHP threshold */
-    Q4_MADV_SKIPPED_MEM   = 3,  /* Refused safely: insufficient MemAvailable headroom */
+    Q4_MADV_SKIPPED_MEM   = 3,  /* Refused safely: insufficient MemAvailable headroom or ENOMEM */
     Q4_MADV_UNSUPPORTED   = 4,  /* Non-Linux host or kernel returned EINVAL/ENOSYS */
-    Q4_MADV_ERR_ARG       = -1  /* NULL pointer or zero length */
+    Q4_MADV_ERR_ARG       = -1, /* NULL pointer or zero length */
+    Q4_MADV_ERR_SYSCALL   = -2  /* Unexpected madvise() failure (e.g. EFAULT/EPERM/EBADF) */
 } q4_madv_rc_t;
+
+#if defined(__linux__) || defined(__ANDROID__)
+static inline q4_madv_rc_t q4_madv_classify_errno(int err) {
+    if (err == EINVAL || err == ENOSYS) return Q4_MADV_UNSUPPORTED;
+    if (err == ENOMEM) return Q4_MADV_SKIPPED_MEM;
+    return Q4_MADV_ERR_SYSCALL;
+}
+#endif
+
+/* Bounded same-line unsigned decimal kB parser (never crosses '\n', rejects negative/overflow). */
+static inline bool q4_mem_parse_kb_on_line(const char *s, size_t len, uint64_t *out_bytes) {
+    size_t i = 0u;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= len || s[i] < '0' || s[i] > '9') return false;
+    uint64_t kb = 0ULL;
+    const uint64_t max_kb = UINT64_MAX / 1024ULL;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        const uint64_t d = (uint64_t)(s[i] - '0');
+        if (kb > (max_kb - d) / 10ULL) return false;
+        kb = kb * 10ULL + d;
+        i++;
+    }
+    if (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '\r') return false;
+    if (out_bytes) *out_bytes = kb * 1024ULL;
+    return true;
+}
 
 /* Pure /proc/meminfo text parser (isolated for deterministic host unit testing).
  * Parses MemAvailable and MemTotal (kB -> bytes). Returns true iff MemAvailable parsed. */
@@ -84,15 +111,15 @@ static inline bool q4_mem_parse_meminfo_text(const char *txt,
         const size_t line_len = (size_t)(p - line);
         if (*p == '\n') p++;
 
-        unsigned long long kb = 0ULL;
+        uint64_t bytes = 0ULL;
         if (line_len >= 13u && memcmp(line, "MemAvailable:", 13u) == 0) {
-            if (sscanf(line + 13u, " %llu", &kb) == 1) {
-                if (out_avail_bytes) *out_avail_bytes = (uint64_t)kb * 1024ULL;
+            if (q4_mem_parse_kb_on_line(line + 13u, line_len - 13u, &bytes)) {
+                if (out_avail_bytes) *out_avail_bytes = bytes;
                 got_avail = true;
             }
         } else if (line_len >= 9u && memcmp(line, "MemTotal:", 9u) == 0) {
-            if (sscanf(line + 9u, " %llu", &kb) == 1) {
-                if (out_total_bytes) *out_total_bytes = (uint64_t)kb * 1024ULL;
+            if (q4_mem_parse_kb_on_line(line + 9u, line_len - 9u, &bytes)) {
+                if (out_total_bytes) *out_total_bytes = bytes;
             }
         }
     }
@@ -137,7 +164,7 @@ static inline q4_madv_rc_t q4_madvise_hugepage(void *addr, size_t len, bool is_d
     if (madvise(addr, len, MADV_HUGEPAGE) == 0) {
         return Q4_MADV_OK;
     }
-    return (errno == EINVAL || errno == ENOSYS) ? Q4_MADV_UNSUPPORTED : Q4_MADV_OK;
+    return q4_madv_classify_errno(errno);
 #else
     return Q4_MADV_UNSUPPORTED;
 #endif
@@ -167,15 +194,18 @@ static inline q4_madv_rc_t q4_madvise_populate_read_guarded(void *addr,
     if (madvise(addr, len, MADV_POPULATE_READ) == 0) {
         return Q4_MADV_OK;
     }
-    if (errno == EINVAL) {
+    const int err = errno;
+    if (err == EINVAL) {
 #if defined(MADV_WILLNEED)
         if (madvise(addr, len, MADV_WILLNEED) == 0) {
             return Q4_MADV_OK;
         }
-#endif
+        return q4_madv_classify_errno(errno);
+#else
         return Q4_MADV_UNSUPPORTED;
+#endif
     }
-    return (errno == ENOSYS) ? Q4_MADV_UNSUPPORTED : Q4_MADV_OK;
+    return q4_madv_classify_errno(err);
 #else
     return Q4_MADV_UNSUPPORTED;
 #endif
@@ -196,7 +226,7 @@ static inline q4_madv_rc_t q4_madvise_demote_idle(void *addr,
     if (madvise(addr, len, advice) == 0) {
         return Q4_MADV_OK;
     }
-    return (errno == EINVAL || errno == ENOSYS) ? Q4_MADV_UNSUPPORTED : Q4_MADV_OK;
+    return q4_madv_classify_errno(errno);
 #else
     (void)pageout_to_zram;
     return Q4_MADV_UNSUPPORTED;

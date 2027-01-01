@@ -155,6 +155,81 @@ link_needs_rebuild() {
     return 1
 }
 
+find_sdk_header() {
+    local hdr="$1"
+    shift
+    local d
+    for d in "$@"; do
+        if [[ -f "${d}/${hdr}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Fail-closed NPU prerequisite gate (#403): refuse silent fallback to -DQ4_CPU_REF
+# for android / android-jni unless ALLOW_CPU_REF_ENGINE=1 is explicitly opted in.
+resolve_android_npu_prereqs() {
+    local mode_label="$1"
+    local sdk_root="$2"
+    local allow_cpu_ref="${ALLOW_CPU_REF_ENGINE:-0}"
+    local sdk_inc_dirs=("${sdk_root}/incs" "${sdk_root}/incs/stddef" "${sdk_root}/ipc/fastrpc/incs")
+    local missing=()
+    if [[ ! -f "${ROOT_DIR}/dsp/build/q4_dsp_stub.c" ]]; then
+        missing+=("dsp/build/q4_dsp_stub.c")
+    fi
+    if [[ ! -f "${ROOT_DIR}/dsp/build/q4_dsp.h" ]]; then
+        missing+=("dsp/build/q4_dsp.h")
+    fi
+    if ! find_sdk_header "remote.h" "${sdk_inc_dirs[@]}"; then
+        missing+=("remote.h (under ${sdk_root})")
+    fi
+    if ! find_sdk_header "rpcmem.h" "${sdk_inc_dirs[@]}"; then
+        missing+=("rpcmem.h (under ${sdk_root})")
+    fi
+
+    STUB_SRC=""
+    FALLBACK_DEFS=()
+    EXPECTED_BUILD_MODE="npu_fastrpc"
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        STUB_SRC="${ROOT_DIR}/dsp/build/q4_dsp_stub.c"
+        RPC_INC+=("-I${ROOT_DIR}/dsp/build")
+        FALLBACK_DEFS=(-DQ4_REQUIRE_NPU_FASTRPC)
+        return 0
+    fi
+
+    if [[ "${allow_cpu_ref}" == "1" ]]; then
+        echo "[warn] ALLOW_CPU_REF_ENGINE=1 set; missing FastRPC/DSP stub prereqs (${missing[*]}); compiling ${mode_label} in CPU-ref fallback (-DQ4_CPU_REF)" >&2
+        FALLBACK_DEFS=(-DQ4_CPU_REF)
+        EXPECTED_BUILD_MODE="cpu_ref"
+        return 0
+    fi
+
+    echo "ERROR: ${mode_label} build requires Hexagon FastRPC headers and DSP stubs; missing: ${missing[*]}" >&2
+    echo "       Build DSP stubs first (dsp/build_dsp.sh all) with HEXAGON_SDK_ROOT set," >&2
+    echo "       or set ALLOW_CPU_REF_ENGINE=1 explicitly to allow a CPU-ref fallback artifact." >&2
+    exit 1
+}
+
+verify_build_mode_marker() {
+    local bin="$1"
+    local expected_mode="$2"
+    python3 - "${bin}" "${expected_mode}" <<'PYEOF'
+import sys
+path, expected = sys.argv[1], sys.argv[2]
+data = open(path, "rb").read()
+want = f"HARMONY_ENGINE_BUILD_MODE={expected}".encode("ascii")
+bad_cpu = b"HARMONY_ENGINE_BUILD_MODE=cpu_ref"
+if want not in data:
+    sys.stderr.write(f"ERROR: {path} missing required build-mode marker '{want.decode()}'\n")
+    sys.exit(1)
+if expected != "cpu_ref" and bad_cpu in data:
+    sys.stderr.write(f"ERROR: {path} unexpectedly contains '{bad_cpu.decode()}'\n")
+    sys.exit(1)
+print(f"[verify] {path}: {want.decode()} OK")
+PYEOF
+}
+
 CORE_SRCS=(
     "${SCRIPT_DIR}/sampler_neon.c"
     "${SCRIPT_DIR}/sampler.c"
@@ -398,6 +473,14 @@ case "${MODE}" in
                 mv -f "${BUILD_DIR}/test_v421_cdsp_health_guard.tmp.$$" "${BUILD_DIR}/test_v421_cdsp_health_guard"
             fi
         fi
+        if [[ -f "${ROOT_DIR}/tests/test_v422_e2_fastrpc.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v422_e2_fastrpc.c" "${MOCK_CFLAGS[@]}"
+            V422_E2_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v422_e2_fastrpc" "${TEST_CORE_OBJS[@]}" "${V422_E2_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${V422_E2_TEST_OBJ}" -o "${BUILD_DIR}/test_v422_e2_fastrpc.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v422_e2_fastrpc.tmp.$$" "${BUILD_DIR}/test_v422_e2_fastrpc"
+            fi
+        fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
         ;;
 
@@ -435,19 +518,11 @@ case "${MODE}" in
         RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         RPC_LIB_DIR="${SDK}/ipc/fastrpc/remote/ship/android_aarch64"
         OBJ_DIR="${BUILD_DIR}/obj_android"
-        STUB_SRC=""
-        FALLBACK_DEFS=()
-        if [[ -f "${ROOT_DIR}/dsp/build/q4_dsp_stub.c" ]]; then
-            STUB_SRC="${ROOT_DIR}/dsp/build/q4_dsp_stub.c"
-            RPC_INC+=("-I${ROOT_DIR}/dsp/build")
-        else
-            echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling FastRPC bridge in cpu-ref fallback (-DQ4_CPU_REF)"
-            FALLBACK_DEFS=(-DQ4_CPU_REF)
-        fi
+        resolve_android_npu_prereqs "android (q4-npu)" "${SDK}"
         CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE)
         ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
-        echo "[build] ARM64 Android API ${ANDROID_API} Hexagon v81 binary (${CC}, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -MMD -MP)"
+        echo "[build] ARM64 Android API ${ANDROID_API} Hexagon v81 binary (${CC}, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, mode=${EXPECTED_BUILD_MODE}, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${ASM_FLAGS[*]}|${STUB_SRC}"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" "${SCRIPT_DIR}/cli_main.c"; do
@@ -468,6 +543,7 @@ case "${MODE}" in
             "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-npu.tmp.$$" || true
             mv -f "${BUILD_DIR}/q4-npu.tmp.$$" "${BUILD_DIR}/q4-npu"
         fi
+        verify_build_mode_marker "${BUILD_DIR}/q4-npu" "${EXPECTED_BUILD_MODE}"
         ls -lh "${BUILD_DIR}/q4-npu"
         ;;
 
@@ -480,15 +556,7 @@ case "${MODE}" in
         LLVM_STRIP="${LLVM_BIN}/llvm-strip"
         RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         OBJ_DIR="${BUILD_DIR}/obj_android_jni"
-        STUB_SRC=""
-        FALLBACK_DEFS=()
-        if [[ -f "${ROOT_DIR}/dsp/build/q4_dsp_stub.c" ]]; then
-            STUB_SRC="${ROOT_DIR}/dsp/build/q4_dsp_stub.c"
-            RPC_INC+=("-I${ROOT_DIR}/dsp/build")
-        else
-            echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling libharmony_engine.so in cpu-ref fallback (-DQ4_CPU_REF)"
-            FALLBACK_DEFS=(-DQ4_CPU_REF)
-        fi
+        resolve_android_npu_prereqs "android-jni (libharmony_engine.so)" "${SDK}"
         # Play-Store 2026 compliant build (#456 + v4.2.1 NDK r29 ThinLTO/cortex-x4/RELR):
         # - Base ARMv8.2+fp16+dotprod + -mtune=cortex-x4 (0 ISA leaks; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
         # - Runtime dlopen("libcdsprpc.so") via fastrpc_dl.c (ZERO libcdsprpc.so in DT_NEEDED, ZERO RUNPATH!)
@@ -502,7 +570,7 @@ case "${MODE}" in
         VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_engine.so.dbg"
-        echo "[build] ARM64 Android API ${ANDROID_API} 16KB-aligned Play-Store JNI shared library (${CC}, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -MMD -MP)"
+        echo "[build] ARM64 Android API ${ANDROID_API} 16KB-aligned Play-Store JNI shared library (${CC}, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, mode=${EXPECTED_BUILD_MODE}, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${ASM_FLAGS[*]}|${STUB_SRC}|${VERSION_MAP}"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" \
@@ -539,6 +607,7 @@ case "${MODE}" in
                 "${BUILD_DIR}/libharmony_engine.so.tmp.$$"
             mv -f "${BUILD_DIR}/libharmony_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_engine.so"
         fi
+        verify_build_mode_marker "${BUILD_DIR}/libharmony_engine.so" "${EXPECTED_BUILD_MODE}"
         ls -lh "${BUILD_DIR}/libharmony_engine.so" "${DBG_OUT}"
         ;;
 

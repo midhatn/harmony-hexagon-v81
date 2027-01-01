@@ -104,6 +104,24 @@ static _Atomic uint64_t g_dmabuf_sync_fallbacks  = 0ULL;
 #    define Q4_HAVE_DSP_STUB 1
 #  endif
 #endif
+#if defined(Q4_REQUIRE_NPU_FASTRPC)
+#  if !defined(Q4_HAVE_FASTRPC_HDR)
+#    error "Q4_REQUIRE_NPU_FASTRPC set, but FastRPC SDK headers (remote.h/rpcmem.h) are missing"
+#  endif
+#  if !defined(Q4_HAVE_DSP_STUB)
+#    error "Q4_REQUIRE_NPU_FASTRPC set, but generated DSP stub header (q4_dsp.h) is missing"
+#  endif
+#endif
+#endif
+
+/* Immutable build-mode marker (#403): survives ThinLTO/--gc-sections/llvm-strip
+ * via live reference in q4_engine_open() without adding any dynamic exports. */
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+static const char k_harmony_engine_build_mode[] = "HARMONY_ENGINE_BUILD_MODE=npu_fastrpc";
+#elif defined(Q4_USE_DSP_HOST_REF)
+static const char k_harmony_engine_build_mode[] = "HARMONY_ENGINE_BUILD_MODE=host_ref";
+#else
+static const char k_harmony_engine_build_mode[] = "HARMONY_ENGINE_BUILD_MODE=cpu_ref";
 #endif
 
 #if defined(Q4_USE_DSP_HOST_REF)
@@ -2675,6 +2693,245 @@ static inline void q4_ipc_read_cpl_slot(q4_cpl_t *dst, const q4_ipc_ring_t *ring
     *dst = ring->cpls[idx & Q4_IPC_RING_MASK];
 }
 #endif
+
+/* ============================================================================
+ * #406 / #411 / #412: FastRPC Ring Completion Correlation & Slab Registration
+ * Rollback State Machine (shared verbatim by Android NPU paths & host unit tests)
+ * ============================================================================ */
+
+/* #411: Strict seq + opcode correlated completion consumer for synchronous
+ * q4_dsp_run_ring_loop(..., max_cmds=1) callers (--dma40-wb REGISTER_MEM & standalone vis).
+ * - When loop_rc != 0: NEVER pops cpl_tail and returns false.
+ * - When cpl_head > cpl_tail: peeks cpls[cpl_tail & MASK] and advances cpl_tail ONLY when
+ *   peek.seq == expected_seq && peek.opcode == expected_opcode; otherwise leaves cpl_tail
+ *   untouched so a stale completion is never misattributed to another slab. */
+static bool q4_ring_consume_correlated_cpl(q4_ipc_ring_t *rr,
+                                           int loop_rc,
+                                           uint64_t expected_seq,
+                                           uint32_t expected_opcode,
+                                           q4_cpl_t *out_cpl) {
+    if (!rr || loop_rc != 0) return false;
+    const uint64_t cpl_h = __atomic_load_n(&rr->cpl_head, __ATOMIC_ACQUIRE);
+    const uint64_t cpl_t = __atomic_load_n(&rr->cpl_tail, __ATOMIC_ACQUIRE);
+    if (cpl_h <= cpl_t) return false;
+    q4_cpl_t peek;
+    q4_ipc_read_cpl_slot(&peek, rr, cpl_t);
+    if (peek.seq != expected_seq || peek.opcode != expected_opcode) {
+        return false;
+    }
+    __atomic_store_n(&rr->cpl_tail, cpl_t + 1ULL, __ATOMIC_RELEASE);
+    q4_arm64_dsb_osh();
+    if (out_cpl) *out_cpl = peek;
+    return true;
+}
+
+typedef struct q4_slab_rollback_ops {
+    void *user;
+    int  (*register_slab)(void *user, uint32_t slot, uint64_t dva, uint64_t size_b, uint32_t flags);
+    int  (*unregister_slab)(void *user, uint32_t slot);
+    int  (*unmap_fd_va)(void *user, int32_t fd, int32_t *out_urc);
+    int  (*fastrpc_munmap_fn)(void *user, int32_t fd, void *host_ptr, size_t size_b);
+    void (*rpcmem_free_fn)(void *user, void *host_ptr);
+    void (*arbiter_release_fn)(void *user, uint64_t size_b);
+    void (*quarantine_fn)(void *user, int32_t fd, void *host_ptr, uint64_t dva,
+                          uint64_t size_b, bool va_still_mapped,
+                          bool smmu_still_mapped, int32_t err_rc);
+} q4_slab_rollback_ops_t;
+
+static void q4_slab_clear_ring_slot(q4_ipc_ring_t *ring,
+                                    uint32_t slot,
+                                    bool rewind_n_regions,
+                                    uint32_t prev_n_regions) {
+    if (!ring || slot >= Q4_MAX_MEM_REGIONS) return;
+    memset(&ring->regions[slot], 0, sizeof(ring->regions[slot]));
+    ring->regions[slot].dmabuf_fd = -1;
+    if (rewind_n_regions) {
+        ring->n_regions = prev_n_regions;
+    }
+    q4_arm64_dsb_osh();
+}
+
+/* #412 / #406: Deterministic SMMU-SSR-safe slab rollback:
+ *   1. Unregister DSP s->regions[slot] if DSP may have populated it.
+ *   2. Clear ring->regions[slot] and rewind ring->n_regions if published.
+ *   3. Release DSP VA (q4_dsp_unmap_fd_va -> HAP_MEM_UNMAP / HAP_mmap_put) FIRST.
+ *   4. Release SMMU mapping (fastrpc_munmap) ONLY after DSP VA is unmapped.
+ *   5. If free_dmabuf: call rpcmem_free + arbiter_release ONLY when BOTH unmaps
+ *      succeeded; otherwise quarantine without freeing physical pages (SMMU SSR guard).
+ * Returns 0 if all requested unmaps succeeded cleanly, -1 if an unmap failed. */
+static int q4_slab_unwind_dsp_and_free(const q4_slab_rollback_ops_t *ops,
+                                       q4_ipc_ring_t *ring,
+                                       uint32_t slot,
+                                       bool dsp_rgn_written,
+                                       bool ring_published,
+                                       bool rewind_n_regions,
+                                       uint32_t prev_n_regions,
+                                       int32_t fd,
+                                       void *host_ptr,
+                                       uint64_t dva,
+                                       uint64_t size_b,
+                                       bool *io_va_mapped,
+                                       bool *io_smmu_mapped,
+                                       int32_t init_err_rc,
+                                       bool free_dmabuf) {
+    if (dsp_rgn_written && ops && ops->unregister_slab && slot < Q4_MAX_MEM_REGIONS) {
+        (void)ops->unregister_slab(ops->user, slot);
+    }
+    if (ring_published && ring && slot < Q4_MAX_MEM_REGIONS) {
+        q4_slab_clear_ring_slot(ring, slot, rewind_n_regions, prev_n_regions);
+    }
+
+    int32_t q_rc = init_err_rc;
+    bool va_m   = (io_va_mapped != NULL) ? *io_va_mapped : false;
+    bool smmu_m = (io_smmu_mapped != NULL) ? *io_smmu_mapped : false;
+
+    if (va_m && ops && ops->unmap_fd_va && fd >= 0) {
+        int32_t urc = 0;
+        const int urpc = ops->unmap_fd_va(ops->user, fd, &urc);
+        if (urpc == 0 && urc == 0) {
+            va_m = false;
+        } else {
+            q_rc = (urc != 0) ? urc : urpc;
+        }
+    }
+    if (!va_m && smmu_m && ops && ops->fastrpc_munmap_fn && fd >= 0 && host_ptr) {
+        const int umrc = ops->fastrpc_munmap_fn(ops->user, fd, host_ptr, (size_t)size_b);
+        if (umrc == 0) {
+            smmu_m = false;
+        } else {
+            q_rc = umrc;
+        }
+    }
+    if (io_va_mapped)   *io_va_mapped   = va_m;
+    if (io_smmu_mapped) *io_smmu_mapped = smmu_m;
+
+    const bool clean_unmapped = (!va_m && !smmu_m);
+    if (free_dmabuf) {
+        if (clean_unmapped) {
+            if (host_ptr && ops && ops->rpcmem_free_fn) {
+                ops->rpcmem_free_fn(ops->user, host_ptr);
+            }
+            if (ops && ops->arbiter_release_fn) {
+                ops->arbiter_release_fn(ops->user, size_b);
+            }
+        } else if (ops && ops->quarantine_fn) {
+            ops->quarantine_fn(ops->user, fd, host_ptr, dva, size_b, va_m, smmu_m, q_rc);
+        }
+    }
+    return clean_unmapped ? 0 : -1;
+}
+
+/* #406: Validate q4_dsp_register_slab() BEFORE publishing ring->regions[slot].
+ * Prevents both post-init unregistered regions AND pre-init Q4_OP_INIT memcpy()
+ * quarantine bypass. On failure, clears ring->regions[slot], rewinds ring->n_regions,
+ * unwinds/frees (or quarantines) the slab, and returns Q4_ERR_DMA_FAULT. */
+static int q4_slab_register_checked(const q4_slab_rollback_ops_t *ops,
+                                    q4_ipc_ring_t *ring,
+                                    uint32_t slot,
+                                    uint32_t kind,
+                                    uint64_t file_base_off,
+                                    int32_t fd,
+                                    void *host_ptr,
+                                    uint64_t dva,
+                                    uint64_t size_b,
+                                    uint32_t flags,
+                                    bool rewind_n_regions,
+                                    uint32_t prev_n_regions,
+                                    uint32_t new_n_regions,
+                                    bool dsp_rgn_written,
+                                    bool *io_va_mapped,
+                                    bool *io_smmu_mapped,
+                                    int *out_reg_rc) {
+    if (out_reg_rc) *out_reg_rc = 0;
+    if (!ops || !ops->register_slab || slot >= Q4_MAX_MEM_REGIONS) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const int reg_rc = ops->register_slab(ops->user, slot, dva, size_b, flags);
+    if (out_reg_rc) *out_reg_rc = reg_rc;
+    if (reg_rc != 0) {
+        (void)q4_slab_unwind_dsp_and_free(ops, ring, slot, dsp_rgn_written,
+                                          ring != NULL, rewind_n_regions, prev_n_regions,
+                                          fd, host_ptr, dva, size_b,
+                                          io_va_mapped, io_smmu_mapped,
+                                          (int32_t)reg_rc, true);
+        return Q4_ERR_DMA_FAULT;
+    }
+    if (ring) {
+        q4_mem_region_t *mr = &ring->regions[slot];
+        memset(mr, 0, sizeof(*mr));
+        mr->host_vaddr    = (uint64_t)(uintptr_t)host_ptr;
+        mr->dsp_vaddr     = dva;
+        mr->size_bytes    = size_b;
+        mr->file_base_off = file_base_off;
+        mr->dmabuf_fd     = fd;
+        mr->region_id     = slot;
+        mr->kind          = kind;
+        mr->flags         = flags;
+        if (rewind_n_regions) {
+            ring->n_regions = new_n_regions;
+        }
+        q4_arm64_dsb_osh();
+    }
+    return Q4_OK;
+}
+
+#ifdef Q4_ENABLE_TEST_MOCKS
+bool q4_test_ring_consume_correlated_cpl(q4_ipc_ring_t *rr,
+                                         int loop_rc,
+                                         uint64_t expected_seq,
+                                         uint32_t expected_opcode,
+                                         q4_cpl_t *out_cpl) {
+    return q4_ring_consume_correlated_cpl(rr, loop_rc, expected_seq, expected_opcode, out_cpl);
+}
+
+int q4_test_slab_unwind_dsp_and_free(const q4_slab_rollback_ops_t *ops,
+                                     q4_ipc_ring_t *ring,
+                                     uint32_t slot,
+                                     bool dsp_rgn_written,
+                                     bool ring_published,
+                                     bool rewind_n_regions,
+                                     uint32_t prev_n_regions,
+                                     int32_t fd,
+                                     void *host_ptr,
+                                     uint64_t dva,
+                                     uint64_t size_b,
+                                     bool *io_va_mapped,
+                                     bool *io_smmu_mapped,
+                                     int32_t init_err_rc,
+                                     bool free_dmabuf) {
+    return q4_slab_unwind_dsp_and_free(ops, ring, slot, dsp_rgn_written, ring_published,
+                                       rewind_n_regions, prev_n_regions, fd, host_ptr,
+                                       dva, size_b, io_va_mapped, io_smmu_mapped,
+                                       init_err_rc, free_dmabuf);
+}
+
+int q4_test_slab_register_checked(const q4_slab_rollback_ops_t *ops,
+                                  q4_ipc_ring_t *ring,
+                                  uint32_t slot,
+                                  uint32_t kind,
+                                  uint64_t file_base_off,
+                                  int32_t fd,
+                                  void *host_ptr,
+                                  uint64_t dva,
+                                  uint64_t size_b,
+                                  uint32_t flags,
+                                  bool rewind_n_regions,
+                                  uint32_t prev_n_regions,
+                                  uint32_t new_n_regions,
+                                  bool dsp_rgn_written,
+                                  bool *io_va_mapped,
+                                  bool *io_smmu_mapped,
+                                  int *out_reg_rc) {
+    return q4_slab_register_checked(ops, ring, slot, kind, file_base_off, fd, host_ptr,
+                                    dva, size_b, flags, rewind_n_regions, prev_n_regions,
+                                    new_n_regions, dsp_rgn_written, io_va_mapped,
+                                    io_smmu_mapped, out_reg_rc);
+}
+
+const char *q4_test_engine_build_mode_marker(void) {
+    return k_harmony_engine_build_mode;
+}
+#endif /* Q4_ENABLE_TEST_MOCKS */
 
 /* ============================================================================
  * Persistent SPSC IPC Ring Submit + Concurrent Miss-Mailbox / KV / EmbD Pump
@@ -9961,6 +10218,112 @@ static void log_ring_diag(const q4_engine_t *eng, const char *op, int prc, int c
             (unsigned long long)eng->ring_reentries);
 }
 
+typedef struct eng_slab_rb_ctx {
+    q4_engine_t *eng;
+    uint32_t     kind;
+    bool         is_ext40;
+    bool         regrow_mode;
+    uint32_t     chunk_idx;
+    uint32_t     region_id;
+} eng_slab_rb_ctx_t;
+
+static int eng_rb_register_slab(void *user, uint32_t slot, uint64_t dva,
+                                uint64_t size_b, uint32_t flags) {
+    eng_slab_rb_ctx_t *c = (eng_slab_rb_ctx_t *)user;
+    return q4_dsp_register_slab(c->eng->dsp_h, slot, (uint64)dva, (uint64)size_b, flags);
+}
+
+static int eng_rb_unregister_slab(void *user, uint32_t slot) {
+    eng_slab_rb_ctx_t *c = (eng_slab_rb_ctx_t *)user;
+    return q4_dsp_unregister_slab(c->eng->dsp_h, slot);
+}
+
+static int eng_rb_unmap_fd_va(void *user, int32_t fd, int32_t *out_urc) {
+    eng_slab_rb_ctx_t *c = (eng_slab_rb_ctx_t *)user;
+    int32_t urc = 0;
+    int rpc = q4_dsp_unmap_fd_va(c->eng->dsp_h, fd, &urc);
+    if (out_urc) *out_urc = urc;
+    return rpc;
+}
+
+static int eng_rb_fastrpc_munmap(void *user, int32_t fd, void *host_ptr, size_t size_b) {
+    (void)user;
+    return fastrpc_munmap(CDSP_DOMAIN_ID, fd, host_ptr, size_b);
+}
+
+static void eng_rb_rpcmem_free(void *user, void *host_ptr) {
+    (void)user;
+    rpcmem_free(host_ptr);
+}
+
+static void eng_rb_arbiter_release(void *user, uint64_t size_b) {
+    eng_slab_rb_ctx_t *c = (eng_slab_rb_ctx_t *)user;
+    eng_arbiter_release_llm(c->eng, size_b);
+}
+
+static void eng_rb_quarantine(void *user, int32_t fd, void *host_ptr, uint64_t dva,
+                              uint64_t size_b, bool va_still_mapped,
+                              bool smmu_still_mapped, int32_t q_rc) {
+    eng_slab_rb_ctx_t *c = (eng_slab_rb_ctx_t *)user;
+    q4_engine_t *eng = c->eng;
+    const uint64_t q_va = va_still_mapped ? dva : 0ULL;
+    if (c->regrow_mode && c->chunk_idx < eng->n_t2_chunks) {
+        const uint32_t ci = c->chunk_idx;
+        eng->t2_chunks[ci].host_ptr   = (uint8_t *)host_ptr;
+        eng->t2_chunks[ci].dsp_addr   = q_va;
+        eng->t2_chunks[ci].dmabuf_fd  = fd;
+        eng->t2_chunks[ci].region_id  = c->region_id;
+        eng->t2_chunks[ci].size_bytes = (size_t)size_b;
+        eng->t2_chunk_is_rpcmem[ci]   = true;
+        eng->t2_chunk_dsp_mapped[ci]  = smmu_still_mapped;
+        eng->t2_chunk_va_mapped[ci]   = va_still_mapped;
+        eng->t2_chunk_quarantined[ci] = true;
+        eng_quarantine_record_dmabuf(eng, size_b, q_rc);
+        eng->hw.t2_ecache_bytes     += size_b;
+        eng->hw.ecache_bytes        += size_b;
+        eng->hw.dma_buf_t2_bytes    += size_b;
+        eng->hw.dma_buf_total_bytes += size_b;
+        eng->hw.rpcmem_total_bytes  += size_b;
+        eng->tot_alloc_bytes        += size_b;
+        if (smmu_still_mapped && eng->va_ledger.initialized) {
+            (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_EXPERT_CACHE,
+                                          size_b, true, fd, q_va, NULL);
+        }
+        if (eng->ecache) {
+            q4_ecache_quarantine_t2_chunk(eng->ecache, ci, fd, q_va, (size_t)size_b,
+                                          q_rc, q4_va_is_ext40(q_va));
+        }
+        fprintf(stderr,
+                "[q4-npu] WARN: regrow t2_chunk[%u] failed ext40 map/register & unmap "
+                "(fd=%d va=0x%llx va_m=%d dsp_m=%d q_rc=0x%x) — quarantined, skipping rpcmem_free\n",
+                ci, fd, (unsigned long long)dva,
+                va_still_mapped ? 1 : 0, smmu_still_mapped ? 1 : 0, (unsigned)q_rc);
+    } else {
+        (void)host_ptr;
+        eng_quarantine_record_dmabuf(eng, size_b, q_rc);
+        if (smmu_still_mapped && eng->va_ledger.initialized) {
+            (void)q4_va_ledger_record_map(&eng->va_ledger, c->kind, size_b,
+                                          c->is_ext40, fd, q_va, NULL);
+        }
+        fprintf(stderr,
+                "[q4-npu] WARN: slab rollback unmap failed (kind=%u fd=%d va=0x%llx va_m=%d dsp_m=%d q_rc=0x%x) — quarantined, skipping rpcmem_free\n",
+                c->kind, fd, (unsigned long long)dva,
+                va_still_mapped ? 1 : 0, smmu_still_mapped ? 1 : 0, (unsigned)q_rc);
+    }
+}
+
+static void eng_slab_rb_ops_init(q4_slab_rollback_ops_t *ops, eng_slab_rb_ctx_t *ctx) {
+    memset(ops, 0, sizeof(*ops));
+    ops->user               = ctx;
+    ops->register_slab      = eng_rb_register_slab;
+    ops->unregister_slab    = eng_rb_unregister_slab;
+    ops->unmap_fd_va        = eng_rb_unmap_fd_va;
+    ops->fastrpc_munmap_fn  = eng_rb_fastrpc_munmap;
+    ops->rpcmem_free_fn     = eng_rb_rpcmem_free;
+    ops->arbiter_release_fn = eng_rb_arbiter_release;
+    ops->quarantine_fn      = eng_rb_quarantine;
+}
+
 static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
                          uint64_t file_base_off, uint32_t rpc_flags, uint32_t rgn_flags,
                          uint64_t *io_t1_used, uint64_t t1_cap, uint64_t *io_tot) {
@@ -10050,34 +10413,50 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
         }
         return -1;
     }
-    uint32_t idx = eng->n_slabs++;
+    const uint32_t idx        = eng->n_slabs;
+    const uint32_t slab_flags = rgn_flags | Q4_RGN_FLAG_VALID;
+    eng_slab_rb_ctx_t rb_ctx;
+    memset(&rb_ctx, 0, sizeof(rb_ctx));
+    rb_ctx.eng      = eng;
+    rb_ctx.kind     = kind;
+    rb_ctx.is_ext40 = false;
+    q4_slab_rollback_ops_t rb_ops;
+    eng_slab_rb_ops_init(&rb_ops, &rb_ctx);
+
+    bool va_mapped_ok   = true;
+    bool smmu_mapped_ok = true;
+    int  reg_rc         = 0;
+    const int reg_st = q4_slab_register_checked(
+        &rb_ops, eng->ring, idx, kind, file_base_off, fd, p, dva, (uint64_t)size_b,
+        slab_flags, true, eng->n_slabs, eng->n_slabs + 1u, false,
+        &va_mapped_ok, &smmu_mapped_ok, &reg_rc);
+    if (reg_st != Q4_OK) {
+        fb_set_open_error("q4_dsp_register_slab rejected T1 slab (kind=%u, slot=%u, rc=0x%x)",
+                          kind, idx, (unsigned)reg_rc);
+        if (eng->cfg.verbose) {
+            fprintf(stderr,
+                    "[q4-npu] alloc_t1_slab(kind=%u, slot=%u, sz=%.1f MiB, fd=%d, dva=0x%llx): "
+                    "q4_dsp_register_slab failed rc=0x%x\n",
+                    kind, idx, (double)size_b / 1048576.0, fd, (unsigned long long)dva,
+                    (unsigned)reg_rc);
+        }
+        return reg_st;
+    }
+
+    eng->n_slabs++;
     q4_slab_t *sl = &eng->slabs[idx];
-    sl->host_ptr      = (uint8_t *)p;
-    sl->dsp_va        = dva;
-    sl->file_base_off = file_base_off;
-    sl->size_bytes    = size_b;
-    sl->dmabuf_fd     = fd;
-    sl->kind          = kind;
-    sl->flags         = rgn_flags | Q4_RGN_FLAG_VALID;
+    sl->host_ptr         = (uint8_t *)p;
+    sl->dsp_va           = dva;
+    sl->file_base_off    = file_base_off;
+    sl->size_bytes       = size_b;
+    sl->dmabuf_fd        = fd;
+    sl->kind             = kind;
+    sl->flags            = slab_flags;
     sl->is_rpcmem        = true;
     sl->dsp_mapped       = true;
     sl->dsp_va_mapped    = true;
     sl->arbiter_reserved = true;
     sl->quarantined      = false;
-
-    if (eng->ring && idx < Q4_MAX_MEM_REGIONS) {
-        q4_mem_region_t *mr = &eng->ring->regions[idx];
-        mr->host_vaddr    = (uint64_t)(uintptr_t)p;
-        mr->dsp_vaddr     = dva;
-        mr->size_bytes    = size_b;
-        mr->file_base_off = file_base_off;
-        mr->dmabuf_fd     = fd;
-        mr->region_id     = idx;
-        mr->kind          = kind;
-        mr->flags         = sl->flags;
-        eng->ring->n_regions = eng->n_slabs;
-    }
-    (void)q4_dsp_register_slab(eng->dsp_h, idx, dva, size_b, sl->flags);
     if (eng->va_ledger.initialized) {
         (void)q4_va_ledger_record_map(&eng->va_ledger, kind, (uint64_t)size_b, false, fd, dva, NULL);
     }
@@ -11343,15 +11722,34 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 int32_t dmrc = -1;
                 uint64 dva = 0ULL, dpa = 0ULL;
                 const bool t2_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 && dmrc == 0);
-                bool mapped_ok = (t2_va_mapped && q4_va_is_ext40(dva));
-                if (t2_va_mapped && !mapped_ok) {
+                bool dsp_va_mapped   = t2_va_mapped;
+                bool mapped_ok       = (t2_va_mapped && q4_va_is_ext40(dva));
+                bool smmu_mapped     = true;
+                bool wb_rgn_published = false;
+                bool dsp_rgn_written  = false;
+                uint32_t wb_rslot       = UINT32_MAX;
+                uint32_t wb_prev_n_rgns = eng->ring ? eng->ring->n_regions : 0u;
+                eng_slab_rb_ctx_t t2_rb_ctx;
+                memset(&t2_rb_ctx, 0, sizeof(t2_rb_ctx));
+                t2_rb_ctx.eng      = eng;
+                t2_rb_ctx.kind     = Q4_RGN_EXPERT_CACHE;
+                t2_rb_ctx.is_ext40 = true;
+                q4_slab_rollback_ops_t t2_rb_ops;
+                eng_slab_rb_ops_init(&t2_rb_ops, &t2_rb_ctx);
+
+                if (dsp_va_mapped && !mapped_ok) {
                     int32_t urc = 0;
-                    (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+                    const int urpc = q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+                    if (urpc == 0 && urc == 0) {
+                        dsp_va_mapped = false;
+                    } else {
+                        dmrc = (urc != 0) ? urc : urpc;
+                    }
                 }
                 /* #401 GATE-UMA-0 (--dma40-wb): if DELAYED_EXTENDED=18 needs explicit size_bytes
                  * (g.getfd.len == 0 in HAP_GET_FD_INFO), resolve via Q4_OP_REGISTER_MEM which invokes
                  * q4_ext_map_fd_va(s, fd, csz) -> HAP_MEM_MAP(WB|R, EXTENDED_MAP)! */
-                if (!mapped_ok && mflags == FASTRPC_MAP_FD_DELAYED_EXTENDED &&
+                if (!mapped_ok && !dsp_va_mapped && mflags == FASTRPC_MAP_FD_DELAYED_EXTENDED &&
                     eng->ring && eng->n_slabs < Q4_MAX_MEM_REGIONS - 2u) {
                     if (!wb_ring_bound) {
                         uint32_t act_w = 0u;
@@ -11362,17 +11760,19 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         }
                     }
                     if (wb_ring_bound) {
-                        uint32_t rslot = eng->n_slabs;
-                        q4_mem_region_t *mr = &eng->ring->regions[rslot];
+                        wb_rslot       = eng->n_slabs;
+                        wb_prev_n_rgns = eng->ring->n_regions;
+                        q4_mem_region_t *mr = &eng->ring->regions[wb_rslot];
                         memset(mr, 0, sizeof(*mr));
                         mr->host_vaddr = (uint64_t)(uintptr_t)p;
                         mr->dsp_vaddr  = 0ULL;
                         mr->size_bytes = csz;
                         mr->dmabuf_fd  = fd;
-                        mr->region_id  = rslot;
+                        mr->region_id  = wb_rslot;
                         mr->kind       = Q4_RGN_EXPERT_CACHE;
                         mr->flags      = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_EXT_VA40;
-                        if (eng->ring->n_regions <= rslot) eng->ring->n_regions = rslot + 1u;
+                        if (eng->ring->n_regions <= wb_rslot) eng->ring->n_regions = wb_rslot + 1u;
+                        wb_rgn_published = true;
                         q4_arm64_dsb_osh();
 
                         q4_ipc_ring_t *rr = eng->ring;
@@ -11381,91 +11781,139 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         q4_cmd_t rcmd; memset(&rcmd, 0, sizeof(rcmd));
                         rcmd.seq       = ++wb_seq;
                         rcmd.opcode    = Q4_OP_REGISTER_MEM;
-                        rcmd.region_id = rslot;
+                        rcmd.region_id = wb_rslot;
                         rr->cmds[cidx] = rcmd;
                         q4_arm64_dsb_osh();
                         __atomic_store_n(&rr->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
                         q4_arm64_dsb_osh();
 
                         uint64 done = 0ULL, pcyc = 0ULL;
-                        (void)q4_dsp_run_ring_loop(eng->dsp_h, 0u, 1u, &done, &pcyc);
+                        const int loop_rc = q4_dsp_run_ring_loop(eng->dsp_h, 0u, 1u, &done, &pcyc);
                         q4_arm64_dsb_osh();
-                        uint64_t cpl_h = __atomic_load_n(&rr->cpl_head, __ATOMIC_ACQUIRE);
-                        uint64_t cpl_t = __atomic_load_n(&rr->cpl_tail, __ATOMIC_ACQUIRE);
-                        if (cpl_h > cpl_t) {
-                            q4_cpl_t rcpl = rr->cpls[(uint32_t)(cpl_t & Q4_IPC_RING_MASK)];
-                            __atomic_store_n(&rr->cpl_tail, cpl_t + 1ULL, __ATOMIC_RELEASE);
-                            q4_arm64_dsb_osh();
-                            if (rcpl.status == Q4_OK && q4_va_is_ext40(rcpl.out_val[0])) {
-                                dva       = rcpl.out_val[0];
-                                dpa       = rcpl.out_val[1];
-                                dmrc      = 0;
-                                mapped_ok = true;
+                        q4_cpl_t rcpl;
+                        memset(&rcpl, 0, sizeof(rcpl));
+                        if (q4_ring_consume_correlated_cpl(rr, loop_rc, rcmd.seq,
+                                                           Q4_OP_REGISTER_MEM, &rcpl)) {
+                            /* DSP Q4_OP_REGISTER_MEM always writes s->regions[wb_rslot] = reg. */
+                            dsp_rgn_written = true;
+                            if (rcpl.status == Q4_OK && rcpl.out_val[0] != 0ULL) {
+                                /* DSP HAP_MEM_MAP pinned fd; track VA even if non-ext40 for rollback! */
+                                dsp_va_mapped = true;
+                                dva           = rcpl.out_val[0];
+                                dpa           = rcpl.out_val[1];
+                                if (q4_va_is_ext40(dva)) {
+                                    dmrc      = 0;
+                                    mapped_ok = true;
+                                } else {
+                                    dmrc = Q4_ERR_DMA_FAULT;
+                                }
+                            } else {
+                                dmrc = (rcpl.hw_err_code != 0) ? rcpl.hw_err_code : rcpl.status;
+                            }
+                        } else {
+                            /* #411/#412: Non-zero loop_rc or uncorrelated stale completion at cpl_tail.
+                             * Do NOT adopt stale completion; check ring->regions[wb_rslot].dsp_vaddr
+                             * in case DSP still mapped fd so rollback unmaps it cleanly! */
+                            dsp_rgn_written = true;
+                            dmrc = (loop_rc != 0) ? loop_rc : Q4_ERR_INTERNAL;
+                            const uint64_t ring_dva = __atomic_load_n(&rr->regions[wb_rslot].dsp_vaddr,
+                                                                      __ATOMIC_ACQUIRE);
+                            if (ring_dva != 0ULL) {
+                                dva           = ring_dva;
+                                dsp_va_mapped = true;
+                            }
+                            if (eng->cfg.verbose) {
+                                fprintf(stderr,
+                                        "[q4-npu] WARN: dma40_wb REGISTER_MEM failed/uncorrelated "
+                                        "(loop_rc=0x%x seq=%llu rslot=%u ring_dva=0x%llx)\n",
+                                        (unsigned)loop_rc, (unsigned long long)rcmd.seq,
+                                        wb_rslot, (unsigned long long)ring_dva);
                             }
                         }
                     }
                 }
-                bool smmu_mapped = true;
+                bool fb_unwind_failed = false;
                 if (!mapped_ok && try_wb_delayed && t2_dma40_cnt == 0u &&
                     mflags == FASTRPC_MAP_FD_DELAYED_EXTENDED) {
-                    /* Safe fallback to EXTENDED=17 if DELAYED_EXTENDED=18 fails on slab 0 */
+                    /* Safe fallback to EXTENDED=17 if DELAYED_EXTENDED=18 fails on slab 0:
+                     * #412: ALWAYS unregister slab, clear ring slot, and unmap DSP VA BEFORE fastrpc_munmap! */
                     if (eng->cfg.verbose) {
                         fprintf(stderr, "[q4-npu] WARN: --dma40-wb DELAYED_EXTENDED=18 failed (mrc=%d); falling back to EXTENDED=17\n",
                                 dmrc);
                     }
-                    if (fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz) == 0) {
-                        smmu_mapped = false;
+                    const int uw_rc = q4_slab_unwind_dsp_and_free(
+                        &t2_rb_ops, eng->ring, wb_rslot, dsp_rgn_written, wb_rgn_published,
+                        true, wb_prev_n_rgns, fd, p, dva, csz,
+                        &dsp_va_mapped, &smmu_mapped, dmrc, false);
+                    dsp_rgn_written  = false;
+                    wb_rgn_published = false;
+                    if (uw_rc == 0) {
                         try_wb_delayed = false;
                         mflags = FASTRPC_MAP_FD_EXTENDED;
                         if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) == 0) {
                             smmu_mapped = true;
                             const bool fb_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 && dmrc == 0);
+                            dsp_va_mapped = fb_va_mapped;
                             if (fb_va_mapped && q4_va_is_ext40(dva)) {
                                 mapped_ok = true;
-                            } else if (fb_va_mapped) {
-                                int32_t urc = 0;
-                                (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
                             }
                         }
+                    } else {
+                        fb_unwind_failed = true;
                     }
                 }
                 if (!mapped_ok) {
                     if (eng->cfg.verbose) {
-                        fprintf(stderr, "[q4-npu] dma40 map_fd_va(sz=%.0f MiB, flag=%d) mrc=%d dva=0x%llx\n",
-                                (double)csz / 1048576.0, mflags, dmrc, (unsigned long long)dva);
+                        fprintf(stderr,
+                                "[q4-npu] dma40 map_fd_va(sz=%.0f MiB, flag=%d) mrc=%d dva=0x%llx "
+                                "va_m=%d smmu_m=%d\n",
+                                (double)csz / 1048576.0, mflags, dmrc, (unsigned long long)dva,
+                                dsp_va_mapped ? 1 : 0, smmu_mapped ? 1 : 0);
                     }
-                    int umrc = smmu_mapped ? fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz) : 0;
-                    if (umrc != 0) {
-                        eng_quarantine_record_dmabuf(eng, csz, umrc);
+                    if (fb_unwind_failed) {
+                        /* Already attempted unmap above; quarantine directly without duplicate RPCs. */
+                        t2_rb_ops.quarantine_fn(t2_rb_ops.user, fd, p, dva, csz,
+                                                dsp_va_mapped, smmu_mapped, dmrc);
                     } else {
-                        rpcmem_free(p);
-                        eng_arbiter_release_llm(eng, csz);
+                        (void)q4_slab_unwind_dsp_and_free(
+                            &t2_rb_ops, eng->ring, wb_rslot, dsp_rgn_written, wb_rgn_published,
+                            true, wb_prev_n_rgns, fd, p, dva, csz,
+                            &dsp_va_mapped, &smmu_mapped, dmrc, true);
                     }
                     if (t2_dma40_cnt == 0u) goto dma40_fallback;
                     break;
+                }
+                /* #406 Site 2: verify q4_dsp_register_slab() BEFORE committing slab/chunk/ring! */
+                uint32_t rgn_id = 100u + eng->n_t2_chunks;
+                /* Leave 1 slab slot for EXP_SLOT_TABLE + 1 slot for transient Q4_RGN_VISION_WEIGHTS */
+                if (eng->ring && eng->n_slabs < Q4_MAX_MEM_REGIONS - 2u) {
+                    const uint32_t rslot  = eng->n_slabs;
+                    const uint32_t rflags = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_EXT_VA40;
+                    const uint32_t prev_n = wb_rgn_published ? wb_prev_n_rgns : eng->n_slabs;
+                    int reg_rc = 0;
+                    const int reg_st = q4_slab_register_checked(
+                        &t2_rb_ops, eng->ring, rslot, Q4_RGN_EXPERT_CACHE, 0ULL,
+                        fd, p, dva, csz, rflags, true, prev_n, eng->n_slabs + 1u,
+                        dsp_rgn_written, &dsp_va_mapped, &smmu_mapped, &reg_rc);
+                    if (reg_st != Q4_OK) {
+                        if (eng->cfg.verbose) {
+                            fprintf(stderr,
+                                    "[q4-npu] dma40 q4_dsp_register_slab(rslot=%u, sz=%.0f MiB, dva=0x%llx) "
+                                    "rejected rc=0x%x (SMMU quarantine/badparm)\n",
+                                    rslot, (double)csz / 1048576.0, (unsigned long long)dva,
+                                    (unsigned)reg_rc);
+                        }
+                        if (t2_dma40_cnt == 0u) goto dma40_fallback;
+                        break;
+                    }
+                    eng->n_slabs++;
+                    rgn_id = rslot;
                 }
                 if (eng->cfg.verbose && eng->cfg.dma40_wb) {
                     fprintf(stderr, "[q4-npu] dma40_wb: slab=%u sz=%.0f MiB mflags=%d dva=0x%llx\n",
                             t2_dma40_cnt, (double)csz / 1048576.0, mflags, (unsigned long long)dva);
                 }
                 uint32_t idx = eng->n_t2_chunks++;
-                uint32_t rgn_id = 100u + idx;
-                /* Leave 1 slab slot for EXP_SLOT_TABLE + 1 slot for transient Q4_RGN_VISION_WEIGHTS */
-                if (eng->ring && eng->n_slabs < Q4_MAX_MEM_REGIONS - 2u) {
-                    uint32_t rslot = eng->n_slabs++;
-                    q4_mem_region_t *mr = &eng->ring->regions[rslot];
-                    memset(mr, 0, sizeof(*mr));
-                    mr->host_vaddr = (uint64_t)(uintptr_t)p;
-                    mr->dsp_vaddr  = dva;
-                    mr->size_bytes = csz;
-                    mr->dmabuf_fd  = fd;
-                    mr->region_id  = rslot;
-                    mr->kind       = Q4_RGN_EXPERT_CACHE;
-                    mr->flags      = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_EXT_VA40;
-                    eng->ring->n_regions = eng->n_slabs;
-                    (void)q4_dsp_register_slab(eng->dsp_h, rslot, dva, csz, mr->flags);
-                    rgn_id = rslot;
-                }
                 q4_rpc_chunk_desc_t *c2 = &eng->t2_chunks[idx];
                 c2->host_ptr   = (uint8_t *)p;
                 c2->dsp_addr   = dva;
@@ -12481,83 +12929,53 @@ static int eng_t2_chunk_alloc_and_map(void *user,
         uint64 dpa = 0ULL;
         uint64 dva_raw = 0ULL;
         const int map_rpc = q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva_raw, &dpa);
+        eng_slab_rb_ctx_t rg_ctx;
+        memset(&rg_ctx, 0, sizeof(rg_ctx));
+        rg_ctx.eng         = eng;
+        rg_ctx.kind        = Q4_RGN_EXPERT_CACHE;
+        rg_ctx.is_ext40    = true;
+        rg_ctx.regrow_mode = true;
+        rg_ctx.chunk_idx   = chunk_idx;
+        rg_ctx.region_id   = region_id;
+        q4_slab_rollback_ops_t rg_ops;
+        eng_slab_rb_ops_init(&rg_ops, &rg_ctx);
+
         if (map_rpc != 0 || dmrc != 0 || !q4_va_is_ext40(dva_raw)) {
             /* If q4_dsp_map_fd_va succeeded with a non-ext40 (32-bit) VA, unmap the DSP VA FIRST
              * before fastrpc_munmap! Never call rpcmem_free if either unmap fails (CDSP SMMU SSR guard). */
             bool va_still_mapped = (map_rpc == 0 && dmrc == 0 && dva_raw != 0ULL);
-            int32_t q_rc = (dmrc != 0) ? dmrc : ((map_rpc != 0) ? map_rpc : -1);
-            if (va_still_mapped) {
-                int32_t urc = 0;
-                int urpc = q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
-                if (urpc == 0 && urc == 0) {
-                    va_still_mapped = false;
-                } else {
-                    q_rc = (urc != 0) ? urc : urpc;
-                }
-            }
             bool mm_still_mapped = dsp_mapped;
-            if (!va_still_mapped && mm_still_mapped) {
-                int fmrc = fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, alloc_sz);
-                if (fmrc == 0) {
-                    mm_still_mapped = false;
-                } else {
-                    q_rc = fmrc;
-                }
-            }
-            if (!va_still_mapped && !mm_still_mapped) {
-                rpcmem_free(p);
-                eng_arbiter_release_llm(eng, (uint64_t)alloc_sz);
-            } else {
-                const uint64_t q_va = va_still_mapped ? (uint64_t)dva_raw : 0ULL;
-                eng->t2_chunks[chunk_idx].host_ptr   = (uint8_t *)p;
-                eng->t2_chunks[chunk_idx].dsp_addr   = q_va;
-                eng->t2_chunks[chunk_idx].dmabuf_fd  = fd;
-                eng->t2_chunks[chunk_idx].region_id  = region_id;
-                eng->t2_chunks[chunk_idx].size_bytes = alloc_sz;
-                eng->t2_chunk_is_rpcmem[chunk_idx]   = true;
-                eng->t2_chunk_dsp_mapped[chunk_idx]  = mm_still_mapped;
-                eng->t2_chunk_va_mapped[chunk_idx]   = va_still_mapped;
-                eng->t2_chunk_quarantined[chunk_idx] = true;
-                eng_quarantine_record_dmabuf(eng, (uint64_t)alloc_sz, q_rc);
-                eng->hw.t2_ecache_bytes     += (uint64_t)alloc_sz;
-                eng->hw.ecache_bytes        += (uint64_t)alloc_sz;
-                eng->hw.dma_buf_t2_bytes    += (uint64_t)alloc_sz;
-                eng->hw.dma_buf_total_bytes += (uint64_t)alloc_sz;
-                eng->hw.rpcmem_total_bytes  += (uint64_t)alloc_sz;
-                eng->tot_alloc_bytes        += (uint64_t)alloc_sz;
-                if (mm_still_mapped && eng->va_ledger.initialized) {
-                    (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_EXPERT_CACHE,
-                                                  (uint64_t)alloc_sz, true, fd, q_va, NULL);
-                }
-                if (eng->ecache) {
-                    q4_ecache_quarantine_t2_chunk(eng->ecache, chunk_idx, fd, q_va, alloc_sz,
-                                                  q_rc, q4_va_is_ext40(q_va));
-                }
-                fprintf(stderr,
-                        "[q4-npu] WARN: regrow t2_chunk[%u] failed ext40 map & unmap (fd=%d va=0x%llx va_m=%d dsp_m=%d) — quarantined, skipping rpcmem_free\n",
-                        chunk_idx, fd, (unsigned long long)dva_raw,
-                        va_still_mapped ? 1 : 0, mm_still_mapped ? 1 : 0);
-            }
+            const int32_t q_rc = (dmrc != 0) ? dmrc : ((map_rpc != 0) ? map_rpc : -1);
+            (void)q4_slab_unwind_dsp_and_free(
+                &rg_ops, NULL, UINT32_MAX, false, false, false, 0u,
+                fd, p, dva_raw, (uint64_t)alloc_sz,
+                &va_still_mapped, &mm_still_mapped, q_rc, true);
             return -1;
+        }
+        /* #406 Site 3: verify q4_dsp_register_slab() BEFORE exposing dynamic T2 regrow chunk! */
+        if (eng->ring && region_id < eng->n_slabs && region_id < Q4_MAX_MEM_REGIONS) {
+            bool va_still_mapped = true;
+            bool mm_still_mapped = dsp_mapped;
+            int reg_rc = 0;
+            const uint32_t rflags = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_EXT_VA40;
+            const int reg_st = q4_slab_register_checked(
+                &rg_ops, eng->ring, region_id, Q4_RGN_EXPERT_CACHE, 0ULL,
+                fd, p, dva_raw, (uint64_t)alloc_sz, rflags,
+                false, eng->ring->n_regions, eng->ring->n_regions, false,
+                &va_still_mapped, &mm_still_mapped, &reg_rc);
+            if (reg_st != Q4_OK) {
+                fprintf(stderr,
+                        "[q4-npu] WARN: regrow t2_chunk[%u] q4_dsp_register_slab(rgn=%u, fd=%d, va=0x%llx) "
+                        "rejected rc=0x%x (SMMU quarantine/badparm)\n",
+                        chunk_idx, region_id, fd, (unsigned long long)dva_raw, (unsigned)reg_rc);
+                return reg_st;
+            }
         }
         dva       = dva_raw;
         va_mapped = true;
         if (eng->va_ledger.initialized) {
             (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_EXPERT_CACHE,
                                           (uint64_t)alloc_sz, true, fd, dva, NULL);
-        }
-        if (eng->ring && region_id < eng->n_slabs && region_id < Q4_MAX_MEM_REGIONS) {
-            q4_mem_region_t *mr = &eng->ring->regions[region_id];
-            memset(mr, 0, sizeof(*mr));
-            mr->host_vaddr = (uint64_t)(uintptr_t)p;
-            mr->dsp_vaddr  = dva;
-            mr->size_bytes = (uint64_t)alloc_sz;
-            mr->dmabuf_fd  = fd;
-            mr->region_id  = region_id;
-            mr->kind       = Q4_RGN_EXPERT_CACHE;
-            mr->flags      = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_EXT_VA40;
-            q4_arm64_dsb_osh();
-            (void)q4_dsp_register_slab(eng->dsp_h, region_id, dva, (uint64_t)alloc_sz, mr->flags);
         }
     }
 
@@ -13557,6 +13975,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     }
     eng->owner_epoch = atomic_fetch_add_explicit(&g_q4_engine_owner_epoch_seq, 1ULL, memory_order_acq_rel) + 1ULL;
     eng->cfg = local;
+    if (local.verbose) {
+        fprintf(stderr, "[q4-npu] %s\n", k_harmony_engine_build_mode);
+    }
     pthread_mutex_init(&eng->flashkv_mu, NULL);
     eng->flashkv_mu_init = true;
     atomic_init(&eng->flashkv_lazy_activations, 0ULL);
@@ -20736,12 +21157,8 @@ static int and_vis_submit_cmd(and_vis_npu_ctx_t *c, const q4_cmd_t *cmd,
     uint64 done = 0ULL, pcyc = 0ULL;
     int rpc_rc = q4_dsp_run_ring_loop(c->dsp_h, 0u, 1u, &done, &pcyc);
     q4_arm64_dsb_osh();
-    uint64_t cpl_h = __atomic_load_n(&r->cpl_head, __ATOMIC_ACQUIRE);
-    uint64_t cpl_t = __atomic_load_n(&r->cpl_tail, __ATOMIC_ACQUIRE);
-    if (cpl_h > cpl_t) {
-        q4_cpl_t got = r->cpls[(uint32_t)(cpl_t & Q4_IPC_RING_MASK)];
-        __atomic_store_n(&r->cpl_tail, cpl_t + 1ULL, __ATOMIC_RELEASE);
-        q4_arm64_dsb_osh();
+    q4_cpl_t got;
+    if (q4_ring_consume_correlated_cpl(r, rpc_rc, local_cmd.seq, local_cmd.opcode, &got)) {
         if (cpl) *cpl = got;
         return got.status;
     }
@@ -20835,18 +21252,30 @@ static void and_vis_unmap_cb(void *vctx) {
             c->io_dva      = 0ULL;
             c->io_borrowed = false;
         } else {
+            bool io_va_ok = true;
             if (c->io_va_mapped && h_ok && c->io_fd >= 0) {
                 io_va_rc = q4_dsp_unmap_fd_va(h, c->io_fd, &io_va_urc);
-                c->io_va_mapped = false;
+                io_va_ok = (io_va_rc == 0 && io_va_urc == 0);
+                if (io_va_ok) c->io_va_mapped = false;
             }
-            if (c->io_mapped && c->io_ptr && c->io_fd >= 0) {
+            bool io_mm_ok = true;
+            if (io_va_ok && c->io_mapped && c->io_ptr && c->io_fd >= 0) {
                 io_mun_rc = fastrpc_munmap(CDSP_DOMAIN_ID, c->io_fd, c->io_ptr, c->io_sz);
-                if (c->eng && c->eng->va_ledger.initialized) {
-                    (void)q4_va_ledger_record_unmap(&c->eng->va_ledger, c->io_fd, 0ULL);
+                io_mm_ok = (io_mun_rc == 0);
+                if (io_mm_ok) {
+                    if (c->eng && c->eng->va_ledger.initialized) {
+                        (void)q4_va_ledger_record_unmap(&c->eng->va_ledger, c->io_fd, 0ULL);
+                    }
+                    c->io_mapped = false;
                 }
-                c->io_mapped = false;
             }
-            if (c->io_ptr) { rpcmem_free(c->io_ptr); c->io_ptr = NULL; }
+            if (io_va_ok && io_mm_ok) {
+                if (c->io_ptr) { rpcmem_free(c->io_ptr); c->io_ptr = NULL; }
+            } else if (c->eng) {
+                const int32_t qerr = !io_va_ok ? (io_va_urc ? io_va_urc : io_va_rc) : io_mun_rc;
+                eng_quarantine_record_dmabuf(c->eng, (uint64_t)c->io_sz, qerr);
+                c->io_ptr = NULL;
+            }
             c->io_fd = -1; c->io_sz = 0u; c->io_dva = 0ULL;
         }
         unmap_io_ms = (double)(q4_now_ns() - tio0) * 1e-6;
@@ -20854,18 +21283,30 @@ static void and_vis_unmap_cb(void *vctx) {
 
     {
         const uint64_t tw0 = q4_now_ns();
+        bool w_va_ok = true;
         if (c->w_va_mapped && h_ok && c->w_fd >= 0) {
             w_va_rc = q4_dsp_unmap_fd_va(h, c->w_fd, &w_va_urc);
-            c->w_va_mapped = false;
+            w_va_ok = (w_va_rc == 0 && w_va_urc == 0);
+            if (w_va_ok) c->w_va_mapped = false;
         }
-        if (c->w_mapped && c->w_ptr && c->w_fd >= 0) {
+        bool w_mm_ok = true;
+        if (w_va_ok && c->w_mapped && c->w_ptr && c->w_fd >= 0) {
             w_mun_rc = fastrpc_munmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, c->w_sz);
-            if (c->eng && c->eng->va_ledger.initialized) {
-                (void)q4_va_ledger_record_unmap(&c->eng->va_ledger, c->w_fd, 0ULL);
+            w_mm_ok = (w_mun_rc == 0);
+            if (w_mm_ok) {
+                if (c->eng && c->eng->va_ledger.initialized) {
+                    (void)q4_va_ledger_record_unmap(&c->eng->va_ledger, c->w_fd, 0ULL);
+                }
+                c->w_mapped = false;
             }
-            c->w_mapped = false;
         }
-        if (c->w_ptr) { rpcmem_free(c->w_ptr); c->w_ptr = NULL; }
+        if (w_va_ok && w_mm_ok) {
+            if (c->w_ptr) { rpcmem_free(c->w_ptr); c->w_ptr = NULL; }
+        } else if (c->eng) {
+            const int32_t qerr = !w_va_ok ? (w_va_urc ? w_va_urc : w_va_rc) : w_mun_rc;
+            eng_quarantine_record_dmabuf(c->eng, (uint64_t)c->w_sz, qerr);
+            c->w_ptr = NULL;
+        }
         c->w_fd = -1; c->w_sz = 0u; c->w_dva = 0ULL;
         unmap_w_ms = (double)(q4_now_ns() - tw0) * 1e-6;
     }
@@ -21180,6 +21621,9 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
     memset(&rcmd, 0, sizeof(rcmd)); memset(&rcpl, 0, sizeof(rcpl));
     rcmd.opcode    = Q4_OP_REGISTER_MEM;
     rcmd.region_id = c->w_rgn;
+    /* Mark w_reg BEFORE submit so and_vis_unmap_cb ALWAYS clears r->regions[c->w_rgn]
+     * and unregisters on DSP if REGISTER_MEM or q4_dsp_register_slab fails (#406). */
+    c->w_reg = true;
     int reg_st = and_vis_submit_cmd(c, &rcmd, &rcpl, 5000u);
     if (reg_st != Q4_OK) return reg_st;
     if (c->w_dva == 0ULL && rcpl.out_val[0] != 0ULL) {
@@ -21188,8 +21632,22 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
         c->w_ext40     = (q4_va_is_ext40(c->w_dva) != 0u);
     }
     if (c->w_dva == 0ULL) return Q4_ERR_DMA_FAULT;
-    (void)q4_dsp_register_slab(h, c->w_rgn, c->w_dva, (uint64_t)c->w_sz, w_flags);
-    c->w_reg = true;
+    const uint32_t w_reg_flags = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_READONLY |
+                                 (c->w_ext40 ? Q4_RGN_FLAG_EXT_VA40 : 0u);
+    wmr->dsp_vaddr = c->w_dva;
+    wmr->flags     = w_reg_flags;
+    q4_arm64_dsb_osh();
+    const int w_reg_rc = q4_dsp_register_slab(h, c->w_rgn, (uint64)c->w_dva,
+                                              (uint64)c->w_sz, w_reg_flags);
+    if (w_reg_rc != 0) {
+        if (c->verbose) {
+            fprintf(stderr,
+                    "[q4-npu] vision_map: q4_dsp_register_slab(w_rgn=%u, va=0x%llx, sz=%zu) "
+                    "rejected rc=0x%x (SMMU quarantine/badparm)\n",
+                    c->w_rgn, (unsigned long long)c->w_dva, c->w_sz, (unsigned)w_reg_rc);
+        }
+        return Q4_ERR_DMA_FAULT;
+    }
     const uint64_t t_wmmap1 = q4_now_ns();
 
     /* 2. Transient 32-bit vis_io holding patches [N, K_patch] + out_emb [M, 2048] */
@@ -21250,10 +21708,22 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
         memset(&rcmd, 0, sizeof(rcmd)); memset(&rcpl, 0, sizeof(rcpl));
         rcmd.opcode    = Q4_OP_REGISTER_MEM;
         rcmd.region_id = c->io_rgn;
+        /* Mark io_reg BEFORE submit so and_vis_unmap_cb ALWAYS clears r->regions[c->io_rgn]
+         * and unregisters on DSP if REGISTER_MEM or q4_dsp_register_slab fails (#406). */
+        c->io_reg = true;
         reg_st = and_vis_submit_cmd(c, &rcmd, &rcpl, 5000u);
         if (reg_st != Q4_OK) return reg_st;
-        (void)q4_dsp_register_slab(h, c->io_rgn, c->io_dva, (uint64_t)c->io_sz, Q4_RGN_FLAG_VALID);
-        c->io_reg = true;
+        const int io_reg_rc = q4_dsp_register_slab(h, c->io_rgn, (uint64)c->io_dva,
+                                                   (uint64)c->io_sz, Q4_RGN_FLAG_VALID);
+        if (io_reg_rc != 0) {
+            if (c->verbose) {
+                fprintf(stderr,
+                        "[q4-npu] vision_map: q4_dsp_register_slab(io_rgn=%u, va=0x%llx, sz=%zu) "
+                        "rejected rc=0x%x (SMMU quarantine/badparm)\n",
+                        c->io_rgn, (unsigned long long)c->io_dva, c->io_sz, (unsigned)io_reg_rc);
+            }
+            return Q4_ERR_DMA_FAULT;
+        }
     }
     const uint64_t t_io1 = q4_now_ns();
 

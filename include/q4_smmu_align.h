@@ -52,21 +52,23 @@ static inline bool q4_smmu_va_is_1m_aligned(uint64_t dsp_va) {
 
 /* Compute SMMU-optimal DMA-BUF slab allocation size:
  *   - For raw_bytes >= 2 MiB and allow_2m_superpage == true: rounds up to
- *     2 MiB iff the padded size fits within max_budget_rem (0 = unbounded).
+ *     2 MiB iff the padded size fits within max_budget_rem (0 = unbounded)
+ *     and does not overflow uint64_t.
  *   - Otherwise rounds up to 4 KiB (fail-safe: never causes OOM/VA denial on
- *     tight budgets). Returns 0 only if raw_bytes == 0. */
+ *     tight budgets). Returns 0 on raw_bytes == 0 or uint64_t 4 KiB overflow. */
 static inline uint64_t q4_smmu_align_slab_size(uint64_t raw_bytes,
                                                uint64_t max_budget_rem,
                                                bool allow_2m_superpage) {
     if (raw_bytes == 0ULL) return 0ULL;
+    if (raw_bytes > UINT64_MAX - (Q4_SMMU_PAGE_4K - 1ULL)) return 0ULL;
     const uint64_t aligned_4k = q4_smmu_align_up_u64(raw_bytes, Q4_SMMU_PAGE_4K);
     if (!allow_2m_superpage || raw_bytes < Q4_SMMU_SUPERPAGE_2M) {
         return aligned_4k;
     }
-    const uint64_t aligned_2m = q4_smmu_align_up_u64(raw_bytes, Q4_SMMU_SUPERPAGE_2M);
-    if (aligned_2m < raw_bytes) {
-        return aligned_4k; /* overflow guard */
+    if (raw_bytes > UINT64_MAX - (Q4_SMMU_SUPERPAGE_2M - 1ULL)) {
+        return aligned_4k; /* 2 MiB rounding would overflow uint64_t; stay 4 KiB aligned */
     }
+    const uint64_t aligned_2m = q4_smmu_align_up_u64(raw_bytes, Q4_SMMU_SUPERPAGE_2M);
     if (max_budget_rem == 0ULL || aligned_2m <= max_budget_rem) {
         return aligned_2m;
     }
@@ -112,29 +114,35 @@ static inline uint64_t q4_smmu_plan_t1_order(q4_smmu_slab_plan_item_t *items,
                                              bool allow_2m_superpage) {
     if (!items || count == 0u) return 0ULL;
 
-    /* Pass 1: compute baseline 4 KiB minimum sum so we know exact headroom for 2 MiB padding */
+    /* Pass 1: compute baseline 4 KiB minimum sum (saturating to prevent uint64_t wrap) */
     uint64_t base_sum = 0ULL;
     for (size_t i = 0u; i < count; i++) {
         items[i].orig_index  = (uint32_t)i;
         items[i].alloc_bytes = q4_smmu_align_up_u64(items[i].raw_bytes, Q4_SMMU_PAGE_4K);
-        base_sum += items[i].alloc_bytes;
+        if (items[i].alloc_bytes > UINT64_MAX - base_sum) {
+            base_sum = UINT64_MAX;
+        } else {
+            base_sum += items[i].alloc_bytes;
+        }
     }
 
     uint64_t extra_budget = (t1_cap_bytes == 0ULL)
-                          ? UINT64_MAX
+                          ? (UINT64_MAX - base_sum)
                           : ((t1_cap_bytes > base_sum) ? (t1_cap_bytes - base_sum) : 0ULL);
 
     /* Pass 2: greedily promote >= 2 MiB slabs to exact 2 MiB alignment within extra_budget */
     uint64_t total_alloc = base_sum;
     for (size_t i = 0u; i < count; i++) {
-        if (allow_2m_superpage && items[i].raw_bytes >= Q4_SMMU_SUPERPAGE_2M) {
+        if (allow_2m_superpage &&
+            items[i].raw_bytes >= Q4_SMMU_SUPERPAGE_2M &&
+            items[i].raw_bytes <= UINT64_MAX - (Q4_SMMU_SUPERPAGE_2M - 1ULL)) {
             const uint64_t a2m = q4_smmu_align_up_u64(items[i].raw_bytes, Q4_SMMU_SUPERPAGE_2M);
-            if (a2m >= items[i].alloc_bytes) {
+            if (a2m > items[i].alloc_bytes) {
                 const uint64_t delta = a2m - items[i].alloc_bytes;
                 if (delta <= extra_budget) {
                     items[i].alloc_bytes = a2m;
                     total_alloc += delta;
-                    if (extra_budget != UINT64_MAX) extra_budget -= delta;
+                    extra_budget -= delta;
                 }
             }
         }
@@ -169,10 +177,14 @@ static inline size_t q4_gdn_state_staggered_head_stride(uint32_t head_dim,
                                                         uint32_t elem_bytes,
                                                         uint32_t extra_hvx_vecs) {
     if (head_dim == 0u || elem_bytes == 0u) return 0u;
-    const size_t raw = (size_t)head_dim * (size_t)head_dim * (size_t)elem_bytes;
-    const size_t aligned = (size_t)q4_smmu_align_up_u64((uint64_t)raw, Q4_HVX_VEC_BYTES);
-    const size_t stagger = (size_t)extra_hvx_vecs * (size_t)Q4_HVX_VEC_BYTES;
-    return aligned + stagger;
+    const uint64_t dim_sq = (uint64_t)head_dim * (uint64_t)head_dim;
+    if (dim_sq > (uint64_t)SIZE_MAX / (uint64_t)elem_bytes) return 0u;
+    const uint64_t raw = dim_sq * (uint64_t)elem_bytes;
+    if (raw > (uint64_t)SIZE_MAX - (uint64_t)(Q4_HVX_VEC_BYTES - 1u)) return 0u;
+    const uint64_t aligned = q4_smmu_align_up_u64(raw, (uint64_t)Q4_HVX_VEC_BYTES);
+    const uint64_t stagger = (uint64_t)extra_hvx_vecs * (uint64_t)Q4_HVX_VEC_BYTES;
+    if (stagger > (uint64_t)SIZE_MAX - aligned) return 0u;
+    return (size_t)(aligned + stagger);
 }
 
 #ifdef __cplusplus
