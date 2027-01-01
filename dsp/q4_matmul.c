@@ -23653,8 +23653,8 @@ int q4_lm_head_rerank_rows_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_f
 #endif
         q4_fitq2_quant_a8_blocks(x_rot, Kf, ftq2_b_a8,
                                  ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf, use_hvx_q);
-        if (n_cands <= Q4_DFLY2_MAX_SHORTLIST_M) {
-            q4_cand_t cands_loc[Q4_DFLY2_MAX_SHORTLIST_M];
+        if (n_cands <= 128u) {
+            q4_cand_t cands_loc[128u];
             for (uint32_t i = 0u; i < n_cands; ++i) {
                 cands_loc[i].id    = (cand_ids[i] < V) ? cand_ids[i] : 0u;
                 cands_loc[i].score = 0.0f;
@@ -23717,9 +23717,9 @@ int q4_lm_head_rerank_rows_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_f
 
     if (rr_t32) {
         q4_hvx_quant_q8_g64(x_rot, Kf, ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf);
-        if (n_cands >= 32u && n_cands <= Q4_DFLY2_MAX_SHORTLIST_M &&
+        if (n_cands >= 32u && n_cands <= 128u &&
             q4_session_n_workers(ctx->sess) > 1u) {
-            q4_cand_t cands_loc[Q4_DFLY2_MAX_SHORTLIST_M];
+            q4_cand_t cands_loc[128u];
             for (uint32_t i = 0u; i < n_cands; i++) {
                 cands_loc[i].id    = (cand_ids[i] < V) ? cand_ids[i] : 0u;
                 cands_loc[i].score = 0.0f;

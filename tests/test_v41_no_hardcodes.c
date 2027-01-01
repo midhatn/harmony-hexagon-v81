@@ -19,10 +19,7 @@
 #include "kv_spill.h"
 #include "q4_kv_streamer.h"
 #include "q4_flashadapter_kv.h"
-#include "q4_spec_wave_host.h"
-#include "dsp/q4_spec_wave.h"
 #include "src_img/q4_img_runtime.h"
-#include "src_reflex/q4_reflex.h"
 #include "src_audio/q4_audio_format.h"
 
 #include <dirent.h>
@@ -115,7 +112,6 @@ static void test_c2_production_fail_closed(void) {
     int32_t tok2[8] = {0};
     float   sel_probs[8] = {0.0f};
     float   p2[8] = {0.0f};
-    float   conf_probs[8] = {0.0f};
     bool    flag_out = true;
     q4_spec_tree_t tree;
     memset(&tree, 0, sizeof(tree));
@@ -129,8 +125,6 @@ static void test_c2_production_fail_closed(void) {
               "q4_engine_dflash2_draft_ex fails closed (-1) without DSP in production build");
         CHECK(q4_engine_dflash2_draft_dual_anchor(eng, tok, 43, 0u, 4u, NULL, sel_toks, sel_probs) < 0,
               "q4_engine_dflash2_draft_dual_anchor fails closed (-1) without DSP in production build");
-        CHECK(q4_engine_dfly2_draft(eng, tok, 0u, 4u, 256u, sel_toks, sel_probs, conf_probs, &flag_out) < 0,
-              "q4_engine_dfly2_draft fails closed (-1) without DSP in production build");
         CHECK(q4_engine_dflash2_draft_top2(eng, tok, 0u, 4u, sel_toks, tok2, sel_probs, p2, &flag_out) < 0,
               "q4_engine_dflash2_draft_top2 fails closed (-1) without DSP in production build");
         CHECK(q4_engine_dflash2_draft_astra(eng, tok, 0u, 4u, &tree, &flag_out) < 0,
@@ -162,58 +156,25 @@ static void test_c2_production_fail_closed(void) {
 static void test_h1_h2_h7_live_entropy_seeds(void) {
     printf("[test] 2. [H-1/H-2/H-7] Live OS entropy on seed==0 vs deterministic explicit seed...\n");
 
-    uint64_t img_s[16], rf_s[16], aud_s[16], wave_s[8];
+    uint64_t img_s[16], aud_s[16];
     for (size_t i = 0u; i < 16u; i++) {
         img_s[i] = q4_img_resolve_seed((i & 1u) ? -1LL : 0LL);
-        rf_s[i]  = q4_reflex_resolve_seed(0ULL);
         aud_s[i] = q4_aud_resolve_seed(0ULL);
     }
     CHECK(has_all_distinct_nonzero_u64(img_s, 16u), "q4_img_resolve_seed(<=0) yields 16 distinct non-zero seeds");
-    CHECK(has_all_distinct_nonzero_u64(rf_s, 16u),  "q4_reflex_resolve_seed(0) yields 16 distinct non-zero seeds");
     CHECK(has_all_distinct_nonzero_u64(aud_s, 16u), "q4_aud_resolve_seed(0) yields 16 distinct non-zero seeds");
 
     CHECK(q4_img_resolve_seed(42LL) == 42ULL && q4_img_resolve_seed(42LL) == 42ULL,
           "q4_img_resolve_seed(>0) is 100% deterministic");
-    CHECK(q4_reflex_resolve_seed(0xCAFEBABEULL) == 0xCAFEBABEULL,
-          "q4_reflex_resolve_seed(!=0) is 100% deterministic");
     CHECK(q4_aud_resolve_seed(1337ULL) == 1337ULL,
           "q4_aud_resolve_seed(!=0) is 100% deterministic");
-
-    q4_reflex_sample_cfg_t rscfg;
-    q4_reflex_sample_cfg_default(&rscfg);
-    CHECK(rscfg.seed == 0ULL, "q4_reflex_sample_cfg_default sets seed=0 (OS entropy default)");
-
-    q4_wave_sample_cfg_t wscfg;
-    q4_wave_sample_cfg_default(&wscfg, 248320u);
-    CHECK(wscfg.base_seed == 0ULL, "q4_wave_sample_cfg_default sets base_seed=0 (OS entropy default)");
-
-    q4_wave_host_ctx_t wctx;
-    CHECK(q4_wave_host_init(&wctx, 248320u, true, 1.0f) == Q4_WAVE_OK, "q4_wave_host_init succeeds");
-    q4_wave_shm_t *shm = (q4_wave_shm_t *)calloc(1u, sizeof(*shm));
-    CHECK(shm != NULL, "alloc q4_wave_shm_t");
-    if (shm) {
-        for (size_t i = 0u; i < 8u; i++) {
-            CHECK(q4_wave_host_prepare_wave(&wctx, shm, 100, (uint32_t)i, 4u, 32u, 0ULL) == Q4_WAVE_OK,
-                  "q4_wave_host_prepare_wave(seed=0) succeeds");
-            wave_s[i] = shm->sample_cfg.base_seed;
-        }
-        CHECK(has_all_distinct_nonzero_u64(wave_s, 8u),
-              "q4_wave_host_prepare_wave(seed=0) draws 8 distinct non-zero OS entropy seeds");
-
-        CHECK(q4_wave_host_prepare_wave(&wctx, shm, 100, 0u, 4u, 32u, 0x13579BDFULL) == Q4_WAVE_OK &&
-              shm->sample_cfg.base_seed == 0x13579BDFULL,
-              "q4_wave_host_prepare_wave(explicit non-zero seed) preserves deterministic seed");
-        free(shm);
-    }
 }
 
 /* =========================================================================
- * Helper: build minimal valid Ming-Image-0.2 .q4img container for empty-prompt test
+ * Helper: build minimal valid FLUX.2-klein-4B .q4img container for empty-prompt test
  * ========================================================================= */
-static int write_minimal_ming_dit(const char *path) {
-    /* q4_img_ming_dit_file_valid requires arch=MING_IMAGE_02, hidden=3840, in_ch=16,
-     * n_single_layers=1 -> min_tensors = 13 + 22 + 26 + 13 = 74. */
-    const uint32_t n_tensors = 74u;
+static int write_minimal_flux2_dit(const char *path) {
+    const uint32_t n_tensors = 4u;
     const size_t   bytes_per_tensor = 64u;
     const uint64_t tbl_off  = 4096ULL;
     const uint64_t tbl_sz   = (uint64_t)n_tensors * (uint64_t)sizeof(q4_img_tensor_desc_t);
@@ -229,23 +190,24 @@ static int write_minimal_ming_dit(const char *path) {
     hdr.magic            = Q4_MAGIC_IMG;
     hdr.version          = Q4_IMG_FMT_VERSION;
     hdr.header_bytes     = (uint32_t)sizeof(q4_img_header_t);
-    hdr.arch_id          = (uint32_t)Q4_IMG_ARCH_MING_IMAGE_02;
+    hdr.arch_id          = (uint32_t)Q4_IMG_ARCH_FLUX2_KLEIN_4B;
     hdr.component_kind   = (uint32_t)Q4_IMG_COMP_DIT;
     hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK | Q4_IMG_FLAG_HDR_AUTH_SHA256;
-    hdr.hidden_size      = 3840u;
-    hdr.mlp_dim          = 10240u;
-    hdr.n_double_layers  = 0u;
-    hdr.n_single_layers  = 1u;
-    hdr.n_heads          = 30u;
-    hdr.n_kv_heads       = 30u;
+    hdr.hidden_size      = 3072u;
+    hdr.mlp_dim          = 9216u;
+    hdr.n_double_layers  = 5u;
+    hdr.n_single_layers  = 20u;
+    hdr.n_heads          = 24u;
+    hdr.n_kv_heads       = 24u;
     hdr.head_dim         = 128u;
-    hdr.in_channels      = 16u;
-    hdr.txt_dim          = 2048u;
-    hdr.n_rope_axes      = 3u;
+    hdr.in_channels      = 128u;
+    hdr.txt_dim          = 7680u;
+    hdr.n_rope_axes      = 4u;
     hdr.rope_axes_dims[0] = 32u;
-    hdr.rope_axes_dims[1] = 48u;
-    hdr.rope_axes_dims[2] = 48u;
-    hdr.rope_theta       = 256.0f;
+    hdr.rope_axes_dims[1] = 32u;
+    hdr.rope_axes_dims[2] = 32u;
+    hdr.rope_axes_dims[3] = 32u;
+    hdr.rope_theta       = 2000.0f;
     hdr.norm_eps         = 1e-6f;
     hdr.default_steps    = 4u;
     hdr.default_cfg      = 1.0f;
@@ -254,7 +216,7 @@ static int write_minimal_ming_dit(const char *path) {
     hdr.tensor_count     = n_tensors;
     hdr.data_off         = data_off;
     hdr.total_file_bytes = total_b;
-    snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "MIT");
+    snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "Apache-2.0");
     snprintf(hdr.quant_profile, sizeof(hdr.quant_profile), "unit-test-v41");
 
     q4_img_tensor_desc_t *descs = (q4_img_tensor_desc_t *)(img + tbl_off);
@@ -290,9 +252,9 @@ static void test_h1_empty_image_prompt_fails_closed(void) {
     CHECK(mkdtemp(tdir) != NULL, "mkdtemp for image prompt test");
 
     char dit_path[512], out_png[512];
-    snprintf(dit_path, sizeof(dit_path), "%s/ming_min.q4img", tdir);
+    snprintf(dit_path, sizeof(dit_path), "%s/flux2_min.q4img", tdir);
     snprintf(out_png,  sizeof(out_png),  "%s/out.png", tdir);
-    CHECK(write_minimal_ming_dit(dit_path) == 0, "write minimal valid Ming .q4img");
+    CHECK(write_minimal_flux2_dit(dit_path) == 0, "write minimal valid FLUX.2 .q4img");
 
     q4_img_open_cfg_t ocfg;
     q4_img_open_cfg_default(&ocfg);
@@ -304,7 +266,7 @@ static void test_h1_empty_image_prompt_fails_closed(void) {
     q4_img_engine_t *eng = NULL;
     char err[256] = {0};
     int orc = q4_img_engine_open(&ocfg, &eng, err, sizeof(err));
-    CHECK(orc == Q4_IMG_OK && eng != NULL, "q4_img_engine_open succeeds on minimal Ming .q4img");
+    CHECK(orc == Q4_IMG_OK && eng != NULL, "q4_img_engine_open succeeds on minimal FLUX.2 .q4img");
 
     if (eng) {
         q4_img_gen_req_t req;
@@ -646,29 +608,6 @@ static void test_h5_h7_header_driven_metadata(void) {
               "q4_vis_mrope_phase_ex computes exact custom theta/section phases distinct from default");
     }
 
-    /* 6c: Analytical unique-expert occupancy & hardware-configured DSpark cost model */
-    {
-        float u1 = q4_wave_unique_experts_analytical(1u, 128u, 4u);
-        float u2 = q4_wave_unique_experts_analytical(2u, 128u, 4u);
-        float exp_u2 = 128.0f * (1.0f - (1.0f - 4.0f / 128.0f) * (1.0f - 4.0f / 128.0f));
-        CHECK(fabsf(u1 - 4.0f) < 1e-4f && fabsf(u2 - exp_u2) < 1e-3f,
-              "q4_wave_unique_experts_analytical matches exact coupon-collector formula");
-
-        q4_wave_dspark_cfg_t cfg_def, cfg_fast;
-        q4_wave_dspark_cfg_default(&cfg_def, true);
-        q4_wave_dspark_cfg_default(&cfg_fast, true);
-        cfg_fast.n_layers    = 24u;
-        cfg_fast.expert_kib  = 256u;
-        cfg_fast.ddr_bw_gbps = 96.0f;
-
-        const float confs[8] = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
-        q4_wave_k_plan_t plan_def, plan_fast;
-        CHECK(q4_wave_schedule_k(&cfg_def, confs, 8u, 0u, &plan_def) == Q4_WAVE_OK &&
-              q4_wave_schedule_k(&cfg_fast, confs, 8u, 0u, &plan_fast) == Q4_WAVE_OK,
-              "q4_wave_schedule_k succeeds for default and custom geometry");
-        CHECK(plan_fast.est_step_ms < plan_def.est_step_ms,
-              "q4_wave_schedule_k reflects custom n_layers/expert_kib/ddr_bw_gbps (lower est_step_ms)");
-    }
 }
 
 int main(void) {

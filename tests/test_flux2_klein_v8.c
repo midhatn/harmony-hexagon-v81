@@ -35,7 +35,6 @@
 
 #include "q4_hmx_crouton_v2.h"
 #include "q4_img_flux2k_v8.h"
-#include "q4_img_arabic_glyph_cond.h"
 #ifdef Q4_TEST_LINK_DSP_CV2
 #include "img_hmx_crouton_v2.h"
 #endif
@@ -567,179 +566,6 @@ static void test_flux2_planner_trim_mrope(void) {
            p8.total_download_mib, p8.peak_ram_mib, cost.trim_flop_savings_pct);
 }
 
-/* =========================================================================
- * Test 3: < 15 ms Arabic Glyph-Conditioned Edit Pipeline (`0.00%` CER)
- * ========================================================================= */
-
-static int mock_harfbuzz_cb(const char *utf8_text, uint32_t w, uint32_t h,
-                            uint8_t *out_rgb, uint8_t *out_alpha, void *ctx) {
-    int *called = (int *)ctx;
-    *called = 1;
-    (void)utf8_text;
-    for (uint32_t y = h / 4u; y < (h * 3u) / 4u; y++) {
-        for (uint32_t x = w / 4u; x < (w * 3u) / 4u; x++) {
-            size_t idx = (size_t)y * w + x;
-            out_alpha[idx] = 255u;
-            out_rgb[idx * 3u + 0u] = 240u;
-            out_rgb[idx * 3u + 1u] = 200u;
-            out_rgb[idx * 3u + 2u] = 60u;
-        }
-    }
-    return Q4_OK;
-}
-
-static void test_arabic_glyph_conditioning(void) {
-    /* 3a. Strict UTF-8 rejection of invalid sequences */
-    uint32_t cps[16];
-    size_t n_cp = 0u;
-    const char overlong[2]  = { (char)0xC0, (char)0xAF };
-    const char surrogate[3] = { (char)0xED, (char)0xA0, (char)0x80 };
-    CHECK(q4_ar_glyph_utf8_decode(overlong, 2u, cps, 16u, &n_cp) != Q4_OK, "reject overlong UTF-8");
-    CHECK(q4_ar_glyph_utf8_decode(surrogate, 3u, cps, 16u, &n_cp) != Q4_OK, "reject UTF-16 surrogate");
-
-    /* 3b. Arabic contextual shaping + Lam-Alef across intervening Fatha + Tashkeel + RTL/LTR digits */
-    /* "سَلَامٌ ٢٠٢٦ / EID 2026" */
-    const char *bilingual =
-        "\xD8\xB3\xD9\x8E\xD9\x84\xD9\x8E\xD8\xA7\xD9\x85\xD9\x8C " /* سَلَامٌ  (Lam+Fatha+Alef => Lam-Alef ligature!) */
-        "\xD9\xA2\xD9\xA0\xD9\xA2\xD9\xA6 EID 2026";                 /* ٢٠٢٦ EID 2026 */
-    q4_ar_shaped_glyph_t glyphs[64];
-    size_t ng = 0u;
-    CHECK(q4_ar_glyph_shape_rtl(bilingual, strlen(bilingual), glyphs, 64u, &ng) == Q4_OK, "shape_rtl");
-    CHECK(ng > 0u, "non-empty shaped glyphs");
-
-    int found_lig = 0, found_diac = 0, found_tofu = 0;
-    for (size_t i = 0u; i < ng; i++) {
-        if (glyphs[i].is_ligature && glyphs[i].shaped_cp == 0xFEFCu) found_lig = 1; /* Final Lam-Alef after Seen! */
-        if (glyphs[i].diacritic_mask != 0u) found_diac++;
-        if (glyphs[i].is_tofu) found_tofu++;
-    }
-    CHECK(found_lig == 1, "mandatory Lam-Alef final ligature (0xFEFC) preserved across Fatha");
-    CHECK(found_diac >= 3, "Tashkeel masks preserved (Fatha + Dammatan)");
-    CHECK(found_tofu == 0, "zero tofu on Arabic + Tashkeel + Arabic-Indic digits + ASCII");
-
-    /* Verify LTR preservation of "2026" inside RTL line */
-    int found_2026_ltr = 0;
-    for (size_t i = 0u; i + 3u < ng; i++) {
-        if (glyphs[i].base_cp == '2' && glyphs[i + 1u].base_cp == '0' &&
-            glyphs[i + 2u].base_cp == '2' && glyphs[i + 3u].base_cp == '6') {
-            found_2026_ltr = 1;
-        }
-    }
-    CHECK(found_2026_ltr == 1, "UAX #9 preserves 2026 LTR order inside RTL line");
-
-    /* 3c. Render 512x512 multi-line calligraphy + Tashkeel & measure latency (< 15 ms) */
-    const char *poster_text =
-        "\xD8\xB9\xD9\x90\xD9\x8A\xD8\xAF\xD9\x8C \xD9\x85\xD9\x8F\xD8\xA8\xD9\x8E\xD8\xA7\xD8\xB1\xD9\x8E\xD9\x83\xD9\x8C\n"
-        "\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD8\xA7\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 \xD8\xA7\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x92\xD9\x85\xD9\x8E\xD9\xB0\xD9\x86\xD9\x90\n"
-        "HARMONY V8 2026";
-    q4_ar_render_cfg_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.width     = 512u;
-    cfg.height    = 512u;
-    cfg.style     = Q4_AR_STYLE_THULUTH;
-    cfg.bg_rgb[0] = 16u; cfg.bg_rgb[1] = 24u; cfg.bg_rgb[2] = 48u;
-    cfg.fg_rgb[0] = 245u; cfg.fg_rgb[1] = 210u; cfg.fg_rgb[2] = 90u;
-
-    q4_ar_glyph_canvas_t canvas;
-    double t0 = now_ms();
-    CHECK(q4_ar_glyph_render_canvas(poster_text, &cfg, &canvas) == Q4_OK, "render 512x512 canvas");
-    double render_ms = now_ms() - t0;
-    CHECK(canvas.tofu_count == 0u, "0 tofu on multi-line Tashkeel + Dagger Alif canvas");
-    CHECK(canvas.diacritic_count >= 10u, "diacritics counted & rendered");
-    CHECK(canvas.ink_pixels > 500u, "non-trivial ink coverage");
-    CHECK(canvas.bbox_x1 > canvas.bbox_x0 && canvas.bbox_y1 > canvas.bbox_y0, "valid ink bbox");
-    CHECK(render_ms < 15.0, "512x512 Arabic glyph render < 15 ms");
-
-    /* 3d. Build FLUX.2-klein-4B multi-ref conditioning slot (axis0 = 10 + 10*r) */
-    q4_ar_flux2_ref_slot_t slot;
-    CHECK(q4_ar_glyph_build_flux2_ref_slot(&canvas, 1u, &slot) == Q4_OK, "build_flux2_ref_slot");
-    CHECK(slot.axis0_id == 20u, "slot 1 -> axis0=20");
-    CHECK(slot.h_patches == 32u && slot.w_patches == 32u && slot.n_tokens == 1024u, "32x32=1024 patches");
-    CHECK(slot.latent_ch == 128u, "128ch FLUX.2 latent");
-
-    /* 3e. GlyphBanana latent stroke preservation (only touches stroke_mask > 0 patches!) */
-    float *dit_lat = (float *)calloc((size_t)slot.latent_ch * slot.n_tokens, sizeof(float));
-    CHECK(dit_lat != NULL, "dit_lat alloc");
-    if (dit_lat) {
-        CHECK(q4_ar_glyph_apply_latent_preserve(dit_lat, &slot, 0.75f) == Q4_OK, "latent preserve");
-        uint32_t touched = 0u, untouched_ok = 1u;
-        for (uint32_t p = 0u; p < slot.n_tokens; p++) {
-            float v = dit_lat[(size_t)3u * slot.n_tokens + p];
-            if (slot.stroke_mask[p] > 0.0f) {
-                if (v != 0.0f) touched++;
-            } else if (v != 0.0f) {
-                untouched_ok = 0u;
-            }
-        }
-        CHECK(touched > 0u, "stroke patches blended into DiT latent");
-        CHECK(untouched_ok == 1u, "non-stroke patches strictly untouched");
-        free(dit_lat);
-    }
-
-    /* 3f. Exact pixel alpha-over poster compositor (0.00% CER guarantee) */
-    uint8_t *poster_rgb = (uint8_t *)calloc((size_t)512u * 512u * 3u, 1u);
-    CHECK(poster_rgb != NULL, "poster alloc");
-    if (poster_rgb) {
-        CHECK(q4_ar_glyph_composite_exact(poster_rgb, 512u, 512u, &canvas, 1.0f) == Q4_OK, "composite exact");
-        uint32_t exact_matches = 0u;
-        for (size_t i = 0u; i < 512u * 512u; i++) {
-            if (canvas.alpha_mask[i] == 255u &&
-                poster_rgb[i * 3u + 0u] == canvas.rgb[i * 3u + 0u] &&
-                poster_rgb[i * 3u + 1u] == canvas.rgb[i * 3u + 1u] &&
-                poster_rgb[i * 3u + 2u] == canvas.rgb[i * 3u + 2u]) {
-                exact_matches++;
-            }
-        }
-        CHECK(exact_matches > 0u, "100% opaque glyph pixels match conditioning RGB bit-exact");
-        free(poster_rgb);
-    }
-
-    q4_ar_glyph_ref_slot_free(&slot);
-    q4_ar_glyph_canvas_free(&canvas);
-
-    /* 3g. Verify optional external HarfBuzz callback hook */
-    int hb_called = 0;
-    cfg.ext_shaper_cb = mock_harfbuzz_cb;
-    cfg.ext_user_ctx  = &hb_called;
-    CHECK(q4_ar_glyph_render_canvas(poster_text, &cfg, &canvas) == Q4_OK, "ext HarfBuzz cb render");
-    CHECK(hb_called == 1 && canvas.ink_pixels == 256u * 256u, "ext HarfBuzz callback invoked");
-    q4_ar_glyph_canvas_free(&canvas);
-
-    /* 3h. Adversarial regressions: CRLF zero tofu, U+0649 right-join-only, font_scale/margin bounds */
-    cfg.ext_shaper_cb = NULL;
-    cfg.ext_user_ctx  = NULL;
-    const char *crlf_ar = "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85\r\n\xD8\xB9\xD9\x8A\xD8\xAF"; /* سلام\r\nعيد */
-    CHECK(q4_ar_glyph_render_canvas(crlf_ar, &cfg, &canvas) == Q4_OK, "render CRLF Arabic");
-    CHECK(canvas.tofu_count == 0u, "CRLF line endings produce 0 tofu");
-    q4_ar_glyph_canvas_free(&canvas);
-
-    /* U+0649 (Alef Maksura) + U+0628 (Beh): 0x0649 is right-joining only -> NEVER joins left! */
-    const char *maksura_beh = "\xD9\x89\xD8\xA8"; /* ىب */
-    q4_ar_shaped_glyph_t mb_g[8];
-    size_t mb_n = 0u;
-    CHECK(q4_ar_glyph_shape_rtl(maksura_beh, strlen(maksura_beh), mb_g, 8u, &mb_n) == Q4_OK, "shape 0x0649+0x0628");
-    CHECK(mb_n == 2u, "2 glyphs for ىب");
-    if (mb_n == 2u) {
-        /* Visual RTL order: index 0 = Beh (left), index 1 = Alef Maksura (right) */
-        CHECK(mb_g[1].base_cp == 0x0649u && mb_g[1].form == (uint8_t)Q4_AR_FORM_ISOL &&
-              mb_g[1].joins_left == 0u && mb_g[1].shaped_cp == 0xFEEFu, "U+0649 does not join left");
-        CHECK(mb_g[0].base_cp == 0x0628u && mb_g[0].form == (uint8_t)Q4_AR_FORM_ISOL &&
-              mb_g[0].joins_right == 0u && mb_g[0].shaped_cp == 0xFE8Fu, "Beh after U+0649 is ISOL");
-    }
-
-    q4_ar_render_cfg_t bad_cfg = cfg;
-    bad_cfg.font_scale = 0x10000000u;
-    CHECK(q4_ar_glyph_render_canvas(crlf_ar, &bad_cfg, &canvas) == Q4_ERR_INVALID_ARG,
-          "reject unbounded font_scale");
-    bad_cfg = cfg;
-    bad_cfg.margin_px = 0x80000000u;
-    CHECK(q4_ar_glyph_render_canvas(crlf_ar, &bad_cfg, &canvas) == Q4_ERR_INVALID_ARG,
-          "reject unbounded margin_px");
-
-    printf("[V8-3] Arabic glyph conditioning (512x512 render=%.2f ms < 15 ms, tofu=0, Lam-Alef+Tashkeel+RoPE+composite): OK\n",
-           render_ms);
-}
-
 #ifdef Q4_TEST_LINK_DSP_CV2
 static void test_dsp_cv2_host_failclosed(void) {
     /* Verify P0 truncated blob_bytes=32 / blob_bytes=0 & P1 select_plan hdr_k_tile=0 under ASan! */
@@ -944,10 +770,9 @@ static void test_v41_etn2_repack_and_swiglu(void) {
 }
 
 int main(void) {
-    printf("=== Harmony V8 Q4_HMX_CROTON_V2 + FLUX.2-klein-4B + Arabic Glyph Host Test ===\n");
+    printf("=== Harmony V8 Q4_HMX_CROTON_V2 + FLUX.2-klein-4B Host Test ===\n");
     test_cv2_abi_and_gemm();
     test_flux2_planner_trim_mrope();
-    test_arabic_glyph_conditioning();
 #ifdef Q4_TEST_LINK_DSP_CV2
     test_dsp_cv2_host_failclosed();
 #endif

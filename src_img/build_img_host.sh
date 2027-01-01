@@ -38,8 +38,6 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_img_overlap_stream.c"
     "${SCRIPT_DIR}/q4_img_inpaint_snapback.c"
     "${SCRIPT_DIR}/q4_img_te_prefix_cache.c"
-    "${SCRIPT_DIR}/q4_img_dit_ming.c"
-    "${SCRIPT_DIR}/q4_img_te_ming.c"
     "${SCRIPT_DIR}/q4_img_flux2k_v8.c"
     "${SCRIPT_DIR}/q4_img_dit_flux2.c"
     "${SCRIPT_DIR}/q4_img_te_qwen3.c"
@@ -108,14 +106,8 @@ case "${MODE}" in
             STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
             RPC_INC+=("-I${ROOT_DIR}/dsp_img/build")
             STUB_DEF=(-DQ4_IMG_HAVE_DSP_STUB)
-            if grep -q "q4_img_dsp_moe_chunk" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
-                STUB_DEF+=(-DQ4_IMG_HAVE_DSP_MOE_CHUNK)
-            fi
             if grep -q "q4_img_dsp_yield_vtcm" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
                 STUB_DEF+=(-DQ4_IMG_HAVE_DSP_PREEMPT)
-            fi
-            if grep -q "q4_img_dsp_ocr_reader_run" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
-                STUB_DEF+=(-DQ4_IMG_HAVE_DSP_OCR_READER)
             fi
         fi
         # Dynamic dlopen("libcdsprpc.so") so q4-img ALSO has 0 vendor DT_NEEDED!
@@ -162,14 +154,8 @@ case "${MODE}" in
             STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
             RPC_INC+=("-I${ROOT_DIR}/dsp_img/build")
             STUB_DEF=(-DQ4_IMG_HAVE_DSP_STUB)
-            if grep -q "q4_img_dsp_moe_chunk" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
-                STUB_DEF+=(-DQ4_IMG_HAVE_DSP_MOE_CHUNK)
-            fi
             if grep -q "q4_img_dsp_yield_vtcm" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
                 STUB_DEF+=(-DQ4_IMG_HAVE_DSP_PREEMPT)
-            fi
-            if grep -q "q4_img_dsp_ocr_reader_run" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
-                STUB_DEF+=(-DQ4_IMG_HAVE_DSP_OCR_READER)
             fi
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_image_jni.map"

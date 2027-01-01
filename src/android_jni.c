@@ -50,7 +50,6 @@ typedef struct harmony_owned_cfg {
     char *engram_path;
     char *tokenizer_path;
     char *dflash2_path;
-    char *dfly2_path;
     char *vision_path;
     char *profile_path;
     char *kv_spill_path;
@@ -72,7 +71,6 @@ static void harmony_owned_cfg_free(harmony_owned_cfg_t *c) {
     free(c->engram_path);
     free(c->tokenizer_path);
     free(c->dflash2_path);
-    free(c->dfly2_path);
     free(c->vision_path);
     free(c->profile_path);
     free(c->kv_spill_path);
@@ -511,21 +509,6 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
                  (w2_en && w2_en[0]) ? w2_en : "unset");
         }
     }
-    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter via Q4_DFLY2_PATH or sibling discovery (JNI_COUNT=11 frozen!) */
-    bool dfly2_auto_discovered = false;
-    {
-        char dy_path_buf[1024];
-        const char *dy_env = getenv("Q4_DFLY2_PATH");
-        const char *dy_en  = getenv("Q4_DFLY2");
-        if (q4_resolve_sibling_dfly2_path(ocfg.model_path, dy_env, dy_en,
-                                          dy_path_buf, sizeof(dy_path_buf))) {
-            ocfg.dfly2_path       = strdup(dy_path_buf);
-            dfly2_auto_discovered = !(dy_env && dy_env[0]);
-            LOGI("EG-B5 Q4DY DFly2 enabled (%s): %s",
-                 dfly2_auto_discovered ? "sibling" : "env",
-                 ocfg.dfly2_path ? ocfg.dfly2_path : "(oom)");
-        }
-    }
     /* v4.0.0: Optional FR-Spec .q4vp vocab permutation & Q4WS v1 Engram warm-seed (0 JNI ABI breaks!) */
     {
         const char *fs_env = getenv("HARMONY_FRSPEC_VOCAB");
@@ -565,7 +548,6 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.engram_path       = ocfg.engram_path;
     ecfg.tokenizer_path    = ocfg.tokenizer_path;
     ecfg.dflash2_path      = ocfg.dflash2_path;
-    ecfg.dfly2_path        = ocfg.dfly2_path;
     ecfg.vision_path       = ocfg.vision_path;
     ecfg.expert_profile_in = ocfg.profile_path;
     ecfg.max_context       = q4_clamp_max_context((int32_t)maxContext);
@@ -704,7 +686,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.flashkv_hkv_stagger             = v42_cfg.hkv_stagger;
     ecfg.flashkv_hkv_stagger_explicit    = true;
 
-    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, dfly2=%s, frspec=%s, engram_lru=%u MiB, warmseed=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefetch_d05=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%, hkv_r=%u(stagger=%d,tau=%.2f,ri16=%d), kv_aead=%d, strict_fp=%d)",
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, frspec=%s, engram_lru=%u MiB, warmseed=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefetch_d05=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%, hkv_r=%u(stagger=%d,tau=%.2f,ri16=%d), kv_aead=%d, strict_fp=%d)",
          ecfg.max_context, ecfg.kv_resident_toks,
          ecfg.kv_spill_file ? "lazy" : "off",
          ecfg.prefix_cache_dir ? "on(8)" : "off",
@@ -712,7 +694,6 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
          ecfg.state_cache_max_mb,
          ecfg.dense_overlay_path ? "on" : "off",
          ecfg.lm_head_w2_path ? "on" : "off",
-         ecfg.dfly2_path ? "on" : "off",
          ecfg.frspec_vocab_path ? "on" : "off",
          (unsigned)ecfg.engram_cache_mb,
          ocfg.engram_warmseed_path ? "on" : "off",
@@ -740,13 +721,6 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         ocfg.lm_head_w2_path       = NULL;
         ecfg.lm_head_w2_path       = NULL;
         lm_head_w2_auto_discovered = false;
-        eng = open_engine_drop_bad_frspec(&ecfg, &ocfg.frspec_vocab_path, "nativeStartServer");
-    }
-    if (!eng && ecfg.dfly2_path && dfly2_auto_discovered) {
-        LOGW("EG-B5: auto-discovered Q4DY DFly2 refused (missing DSP cap or VA); retrying cleanly without DFly2");
-        free(ocfg.dfly2_path);
-        ocfg.dfly2_path   = NULL;
-        ecfg.dfly2_path   = NULL;
         eng = open_engine_drop_bad_frspec(&ecfg, &ocfg.frspec_vocab_path, "nativeStartServer");
     }
     if (!eng && ecfg.moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
@@ -794,10 +768,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     hcfg.host          = ocfg.bind_host ? ocfg.bind_host : "127.0.0.1";
     hcfg.port          = (port >= 0 && port <= 65535) ? (uint16_t)port : 8080u;
     hcfg.default_think = Q4_THINK_HIGH;
-    hcfg.default_spec  = (hw && hw->has_dflash2 && hw->has_dfly2) ? Q4_SPEC_AUTO
-                       : ((hw && hw->has_dflash2) ? Q4_SPEC_DFLASH2
-                       : ((hw && hw->has_dfly2) ? Q4_SPEC_DFLY2
-                       : ((hw && hw->has_mtp) ? Q4_SPEC_MTP : Q4_SPEC_OFF)));
+    hcfg.default_spec  = (hw && hw->has_dflash2) ? Q4_SPEC_DFLASH2
+                       : ((hw && hw->has_mtp) ? Q4_SPEC_MTP : Q4_SPEC_OFF);
     /* v2.0 M6 + #1701 GAP-A04: Auto-enable lossless K=8 Astra/Spine tree on 16 GB RAM-resident devices
      * (12 GB guarded unless HARMONY_DRAFT_TREE=1/true/on/auto; HARMONY_DRAFT_TREE=0/off opts out). */
     {

@@ -39,7 +39,6 @@ extern int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
 #include "q4_fastrpc_va_ledger.h"
 #include "agent_pool.h"
 #include "sam_spec.h"
-#include "q4_suffix_tree.h"
 #include "thermal_guard.h"
 #include "q4_kv_streamer.h"
 #include "q4_flashadapter_kv.h"
@@ -515,7 +514,6 @@ const char *q4_spec_to_str(q4_spec_mode_t m) {
         case Q4_SPEC_NGRAM:   return "ngram";
         case Q4_SPEC_SAM:     return "sam";
         case Q4_SPEC_DMTP:    return "dmtp";
-        case Q4_SPEC_DFLY2:   return "dfly2";
         case Q4_SPEC_AUTO:
         default:              return "auto";
     }
@@ -532,9 +530,6 @@ bool q4_spec_from_str(const char *s, q4_spec_mode_t *out) {
     }
     if (strcasecmp(s, "dmtp") == 0) {
         *out = Q4_SPEC_DMTP; return true;
-    }
-    if (strcasecmp(s, "dfly2") == 0 || strcasecmp(s, "q4dy") == 0) {
-        *out = Q4_SPEC_DFLY2; return true;
     }
     if (strcasecmp(s, "sam") == 0) {
         *out = Q4_SPEC_SAM; return true;
@@ -2055,9 +2050,6 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->prefix_coarse_stride_explicit = false;
     cfg->vk_qsa_tile = false;                    /* #1718 EG-B11: opt-in VK_QCOM_tile_memory_heap QSA */
     cfg->vk_qsa_tile_explicit = false;
-    cfg->dfly2_path = NULL;                      /* #1744 EG-B5: optional Q4DY DFly2 zero-KV QSA drafter */
-    cfg->dfly2_shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M; /* 64 (validated 100.00% AL retention) */
-    cfg->dfly2_shortlist_m_explicit = false;
     /* Harmony v4.1 Certified Long-Context KV (32K-1M): strictly +0 B lazy standby by default */
     cfg->flashkv_enable                   = false;
     cfg->flashkv_enable_explicit          = false;
@@ -3124,183 +3116,6 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
     if (rc != Q4_OK) return rc;
     return q4_ipc_ring_wait_completion_full(ring, ec, kv_mb_ctx, engram, seq, cmd->opcode,
                                             out_cpl, abort_flag, loop_exited, loop_rc, timeout_ms);
-}
-
-int q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
-                                     q4_expert_cache_t *ec,
-                                     q4_kv_paging_host_ctx_t *kv_mb_ctx,
-                                     q4_engram_ctx_t *engram,
-                                     q4_wave_host_ctx_t *wave_ctx,
-                                     q4_wave_shm_t *wave_shm,
-                                     q4_wave_ple_fetch_fn ple_fetch_fn,
-                                     void *ple_fetch_user,
-                                     q4_wave_tokens_cb_t on_tokens_cb,
-                                     void *on_tokens_user,
-                                     const q4_cmd_t *cmd,
-                                     q4_cpl_t *out_cpl,
-                                     _Atomic bool *abort_flag,
-                                     const _Atomic bool *loop_exited,
-                                     const _Atomic int *loop_rc,
-                                     uint64_t timeout_ms) {
-    if (!ring || !cmd) return Q4_ERR_INVALID_ARG;
-    if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
-        int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
-        return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
-    }
-    uint64_t head = __atomic_load_n(&ring->cmd_head, __ATOMIC_RELAXED);
-    uint64_t tail = __atomic_load_n(&ring->cmd_tail, __ATOMIC_ACQUIRE);
-    const uint64_t t0_ns = q4_now_ns();
-    const uint64_t limit_ns = (timeout_ms ? timeout_ms : 15000ULL) * 1000000ULL;
-
-    while ((head - tail) >= Q4_IPC_RING_CAP) {
-        if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
-            int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
-            return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
-        }
-        if ((abort_flag && atomic_load_explicit(abort_flag, memory_order_acquire)) || g_sig_stop) {
-            return Q4_ERR_TIMEOUT;
-        }
-        if (q4_now_ns() - t0_ns > limit_ns) return Q4_ERR_TIMEOUT;
-        sched_yield();
-        tail = __atomic_load_n(&ring->cmd_tail, __ATOMIC_ACQUIRE);
-    }
-
-    q4_cmd_t slot_cmd = *cmd;
-    slot_cmd.seq = head + 1ULL;
-    q4_ipc_write_cmd_slot(ring, head, &slot_cmd);
-    q4_arm64_dsb_osh();
-    __atomic_store_n(&ring->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
-    q4_arm64_dsb_osh();
-
-    bool preempt_sent = false;
-    uint32_t spins = 0u;
-    q4_wave_spsc_entry_t spsc_buf[64];
-
-    for (;;) {
-        bool did_work = false;
-
-        /* 1. Service DSP miss mailbox (MoE cold misses, 1M KV paging, rare embd fetch) */
-        if (ec || kv_mb_ctx || engram) {
-            uint64_t rseq = __atomic_load_n(&ring->miss_mb.dsp_req_seq, __ATOMIC_ACQUIRE);
-            uint64_t aseq = __atomic_load_n(&ring->miss_mb.host_ack_seq, __ATOMIC_RELAXED);
-            if (rseq != aseq) {
-                uint32_t rflags = __atomic_load_n(&ring->miss_mb.req_flags, __ATOMIC_ACQUIRE);
-                if (rflags & Q4_MB_FLAG_EMBD_FETCH) {
-                    (void)q4_mb_serve_embd_fetch(engram, &ring->miss_mb);
-                } else if (rflags & (Q4_MB_FLAG_KV_EVICT | Q4_MB_FLAG_KV_FETCH)) {
-                    (void)q4_kv_serve_mailbox(kv_mb_ctx, &ring->miss_mb);
-                } else if (ec) {
-                    (void)q4_ecache_serve_mailbox(ec, &ring->miss_mb);
-                } else {
-                    __atomic_fetch_add(&ring->miss_mb.host_err_count, 1u, __ATOMIC_RELAXED);
-                    ring->miss_mb.host_last_errno = ENODEV;
-                    q4_arm64_dsb_osh();
-                    __atomic_store_n(&ring->miss_mb.host_ack_seq, rseq, __ATOMIC_RELEASE);
-                    q4_arm64_dsb_osh();
-                }
-                did_work = true;
-                spins = 0u;
-            }
-        }
-
-        /* 2. Service Layer-1 [0,1)/[1,n_layers) PLE sync handshake (shm->ple_mb req_seq -> ack_seq) */
-        if (wave_ctx && wave_shm) {
-            int prc = q4_wave_host_service_ple_mailbox(wave_ctx, wave_shm, ple_fetch_fn, ple_fetch_user);
-            if (prc > 0) {
-                q4_arm64_dsb_osh();
-                did_work = true;
-                spins = 0u;
-            }
-        }
-
-        /* 3. Drain lock-free SPSC token ring live so host streams tokens without stalling DSP */
-        if (wave_shm && on_tokens_cb) {
-            uint32_t got = q4_wave_host_poll_spsc(wave_shm, spsc_buf, 64u);
-            if (got > 0u) {
-                on_tokens_cb(on_tokens_user, spsc_buf, got);
-                did_work = true;
-                spins = 0u;
-            }
-        }
-
-        /* 4. Check for matching DSP completion */
-        uint64_t ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
-        uint64_t chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
-        if (chead > ctail) {
-            q4_cpl_t c;
-            q4_ipc_read_cpl_slot(&c, ring, ctail);
-            __atomic_store_n(&ring->cpl_tail, ctail + 1ULL, __ATOMIC_RELEASE);
-            q4_arm64_dsb_osh();
-            if (c.seq == slot_cmd.seq) {
-                if (wave_shm && on_tokens_cb) {
-                    for (;;) {
-                        uint32_t got = q4_wave_host_poll_spsc(wave_shm, spsc_buf, 64u);
-                        if (got == 0u) break;
-                        on_tokens_cb(on_tokens_user, spsc_buf, got);
-                    }
-                }
-                if (ec) q4_ecache_release_dma40_pins(ec);
-                if (out_cpl) *out_cpl = c;
-                return c.status;
-            }
-        }
-
-        if (ec && !did_work) {
-            if (q4_ecache_d05_poll(ec)) spins = 0u;
-        }
-
-        /* 5. Cooperative host preemption: signal wave_shm->ctrl.host_preempt on abort */
-        if ((abort_flag && atomic_load_explicit(abort_flag, memory_order_acquire)) || g_sig_stop) {
-            if (wave_shm && !preempt_sent) {
-                q4_wave_host_request_preempt(wave_shm);
-                q4_arm64_dsb_osh();
-                preempt_sent = true;
-            } else if (!wave_shm) {
-                __atomic_store_n(&ring->abort_miss_wait, 1u, __ATOMIC_RELEASE);
-                q4_arm64_dsb_osh();
-                return Q4_ERR_TIMEOUT;
-            }
-        }
-
-        if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
-            ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
-            chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
-            while (chead > ctail) {
-                q4_cpl_t c;
-                q4_ipc_read_cpl_slot(&c, ring, ctail);
-                ctail++;
-                __atomic_store_n(&ring->cpl_tail, ctail, __ATOMIC_RELEASE);
-                q4_arm64_dsb_osh();
-                if (c.seq == slot_cmd.seq) {
-                    if (ec) q4_ecache_release_dma40_pins(ec);
-                    if (out_cpl) *out_cpl = c;
-                    return c.status;
-                }
-            }
-            int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
-            return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
-        }
-        if (loop_rc) {
-            int lrc = atomic_load_explicit(loop_rc, memory_order_acquire);
-            if (lrc != 0) {
-                return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
-            }
-        }
-        if (__atomic_load_n(&ring->dsp_state, __ATOMIC_ACQUIRE) == Q4_DSP_FAULT) {
-            return Q4_ERR_INTERNAL;
-        }
-        if (q4_now_ns() - t0_ns > limit_ns) {
-            if (wave_shm) q4_wave_host_request_preempt(wave_shm);
-            __atomic_store_n(&ring->abort_miss_wait, 1u, __ATOMIC_RELEASE);
-            q4_arm64_dsb_osh();
-            return Q4_ERR_WATCHDOG;
-        }
-
-        if (++spins > 500u) {
-            struct timespec ts = { 0, 25000 }; /* 25 us gentle backoff */
-            nanosleep(&ts, NULL);
-        }
-    }
 }
 
 int q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
@@ -5775,162 +5590,6 @@ bool q4_resolve_sibling_lm_head_w2_path(const char *model_path,
         if (wr > 0 && (size_t)wr < out_cap &&
             access(out_buf, R_OK) == 0 &&
             fb_q4sc_manifest_ready(out_buf)) {
-            return true;
-        }
-    }
-    out_buf[0] = '\0';
-    return false;
-}
-
-static uint32_t dfly2_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
-    uint32_t c = ~crc;
-    for (size_t i = 0u; i < len; i++) {
-        c ^= (uint32_t)data[i];
-        for (uint32_t b = 0u; b < 8u; b++) {
-            uint32_t m = (uint32_t)(-(int32_t)(c & 1u));
-            c = (c >> 1) ^ (0xEDB88320u & m);
-        }
-    }
-    return ~c;
-}
-
-static uint32_t dfly2_header_crc32(const q4_dfly2_host_hdr_t *hdr) {
-    const uint8_t *raw = (const uint8_t *)hdr;
-    const uint8_t z4[4] = { 0u, 0u, 0u, 0u };
-    uint32_t c = dfly2_crc32_update(0u, raw, 24u);
-    c = dfly2_crc32_update(c, z4, 4u);
-    c = dfly2_crc32_update(c, raw + 28u, Q4DY_HEADER_BYTES - 28u);
-    return c;
-}
-
-int q4_dfly2_validate_header(const q4_dfly2_host_hdr_t *hdr, uint64_t file_bytes) {
-    if (!hdr || file_bytes < (uint64_t)Q4DY_HEADER_BYTES) return Q4_ERR_INVALID_ARG;
-    if (file_bytes > (512ULL * 1024ULL * 1024ULL)) return Q4_ERR_INVALID_ARG;
-    if (hdr->magic != Q4_MAGIC_DFLY2) return Q4_ERR_BAD_MAGIC;
-    if (hdr->version != Q4DY_FORMAT_VERSION ||
-        hdr->header_bytes != Q4DY_HEADER_BYTES ||
-        hdr->total_file_bytes < (uint64_t)Q4DY_HEADER_BYTES ||
-        hdr->total_file_bytes > file_bytes) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    if (hdr->variant_id != Q4_DFLY2_VARIANT_AKTOR_5L &&
-        hdr->variant_id != Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    if (hdr->n_layers == 0u || hdr->n_layers > Q4_DFLY2_MAX_LAYERS ||
-        hdr->hidden_size < 64u || hdr->hidden_size > Q4_HIDDEN_SIZE ||
-        (hdr->hidden_size & 63u) != 0u ||
-        hdr->intermediate_size == 0u || hdr->correction_inter_size == 0u ||
-        hdr->n_heads_q == 0u || hdr->n_heads_q > 16u ||
-        hdr->n_heads_kv == 0u || hdr->n_heads_kv > 4u ||
-        (hdr->n_heads_q % hdr->n_heads_kv) != 0u ||
-        hdr->head_dim < 16u || hdr->head_dim > 256u ||
-        hdr->rotary_dim < 2u || hdr->rotary_dim > 64u ||
-        (hdr->rotary_dim & 1u) != 0u || hdr->rotary_dim > hdr->head_dim ||
-        hdr->block_size != Q4_DFLY2_BLOCK_SIZE ||
-        hdr->n_draft_tokens == 0u || hdr->n_draft_tokens > Q4_DFLY2_MAX_DRAFT ||
-        hdr->n_qsa_kv_layers != hdr->n_layers ||
-        hdr->rope_theta <= 0.0 || !isfinite(hdr->rope_theta) ||
-        hdr->rms_norm_eps <= 0.0f || !isfinite(hdr->rms_norm_eps)) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    if (hdr->variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L && hdr->hc_count != 3u) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    if (hdr->variant_id == Q4_DFLY2_VARIANT_AKTOR_5L && hdr->hc_count != 1u) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    /* Strict non-FTZ ScaleAuditStats gate */
-    if (hdr->sa_nan != 0u || hdr->sa_inf != 0u ||
-        hdr->sa_overflow != 0u || hdr->sa_subnormal != 0u) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    /* Wrap-safe tensor directory bounds check */
-    if (hdr->tensor_dir_off < (uint64_t)Q4DY_HEADER_BYTES ||
-        hdr->tensor_dir_off > hdr->total_file_bytes ||
-        hdr->tensor_count == 0ULL || hdr->tensor_count > 256ULL) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    const uint64_t dir_bytes = hdr->tensor_count * (uint64_t)sizeof(q4_tensor_desc_t);
-    if (dir_bytes > (hdr->total_file_bytes - hdr->tensor_dir_off)) {
-        return Q4_ERR_INVALID_ARG;
-    }
-    if ((hdr->flags & Q4DY_FLAG_HAS_CRC32) != 0u) {
-        if (dfly2_header_crc32(hdr) != hdr->header_crc32) {
-            return Q4_ERR_INVALID_ARG;
-        }
-    }
-    return Q4_OK;
-}
-
-uint32_t q4_parse_dfly2_shortlist_m(const char *s, uint32_t def_val) {
-    uint32_t fallback = (def_val >= Q4_DFLY2_MIN_SHORTLIST_M && def_val <= Q4_DFLY2_MAX_SHORTLIST_M)
-                      ? def_val : Q4_DFLY2_DEFAULT_SHORTLIST_M;
-    if (!s || !s[0] || s[0] == '-') return fallback;
-    char *endp = NULL;
-    unsigned long v = strtoul(s, &endp, 10);
-    if (!endp || *endp != '\0') return fallback;
-    if (v < (unsigned long)Q4_DFLY2_MIN_SHORTLIST_M) return Q4_DFLY2_MIN_SHORTLIST_M;
-    if (v > (unsigned long)Q4_DFLY2_MAX_SHORTLIST_M) return Q4_DFLY2_MAX_SHORTLIST_M;
-    return (uint32_t)v;
-}
-
-static bool dfly2_file_has_magic(const char *path) {
-    if (!path || !path[0]) return false;
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    uint32_t magic = 0u;
-    bool ok = (fread(&magic, sizeof(magic), 1u, f) == 1u) && (magic == Q4_MAGIC_DFLY2);
-    fclose(f);
-    return ok;
-}
-
-bool q4_resolve_sibling_dfly2_path(const char *model_path,
-                                   const char *env_path,
-                                   const char *env_enable,
-                                   char *out_buf,
-                                   size_t out_cap) {
-    if (!out_buf || out_cap == 0u) return false;
-    out_buf[0] = '\0';
-
-    if (env_enable && env_enable[0]) {
-        if (strcmp(env_enable, "0") == 0 ||
-            strcasecmp(env_enable, "off") == 0 ||
-            strcasecmp(env_enable, "false") == 0 ||
-            strcasecmp(env_enable, "no") == 0) {
-            return false;
-        }
-    }
-
-    if (env_path && env_path[0]) {
-        if (strcmp(env_path, "0") == 0 ||
-            strcasecmp(env_path, "off") == 0 ||
-            strcasecmp(env_path, "none") == 0 ||
-            strcasecmp(env_path, "false") == 0) {
-            return false;
-        }
-        if (access(env_path, R_OK) == 0) {
-            int wr = snprintf(out_buf, out_cap, "%s", env_path);
-            if (wr > 0 && (size_t)wr < out_cap) return true;
-        }
-        out_buf[0] = '\0';
-        return false;
-    }
-
-    if (!model_path || !model_path[0]) return false;
-    const char *slash = strrchr(model_path, '/');
-    if (!slash) return false;
-    const size_t dlen = (size_t)(slash - model_path);
-
-    /* Match Android ModelCatalog.kt resolveLongContextDfly2Drafter(): prefer Shisuiki v2 HC3-4L, fallback Aktor 5L */
-    static const char *const cands[2] = {
-        "dfly2_shisuiki_v2_hc3_w4.q4d",
-        "dfly2_aktor_qsa_5l_w4.q4d"
-    };
-    for (size_t i = 0u; i < 2u; i++) {
-        int wr = snprintf(out_buf, out_cap, "%.*s/%s", (int)dlen, model_path, cands[i]);
-        if (wr > 0 && (size_t)wr < out_cap &&
-            access(out_buf, R_OK) == 0 && dfly2_file_has_magic(out_buf)) {
             return true;
         }
     }
@@ -8444,20 +8103,6 @@ struct q4_engine {
     q4_dflash2_header_t df_hdr;
     q4_tensor_desc_t   *df_tensors;
 
-    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter (0 B when unset!) */
-    bool                has_dfly2_file;
-    bool                has_dfly2_mapped;
-    bool                dfly2_load_failed;
-    bool                mock_dfly2;
-    q4_dfly2_host_hdr_t dfly2_hdr;
-    uint64_t            dfly2_file_bytes;
-    uint8_t            *dfly2_host;
-    uint64_t            dfly2_dsp_va;
-    size_t              dfly2_alloc_bytes;
-    int32_t             dfly2_fd;
-    bool                dfly2_is_rpcmem;
-    bool                dfly2_dsp_mapped;
-    bool                dfly2_va_mapped;
 
     bool                has_mtp_file;
     q4_mtp_header_t     mtp_hdr;
@@ -8610,7 +8255,6 @@ struct q4_engine {
     uint8_t            *href_kv_buf;
     uint8_t            *href_ckpt_buf;
     uint8_t            *href_loop_slab;
-    uint8_t            *href_dfly2_blob;
     size_t              href_ckpt_bytes;
     float               href_r_mtp[8192];
     int                 href_rm_fd;
@@ -8727,20 +8371,7 @@ struct q4_engine {
     q4_frspec_vocab_t   frspec_vocab;
     q4_frspec_dyn_t     frspec_dyn;
 
-    /* v4.1 Track 5B Wave-2: Lazy 8 KiB Q4_OP_AUTONOMOUS_SPEC_WAVE SHM (+0 B when unused!)
-     * plus cross-layer MoE lookahead predictor & opt-in ACE GSP table */
-    q4_wave_shm_t      *wave_shm_host;
-    uint64_t            wave_shm_dsp_va;
-    size_t              wave_shm_bytes;
-    int32_t             wave_shm_fd;
-    bool                wave_shm_is_rpcmem;
-    bool                wave_shm_dsp_mapped;
-    bool                wave_shm_va_mapped;
-    bool                wave_shm_alloc_failed;
-    q4_wave_host_ctx_t  wave_host_ctx;
-    bool                wave_host_inited;
-    uint64_t            wave_ple_syncs;
-    int32_t             wave_last_ple_prev2[2];
+    /* Cross-layer MoE lookahead predictor & opt-in ACE GSP table */
     q4_moe_lookahead_t *moe_lookahead;
     q4_ace_ctx_t       *ace_ctx;
     /* v4.1 GAP-6: Live CECAR + PD-LRU + ACE Eq. 4 DSP/Host sync & telemetry */
@@ -8783,11 +8414,9 @@ struct q4_engine {
     bool                     has_tier0_proposer;
     /* v4.1: Non-owning live bindings for V8 Server Orchestrator / Spec-Turbo zero-FLOP cascade */
     _Atomic uintptr_t        v8_orch_ptr;
-    _Atomic uintptr_t        spec_turbo_ptr;
     /* #1689 D5: Session-persistent bounded 2-4 MiB cross-turn SAM (lazy-init) */
     q4_sam_session_t        *sam_session;
     /* v4.2: Clean-room zero-VRAM <= 1.5 MiB dual Local+Global SuffixDecoding trie (lazy-init) */
-    q4_suffix_tree_t        *suffix_tree;
 
     /* Wave-4E (#1452): Lazy DSP Multi-Slot Q4State Arenas + Uncached Preempt Ctrl (+0 B for B=1!) */
     struct {
@@ -9394,58 +9023,6 @@ static int load_dflash2_header(q4_engine_t *eng, const char *path) {
     return ok ? 0 : -1;
 }
 
-static int verify_dfly2_file_payload_crc32(const char *path, const q4_dfly2_host_hdr_t *hdr) {
-    if (!path || !hdr) return Q4_ERR_INVALID_ARG;
-    if ((hdr->flags & Q4DY_FLAG_HAS_CRC32) == 0u) return Q4_OK;
-    if (hdr->total_file_bytes < (uint64_t)Q4DY_HEADER_BYTES) return Q4_ERR_INVALID_ARG;
-    FILE *f = fopen(path, "rb");
-    if (!f) return Q4_ERR_INVALID_ARG;
-    if (fseeko(f, (off_t)Q4DY_HEADER_BYTES, SEEK_SET) != 0) {
-        fclose(f);
-        return Q4_ERR_INVALID_ARG;
-    }
-    uint8_t buf[65536];
-    uint64_t rem = hdr->total_file_bytes - (uint64_t)Q4DY_HEADER_BYTES;
-    uint32_t crc = 0u;
-    while (rem > 0ULL) {
-        size_t want = (rem > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)rem;
-        size_t got  = fread(buf, 1u, want, f);
-        if (got != want) {
-            fclose(f);
-            return Q4_ERR_INVALID_ARG;
-        }
-        crc = dfly2_crc32_update(crc, buf, got);
-        rem -= (uint64_t)got;
-    }
-    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
-    fclose(f);
-    return (crc == hdr->payload_crc32) ? Q4_OK : Q4_ERR_INVALID_ARG;
-}
-
-static int load_dfly2_header(q4_engine_t *eng, const char *path) {
-    if (!eng || !path || !path[0]) return Q4_ERR_INVALID_ARG;
-    FILE *f = fopen(path, "rb");
-    if (!f) return Q4_ERR_INVALID_ARG;
-    struct stat st;
-    if (fstat(fileno(f), &st) != 0 || st.st_size < (off_t)Q4DY_HEADER_BYTES) {
-        fclose(f);
-        return Q4_ERR_INVALID_ARG;
-    }
-    const uint64_t file_b = (uint64_t)st.st_size;
-    q4_dfly2_host_hdr_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    bool read_ok = (fread(&hdr, sizeof(hdr), 1u, f) == 1u);
-    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
-    fclose(f);
-    if (!read_ok) return Q4_ERR_INVALID_ARG;
-    int vrc = q4_dfly2_validate_header(&hdr, file_b);
-    if (vrc != Q4_OK) return vrc;
-    eng->dfly2_hdr        = hdr;
-    eng->dfly2_file_bytes = hdr.total_file_bytes;
-    eng->has_dfly2_file   = true;
-    return Q4_OK;
-}
-
 /* Compute exact blk.40 MTP DENSE span (excludes the 256 routed Q4_K experts = ~432 MiB!). */
 __attribute__((unused)) static bool compute_mtp_dense_span(const q4_engine_t *eng, uint64_t *out_off, uint64_t *out_bytes) {
     if (!eng || !eng->has_rm || !eng->rm_tensors || eng->rm_hdr.mtp_data_bytes == 0ULL) return false;
@@ -10005,31 +9582,10 @@ static int init_host_ref_session(q4_engine_t *eng) {
                      Q4_DSP_CAP_TREE_VERIFY_K8 |
                      Q4_DSP_CAP_ASTRA_TREE_K8 |
                      Q4_DSP_CAP_HC_FFN_PREFETCH |
-                     Q4_DSP_CAP_DFLY2 |
-                     Q4_DSP_CAP_SPEC_WAVE_MFD |
                      Q4_DSP_CAP_DF2_FRSPEC |
                      Q4_DSP_CAP_MOE_CECAR_ACE;
     if (q4_engine_two_pass_dense_pre != NULL && q4_engine_two_pass_dense_post != NULL) {
         eng->dsp_caps |= Q4_DSP_CAP_TWO_PASS_DENSE;
-    }
-    if (eng->has_dfly2_file && eng->cfg.dfly2_path && eng->dfly2_file_bytes >= Q4DY_HEADER_BYTES) {
-        eng->href_dfly2_blob = href_alloc_zero((size_t)eng->dfly2_file_bytes);
-        if (!eng->href_dfly2_blob ||
-            load_file_slice_clean(eng->cfg.dfly2_path, 0ULL,
-                                  eng->href_dfly2_blob, (size_t)eng->dfly2_file_bytes, -1) != 0 ||
-            q4_dfly2_load(&eng->href_ctx, eng->href_dfly2_blob,
-                          (size_t)eng->dfly2_file_bytes, Q4_DFLY2_LOAD_VERIFY_CRC) != Q4_OK) {
-            free(eng->href_dfly2_blob);
-            eng->href_dfly2_blob   = NULL;
-            eng->dfly2_load_failed = true;
-            return -1;
-        }
-        eng->has_dfly2_mapped     = true;
-        eng->hw.has_dfly2         = true;
-        eng->hw.dfly2_variant_id  = eng->href_ctx.dfly2.hdr.variant_id;
-        eng->hw.dfly2_n_layers    = eng->href_ctx.dfly2.hdr.n_layers;
-        eng->hw.dfly2_bytes       = eng->dfly2_file_bytes;
-        eng->hw.dfly2_shortlist_m = eng->cfg.dfly2_shortlist_m;
     }
     eng->hw.has_mtp      = eng->has_mtp_mapped;
     eng->hw.has_dflash2  = eng->has_df_mapped;
@@ -11047,79 +10603,6 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         }
         eng->hw.has_dflash2 = eng->has_df_mapped;
 
-        /* 2e2. Optional EG-B5 Q4DY DFly2 slab in 32-bit Tier-1 DSP VA (0 B when --dfly2 unset!) */
-        if (eng->has_dfly2_file && eng->cfg.dfly2_path) {
-            const size_t dy_alloc = (size_t)q4_align_up_u64(eng->dfly2_file_bytes, 4096ULL);
-            q4_va_deny_reason_t dy_deny = Q4_VA_ALLOW;
-            if (t1_used + (uint64_t)dy_alloc + (256ULL << 20) > t1_cap ||
-                (eng->va_ledger.initialized &&
-                 !q4_va_ledger_can_map(&eng->va_ledger, Q4_RGN_DFLASH2, (uint64_t)dy_alloc,
-                                       false, -1, &dy_deny))) {
-                if (eng->va_ledger.initialized && dy_deny != Q4_VA_ALLOW) {
-                    eng->va_ledger.map_refused_count++;
-                    eng->va_ledger.last_deny_reason = dy_deny;
-                }
-                if (eng->cfg.verbose) {
-                    fprintf(stderr, "[q4-npu] ERROR: insufficient Tier-1 DSP VA for Q4DY DFly2 (%.2f MiB, %s)\n",
-                            (double)dy_alloc / 1048576.0, q4_va_ledger_deny_str(dy_deny));
-                }
-                eng->dfly2_load_failed = true;
-                return -1;
-            }
-            void *dy_p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, dy_alloc);
-            if (!dy_p) {
-                eng->dfly2_load_failed = true;
-                return -1;
-            }
-            int dy_fd = rpcmem_to_fd(dy_p);
-            int32_t dymrc = -1;
-            uint64 dy_va = 0ULL, dy_pa = 0ULL;
-            int dy_fmrc = (dy_fd < 0) ? -1
-                                      : fastrpc_mmap(CDSP_DOMAIN_ID, dy_fd, dy_p, 0, dy_alloc, FASTRPC_MAP_FD);
-            if (dy_fmrc != 0) {
-                if (dy_fd >= 0 && eng->va_ledger.initialized) {
-                    q4_va_ledger_mark_poisoned(&eng->va_ledger, dy_fmrc);
-                }
-                rpcmem_free(dy_p);
-                eng->dfly2_load_failed = true;
-                return -1;
-            }
-            const bool dy_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, dy_fd, &dymrc, &dy_va, &dy_pa) == 0 && dymrc == 0);
-            if (!dy_va_mapped || dy_va == 0ULL || dy_va > 0xFFFFFFFFULL) {
-                if (dy_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, dy_fd, &urc); }
-                (void)fastrpc_munmap(CDSP_DOMAIN_ID, dy_fd, dy_p, dy_alloc);
-                rpcmem_free(dy_p);
-                eng->dfly2_load_failed = true;
-                return -1;
-            }
-            if (load_file_slice_clean(eng->cfg.dfly2_path, 0ULL,
-                                      (uint8_t *)dy_p, (size_t)eng->dfly2_file_bytes, -1) != 0) {
-                int32_t urc = 0;
-                (void)q4_dsp_unmap_fd_va(eng->dsp_h, dy_fd, &urc);
-                (void)fastrpc_munmap(CDSP_DOMAIN_ID, dy_fd, dy_p, dy_alloc);
-                rpcmem_free(dy_p);
-                eng->dfly2_load_failed = true;
-                return -1;
-            }
-            if (dy_alloc > (size_t)eng->dfly2_file_bytes) {
-                memset((uint8_t *)dy_p + eng->dfly2_file_bytes, 0,
-                       dy_alloc - (size_t)eng->dfly2_file_bytes);
-            }
-            dmabuf_sync_dir(dy_fd, true);
-            eng->dfly2_host        = (uint8_t *)dy_p;
-            eng->dfly2_dsp_va      = dy_va;
-            eng->dfly2_alloc_bytes = dy_alloc;
-            eng->dfly2_fd          = dy_fd;
-            eng->dfly2_is_rpcmem   = true;
-            eng->dfly2_dsp_mapped  = true;
-            eng->dfly2_va_mapped   = true;
-            if (eng->va_ledger.initialized) {
-                (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_DFLASH2, (uint64_t)dy_alloc,
-                                              false, dy_fd, dy_va, NULL);
-            }
-            t1_used   += (uint64_t)dy_alloc;
-            tot_alloc += (uint64_t)dy_alloc;
-        }
 
         /* 2f. GDN + PLE + r_trunk_save (+ DFlash2 KV ring & taps) state slab */
         eng->df2_kv_policy = q4_df2_resolve_kv_ring_policy_env(
@@ -12003,9 +11486,6 @@ dma40_fallback:
         if (eng->tp_ygpu_is_rpcmem && eng->tp_ygpu_ptr) {
             db_t1 += eng->tp_ygpu_bytes;
         }
-        if (eng->dfly2_is_rpcmem && eng->dfly2_host) {
-            db_t1 += eng->dfly2_alloc_bytes;
-        }
         for (uint32_t i = 0; i < eng->n_t2_chunks; i++) {
             if (eng->t2_chunk_is_rpcmem[i]) db_t2 += eng->t2_chunks[i].size_bytes;
         }
@@ -12129,7 +11609,7 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     }
     if (eng->cfg.verbose && eng->dsp_caps != 0u) {
         fprintf(stderr,
-                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s qsa_mr3d=%s spec_wave=%s df2_frspec=%s moe_cecar_ace=%s)\n",
+                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s qsa_mr3d=%s df2_frspec=%s moe_cecar_ace=%s)\n",
                 eng->dsp_caps,
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_DENSE)    ? "yes" : "no",
@@ -12140,9 +11620,7 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
                 (eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05)      ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH)   ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK)  ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_DFLY2)             ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D) ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_SPEC_WAVE_MFD)     ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_DF2_FRSPEC)        ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_MOE_CECAR_ACE)     ? "yes" : "no");
     }
@@ -12184,45 +11662,6 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
         }
         eng->dsp_ring_active = true;
 
-        /* EG-B5: Fail-closed Q4_OP_DFLY2_LOAD (27) gated strictly on Q4_DSP_CAP_DFLY2 (1<<24) */
-        if (eng->has_dfly2_file) {
-            if ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) == 0u ||
-                !eng->dfly2_host || !eng->dfly2_va_mapped || eng->dfly2_dsp_va == 0ULL) {
-                fprintf(stderr,
-                        "[q4-npu] ERROR: Q4DY DFly2 load refused (dsp_cap_dfly2=%u va_mapped=%u)\n",
-                        (unsigned)((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u),
-                        (unsigned)eng->dfly2_va_mapped);
-                eng->dfly2_load_failed = true;
-                return -1;
-            }
-            memset(&cmd, 0, sizeof(cmd));
-            memset(&cpl, 0, sizeof(cpl));
-            cmd.opcode    = Q4_OP_DFLY2_LOAD;
-            cmd.aux_vaddr = eng->dfly2_dsp_va;
-            cmd.arg[0]    = eng->dfly2_file_bytes;
-            cmd.arg[1]    = Q4_DFLY2_LOAD_VERIFY_CRC;
-            int dyrc = eng_ring_submit(eng, &cmd, &cpl, 15000u);
-            if (dyrc != Q4_OK || cpl.status != Q4_OK ||
-                (uint32_t)cpl.out_val[0] != eng->dfly2_hdr.variant_id) {
-                if (eng->cfg.verbose) log_ring_diag(eng, "Q4_OP_DFLY2_LOAD", dyrc, cpl.status);
-                eng->dfly2_load_failed = true;
-                return -1;
-            }
-            eng->has_dfly2_mapped     = true;
-            eng->hw.has_dfly2         = true;
-            eng->hw.dfly2_variant_id  = (uint32_t)cpl.out_val[0];
-            eng->hw.dfly2_n_layers    = (uint32_t)(cpl.out_val[1] & 0xFFFFFFFFULL);
-            eng->hw.dfly2_bytes       = eng->dfly2_file_bytes;
-            eng->hw.dfly2_shortlist_m = eng->cfg.dfly2_shortlist_m;
-            if (eng->cfg.verbose) {
-                fprintf(stderr,
-                        "[q4-npu] dfly2: LOADED Q4DY variant=%u layers=%u tensors=%u M=%u bytes=%.2f MiB va=0x%08llx\n",
-                        eng->hw.dfly2_variant_id, eng->hw.dfly2_n_layers,
-                        (unsigned)(cpl.out_val[1] >> 32), eng->hw.dfly2_shortlist_m,
-                        (double)eng->dfly2_file_bytes / 1048576.0,
-                        (unsigned long long)eng->dfly2_dsp_va);
-            }
-        }
     }
     return 0;
 }
@@ -12398,18 +11837,6 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
         dsp_unmap_one_fd(eng, "df_gmask", eng->df_gmask_fd,
                          eng->df_gmask_host, eng->df_gmask_bytes,
                          &eng->df_gmask_va_mapped, &eng->df_gmask_dsp_mapped,
-                         &va_cnt, &mm_cnt, &errs);
-    }
-    if (eng->wave_shm_host) {
-        dsp_unmap_one_fd(eng, "wave_shm", eng->wave_shm_fd,
-                         eng->wave_shm_host, eng->wave_shm_bytes,
-                         &eng->wave_shm_va_mapped, &eng->wave_shm_dsp_mapped,
-                         &va_cnt, &mm_cnt, &errs);
-    }
-    if (eng->dfly2_host) {
-        dsp_unmap_one_fd(eng, "dfly2", eng->dfly2_fd,
-                         eng->dfly2_host, eng->dfly2_alloc_bytes,
-                         &eng->dfly2_va_mapped, &eng->dfly2_dsp_mapped,
                          &va_cnt, &mm_cnt, &errs);
     }
     if (eng->ring) {
@@ -12649,30 +12076,6 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
         eng->df_gmask_pos0_only    = false;
         eng->df_gmask_active_va    = 0ULL;
     }
-    if (eng->wave_shm_host) {
-        if (eng->wave_shm_is_rpcmem) { rpcmem_free(eng->wave_shm_host); free_rpc_cnt++; }
-        else free(eng->wave_shm_host);
-        eng->wave_shm_host       = NULL;
-        eng->wave_shm_dsp_va     = 0ULL;
-        eng->wave_shm_bytes      = 0u;
-        eng->wave_shm_fd         = -1;
-        eng->wave_shm_is_rpcmem  = false;
-        eng->wave_shm_dsp_mapped = false;
-        eng->wave_shm_va_mapped  = false;
-    }
-    if (eng->dfly2_host) {
-        if (eng->dfly2_is_rpcmem) { rpcmem_free(eng->dfly2_host); free_rpc_cnt++; }
-        else free(eng->dfly2_host);
-        eng->dfly2_host        = NULL;
-        eng->dfly2_dsp_va      = 0ULL;
-        eng->dfly2_alloc_bytes = 0u;
-        eng->dfly2_fd          = -1;
-        eng->dfly2_is_rpcmem   = false;
-        eng->dfly2_dsp_mapped  = false;
-        eng->dfly2_va_mapped   = false;
-    }
-    eng->has_dfly2_mapped = false;
-    eng->hw.has_dfly2     = false;
     eng->agent_dsp.initialized    = false;
     eng->agent_dsp.active_slot_id = Q4_AGENT_SLOT_NONE;
 
@@ -13778,29 +13181,6 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             local.vk_qsa_tile = q4_parse_vk_qsa_tile_env(env_vqt);
         }
     }
-    if (!local.dfly2_path || !local.dfly2_path[0]) {
-        const char *env_dy = getenv("Q4_DFLY2_PATH");
-        if (env_dy && env_dy[0] &&
-            strcmp(env_dy, "0") != 0 &&
-            strcasecmp(env_dy, "off") != 0 &&
-            strcasecmp(env_dy, "none") != 0 &&
-            strcasecmp(env_dy, "false") != 0) {
-            local.dfly2_path = env_dy;
-        }
-    }
-    if (!local.dfly2_shortlist_m_explicit) {
-        const char *env_dym = getenv("Q4_DFLY2_SHORTLIST_M");
-        if (env_dym && env_dym[0]) {
-            local.dfly2_shortlist_m = q4_parse_dfly2_shortlist_m(env_dym, Q4_DFLY2_DEFAULT_SHORTLIST_M);
-        } else if (local.dfly2_shortlist_m == 0u) {
-            local.dfly2_shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M;
-        }
-    }
-    if (local.dfly2_shortlist_m < Q4_DFLY2_MIN_SHORTLIST_M) {
-        local.dfly2_shortlist_m = Q4_DFLY2_MIN_SHORTLIST_M;
-    } else if (local.dfly2_shortlist_m > Q4_DFLY2_MAX_SHORTLIST_M) {
-        local.dfly2_shortlist_m = Q4_DFLY2_MAX_SHORTLIST_M;
-    }
 
     if (local.shortlist_k == 0u)                 local.shortlist_k = Q4_SHORTLIST_K_DEFAULT;
     else if (local.shortlist_k < Q4_SHORTLIST_K_MIN) local.shortlist_k = Q4_SHORTLIST_K_MIN;
@@ -14014,14 +13394,11 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->dsp_ckpt_slots[0].dmabuf_fd = -1;
     eng->dsp_ckpt_slots[1].dmabuf_fd = -1;
     eng->df_gmask_fd = -1;
-    eng->wave_shm_fd = -1;
-    eng->dfly2_fd    = -1;
     pthread_mutex_init(&eng->stat_mu, NULL);
     pthread_mutex_init(&eng->ple_pf_mu, NULL);
     atomic_init(&eng->ple_ovl_saved_ns, 0ULL);
     atomic_init(&eng->ple_ovl_hits, 0ULL);
     atomic_init(&eng->v8_orch_ptr, (uintptr_t)0u);
-    atomic_init(&eng->spec_turbo_ptr, (uintptr_t)0u);
     atomic_init(&eng->abort_flag, false);
     atomic_init(&eng->power_mode, 1u);
     atomic_init(&eng->power_transitions, 0ULL);
@@ -14125,17 +13502,6 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             fprintf(stderr, "[q4-npu] WARN: invalid .q4d '%s'\n", local.dflash2_path);
         }
     }
-    if (local.dfly2_path && local.dfly2_path[0]) {
-        int dy_hrc = load_dfly2_header(eng, local.dfly2_path);
-        if (dy_hrc != Q4_OK) {
-            fb_set_open_error("invalid or rejected Q4DY DFly2 file (rc=%d)", dy_hrc);
-            fprintf(stderr,
-                    "[q4-npu] ERROR: invalid or rejected Q4DY DFly2 file '%s' (rc=%d; requires Q4DY v1.0 header, valid CRC32 & non-FTZ scales)\n",
-                    local.dfly2_path, dy_hrc);
-            q4_engine_close(eng);
-            return NULL;
-        }
-    }
     if (local.mtp_path && local.mtp_path[0]) {
         if (load_mtp_header(eng, local.mtp_path) != 0 && local.verbose) {
             fprintf(stderr, "[q4-npu] WARN: invalid .q4m '%s'\n", local.mtp_path);
@@ -14165,24 +13531,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         eng->active_loop_mode = Q4_LOOP_OFF;
     }
 
-    /* #1541 V2.2-D / #1752: Optional C2A 2-bit FWHT-128 LM-head sidecar (--lm-head-w2).
-     * When --dfly2 is active and --lm-head-w2 was not explicitly given, auto-discover
-     * trunk-matched sibling lm_head_2bit_fwht128_*.q4sc (respecting Q4_LM_HEAD_W2=0/off;
-     * 0 change to default behavior when --dfly2 is absent!). */
-    char auto_w2_path_buf[1024];
     bool w2_auto_discovered = false;
-    if ((!local.lm_head_w2_path || !local.lm_head_w2_path[0]) &&
-        local.dfly2_path && local.dfly2_path[0] &&
-        local.model_path && local.model_path[0]) {
-        if (q4_resolve_sibling_lm_head_w2_path(local.model_path,
-                                               getenv("Q4_LM_HEAD_W2_PATH"),
-                                               getenv("Q4_LM_HEAD_W2"),
-                                               auto_w2_path_buf,
-                                               sizeof(auto_w2_path_buf))) {
-            local.lm_head_w2_path = auto_w2_path_buf;
-            w2_auto_discovered    = true;
-        }
-    }
     if (local.lm_head_w2_path && local.lm_head_w2_path[0]) {
         uint32_t exp_v = 0u, exp_k = 0u;
         if (eng->has_rm && eng->rm_tensors) {
@@ -14479,14 +13828,6 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     (void)load_file_slice_clean;
 #endif
 
-    if (eng->dfly2_load_failed) {
-        fb_set_open_error("Q4DY DFly2 failed DSP/host-ref load");
-        fprintf(stderr,
-                "[q4-npu] ERROR: Q4DY DFly2 '%s' failed DSP/host-ref load (failing closed)\n",
-                local.dfly2_path ? local.dfly2_path : "(null)");
-        q4_engine_close(eng);
-        return NULL;
-    }
 
     /* Wave-15A-2: 4 KiB-aligned 128 KiB host Q4_RGN_IO_CTRL fallback (host-ref / cpu-ref / tight VA)
      * plus ONE-TIME DFlash2 mask_token_id embedding upload into io_ctrl->mask_embd_bf16[2048]! */
@@ -15121,33 +14462,6 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     }
 #endif
 
-    /* EG-B5: Fail closed if DSP lacked Q4_DSP_CAP_DFLY2 or rejected Q4_OP_DFLY2_LOAD;
-     * otherwise in pure cpu-ref mode, verify full payload CRC32 before activating DFly2! */
-    if (eng->dfly2_load_failed) {
-        fb_set_open_error("Q4DY DFly2 rejected by DSP");
-        fprintf(stderr,
-                "[q4-npu] ERROR: Q4DY DFly2 '%s' rejected by DSP (missing Q4_DSP_CAP_DFLY2 or Q4_OP_DFLY2_LOAD fail; failing closed)\n",
-                local.dfly2_path ? local.dfly2_path : "(null)");
-        q4_engine_close(eng);
-        return NULL;
-    }
-    if (eng->has_dfly2_file && !eng->has_dfly2_mapped) {
-        if (verify_dfly2_file_payload_crc32(local.dfly2_path, &eng->dfly2_hdr) != Q4_OK) {
-            fb_set_open_error("Q4DY DFly2 payload CRC32 mismatch");
-            fprintf(stderr,
-                    "[q4-npu] ERROR: Q4DY DFly2 '%s' payload CRC32 mismatch (failing closed)\n",
-                    local.dfly2_path ? local.dfly2_path : "(null)");
-            q4_engine_close(eng);
-            return NULL;
-        }
-        eng->has_dfly2_mapped     = true;
-        eng->hw.has_dfly2         = true;
-        eng->hw.dfly2_variant_id  = eng->dfly2_hdr.variant_id;
-        eng->hw.dfly2_n_layers    = eng->dfly2_hdr.n_layers;
-        eng->hw.dfly2_bytes       = eng->dfly2_file_bytes;
-        eng->hw.dfly2_shortlist_m = eng->cfg.dfly2_shortlist_m;
-        eng->dsp_caps            |= Q4_DSP_CAP_DFLY2;
-    }
 
     /* Wave-13B (v0.8.0): Reusable two-pass arena (already mapped 32-bit DSP VA in Step 2k on
      * Hexagon v81/v79; allocate 4KB-aligned host arena on host-ref / cpu-ref / tight VA fallback).
@@ -15525,12 +14839,9 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             (double)hw->dma_buf_t1_bytes / 1048576.0,
             (double)hw->dma_buf_t2_bytes / 1048576.0,
             hw->has_engram ? "0-RAM O_DIRECT" : "none");
-    fprintf(f, "  features      : mtp=%s dflash2=%s dfly2=%s(v%u,M=%u) w2_lm_head=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u fitq2_dense=%u gdn_hmx_pp=%s loop=%s\n",
+    fprintf(f, "  features      : mtp=%s dflash2=%s w2_lm_head=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u fitq2_dense=%u gdn_hmx_pp=%s loop=%s\n",
             hw->has_mtp ? "yes" : "no",
             hw->has_dflash2 ? "yes" : "no",
-            hw->has_dfly2 ? "yes" : "no",
-            hw->dfly2_variant_id,
-            hw->dfly2_shortlist_m ? hw->dfly2_shortlist_m : eng->cfg.dfly2_shortlist_m,
             hw->has_2bit_lm_head ? "yes" : "no",
             hw->has_1bit_lm_head ? "yes" : "no",
             eng->cfg.shortlist_k,
@@ -16993,10 +16304,6 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     }
 
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
-    /* EG-B5: Unload Q4DY DFly2 cleanly (aux_vaddr=0) BEFORE stopping the persistent DSP ring */
-    if (eng->dsp_ring_active && eng->has_dfly2_mapped) {
-        (void)q4_engine_dfly2_unload(eng);
-    }
     /* Stop DSP ring worker + shutdown session FIRST so DSP never touches shared slot table while ecache tears down */
     stop_dsp_ring_and_session(eng);
 #endif
@@ -17060,9 +16367,6 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     eng->d05_active = false;
 
 #if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active && eng->has_dfly2_mapped) {
-        (void)q4_engine_dfly2_unload(eng);
-    }
     if (eng->href_active && !eng->href_ext_ctx) q4_engine_destroy(&eng->href_ctx);
     eng->href_ext_ctx = NULL;
     if (eng->href_rm_fd >= 0) close(eng->href_rm_fd);
@@ -17075,8 +16379,6 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     free(eng->href_kv_buf);
     free(eng->href_ckpt_buf);
     free(eng->href_loop_slab);
-    free(eng->href_dfly2_blob);
-    eng->href_dfly2_blob = NULL;
 #endif
 
     q4_pda_destroy(eng->prefix_dual_anchor);
@@ -17175,16 +16477,6 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
         else free(eng->df_gmask_host);
         eng->df_gmask_host = NULL;
     }
-    if (eng->wave_shm_host) {
-        if (eng->wave_shm_is_rpcmem) rpcmem_free(eng->wave_shm_host);
-        else free(eng->wave_shm_host);
-        eng->wave_shm_host = NULL;
-    }
-    if (eng->dfly2_host) {
-        if (eng->dfly2_is_rpcmem) rpcmem_free(eng->dfly2_host);
-        else free(eng->dfly2_host);
-        eng->dfly2_host = NULL;
-    }
     q4_engine_agent_dsp_shutdown(eng);
 #else
     proof.vtcm_released = 1u;
@@ -17201,10 +16493,6 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     }
     free(eng->df_gmask_host);
     eng->df_gmask_host = NULL;
-    free(eng->wave_shm_host);
-    eng->wave_shm_host = NULL;
-    free(eng->dfly2_host);
-    eng->dfly2_host = NULL;
 #endif
 
     if (eng->io_ctrl_owned_host) {
@@ -17225,10 +16513,6 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     if (eng->sam_session) {
         q4_sam_session_destroy(eng->sam_session);
         eng->sam_session = NULL;
-    }
-    if (eng->suffix_tree) {
-        q4_suffix_tree_destroy(eng->suffix_tree);
-        eng->suffix_tree = NULL;
     }
     free(eng->rm_tensors);
     free(eng->rm_experts);
@@ -17310,17 +16594,6 @@ q4_sam_session_t *q4_engine_sam_session(q4_engine_t *eng) {
     q4_sam_session_t *sess = eng->sam_session;
     pthread_mutex_unlock(&eng->stat_mu);
     return sess;
-}
-
-q4_suffix_tree_t *q4_engine_suffix_tree(q4_engine_t *eng) {
-    if (!eng) return NULL;
-    pthread_mutex_lock(&eng->stat_mu);
-    if (!eng->suffix_tree) {
-        eng->suffix_tree = q4_suffix_tree_create();
-    }
-    q4_suffix_tree_t *st = eng->suffix_tree;
-    pthread_mutex_unlock(&eng->stat_mu);
-    return st;
 }
 
 q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
@@ -22874,16 +22147,6 @@ struct q4_v8_orchestrator *q4_engine_v8_orchestrator(const q4_engine_t *eng) {
     return (struct q4_v8_orchestrator *)atomic_load_explicit(&eng->v8_orch_ptr, memory_order_acquire);
 }
 
-void q4_engine_set_spec_turbo(q4_engine_t *eng, struct q4_spec_turbo *st) {
-    if (!eng) return;
-    atomic_store_explicit(&eng->spec_turbo_ptr, (uintptr_t)st, memory_order_release);
-}
-
-struct q4_spec_turbo *q4_engine_spec_turbo(const q4_engine_t *eng) {
-    if (!eng) return NULL;
-    return (struct q4_spec_turbo *)atomic_load_explicit(&eng->spec_turbo_ptr, memory_order_acquire);
-}
-
 bool q4_engine_supports_nomut_verify(const q4_engine_t *eng) {
     if (!eng) return false;
     if (eng->dsp_ring_active) return true;
@@ -22949,47 +22212,7 @@ bool q4_engine_supports_d05_hc_zeroshot(const q4_engine_t *eng) {
     return ((eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH) != 0u);
 }
 
-bool q4_engine_supports_dfly2(const q4_engine_t *eng) {
-    if (!eng) return false;
-    return ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u);
-}
-
-bool q4_engine_has_dfly2(const q4_engine_t *eng) {
-    if (!eng) return false;
-    return eng->hw.has_dfly2 && eng->has_dfly2_mapped &&
-           ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u);
-}
-
-uint32_t q4_engine_dfly2_shortlist_m(const q4_engine_t *eng) {
-    if (!eng) return Q4_DFLY2_DEFAULT_SHORTLIST_M;
-    uint32_t m = eng->cfg.dfly2_shortlist_m;
-    if (m < Q4_DFLY2_MIN_SHORTLIST_M) m = Q4_DFLY2_DEFAULT_SHORTLIST_M;
-    if (m > Q4_DFLY2_MAX_SHORTLIST_M) m = Q4_DFLY2_MAX_SHORTLIST_M;
-    return m;
-}
-
 #ifdef Q4_ENABLE_TEST_MOCKS
-void q4_engine_set_mock_dfly2(q4_engine_t *eng, bool enable) {
-    if (!eng) return;
-    eng->mock_dfly2 = enable;
-    if (enable) {
-        eng->dsp_caps            |= Q4_DSP_CAP_DFLY2;
-        eng->has_dfly2_mapped     = true;
-        eng->hw.has_dfly2         = true;
-        if (eng->hw.dfly2_variant_id == 0u) eng->hw.dfly2_variant_id = Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L;
-        if (eng->hw.dfly2_n_layers == 0u)   eng->hw.dfly2_n_layers   = 4u;
-        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
-    } else if (!eng->dsp_ring_active
-#if defined(Q4_USE_DSP_HOST_REF)
-               && !eng->href_active
-#endif
-              ) {
-        eng->dsp_caps        &= ~Q4_DSP_CAP_DFLY2;
-        eng->has_dfly2_mapped = false;
-        eng->hw.has_dfly2     = false;
-    }
-}
-
 void q4_engine_set_mock_astra_tree(q4_engine_t *eng, bool enable) {
     if (!eng) return;
     eng->mock_astra_tree = enable;
@@ -26367,11 +25590,6 @@ bool q4_engine_supports_df2_frspec(const q4_engine_t *eng) {
     return ((eng->dsp_caps & Q4_DSP_CAP_DF2_FRSPEC) != 0u);
 }
 
-bool q4_engine_supports_spec_wave(const q4_engine_t *eng) {
-    if (!eng) return false;
-    return ((eng->dsp_caps & Q4_DSP_CAP_SPEC_WAVE_MFD) != 0u);
-}
-
 bool q4_engine_supports_df2_b16(const q4_engine_t *eng) {
     if (!eng) return false;
     if (eng->df_hdr.block_size != Q4_DF_MAX_BLOCK_SIZE) return false;
@@ -26813,347 +26031,6 @@ bool q4_cpl_extract_draft_inline(const q4_cpl_t *cpl,
     }
     if (out_n_drafted) *out_n_drafted = n;
     return true;
-}
-
-/* ============================================================================
- * #1744 EG-B5: Q4DY DFly2 Zero-KV QSA Drafter Host Load / Unload / Draft
- * ============================================================================ */
-
-int q4_engine_dfly2_unload(q4_engine_t *eng) {
-    if (!eng) return Q4_ERR_INVALID_ARG;
-    int rc = Q4_OK;
-    if (eng->dsp_ring_active && eng->ring && ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u)) {
-        q4_cmd_t cmd; q4_cpl_t cpl;
-        memset(&cmd, 0, sizeof(cmd));
-        memset(&cpl, 0, sizeof(cpl));
-        cmd.opcode    = Q4_OP_DFLY2_LOAD;
-        cmd.aux_vaddr = 0ULL;
-        cmd.arg[0]    = 0ULL;
-        cmd.arg[1]    = 0ULL;
-        rc = eng_ring_submit(eng, &cmd, &cpl, 5000u);
-        if (rc == Q4_OK && cpl.status != Q4_OK) rc = cpl.status;
-    }
-#if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active) {
-        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
-        if (hctx) {
-            rc = q4_dfly2_load(hctx, NULL, 0u, 0ULL);
-        }
-    }
-#endif
-    eng->has_dfly2_mapped    = false;
-    eng->hw.has_dfly2        = false;
-    eng->hw.dfly2_variant_id = 0u;
-    eng->hw.dfly2_n_layers   = 0u;
-    eng->hw.dfly2_bytes      = 0ULL;
-    return rc;
-}
-
-int q4_engine_dfly2_load_buffer(q4_engine_t *eng,
-                                const void *q4dy_buf,
-                                size_t q4dy_bytes,
-                                uint64_t load_flags) {
-    if (!eng) return Q4_ERR_INVALID_ARG;
-    if (!q4dy_buf) return q4_engine_dfly2_unload(eng);
-    if (q4dy_bytes < Q4DY_HEADER_BYTES) return Q4_ERR_INVALID_ARG;
-    if ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) == 0u) return Q4_ERR_BAD_OPCODE;
-
-    q4_dfly2_host_hdr_t hdr;
-    memcpy(&hdr, q4dy_buf, sizeof(hdr));
-    int vrc = q4_dfly2_validate_header(&hdr, (uint64_t)q4dy_bytes);
-    if (vrc != Q4_OK) return vrc;
-
-    if ((load_flags & Q4_DFLY2_LOAD_VERIFY_CRC) != 0ULL &&
-        (hdr.flags & Q4DY_FLAG_HAS_CRC32) != 0u) {
-        const uint8_t *raw = (const uint8_t *)q4dy_buf;
-        uint32_t pcrc = dfly2_crc32_update(0u, raw + Q4DY_HEADER_BYTES,
-                                           (size_t)(hdr.total_file_bytes - Q4DY_HEADER_BYTES));
-        if (pcrc != hdr.payload_crc32) return Q4_ERR_INVALID_ARG;
-    }
-
-#if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active) {
-        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
-        if (!hctx) return Q4_ERR_NOT_INIT;
-        int rc = q4_dfly2_load(hctx, q4dy_buf, q4dy_bytes, load_flags);
-        if (rc != Q4_OK) {
-            eng->has_dfly2_mapped = false;
-            eng->hw.has_dfly2     = false;
-            return rc;
-        }
-        eng->dfly2_hdr            = hdr;
-        eng->dfly2_file_bytes     = hdr.total_file_bytes;
-        eng->has_dfly2_mapped     = true;
-        eng->hw.has_dfly2         = true;
-        eng->hw.dfly2_variant_id  = hdr.variant_id;
-        eng->hw.dfly2_n_layers    = hdr.n_layers;
-        eng->hw.dfly2_bytes       = hdr.total_file_bytes;
-        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
-        return Q4_OK;
-    }
-#endif
-
-    if (eng->dsp_ring_active && eng->ring) {
-        /* Live DSP requires a 32-bit mapped RPCMEM slab (loaded at open via dfly2_path). */
-        if (!eng->dfly2_host || !eng->dfly2_va_mapped ||
-            eng->dfly2_dsp_va == 0ULL || q4dy_bytes > eng->dfly2_alloc_bytes) {
-            return Q4_ERR_INVALID_ARG;
-        }
-        memcpy(eng->dfly2_host, q4dy_buf, q4dy_bytes);
-        if (eng->dfly2_alloc_bytes > q4dy_bytes) {
-            memset(eng->dfly2_host + q4dy_bytes, 0, eng->dfly2_alloc_bytes - q4dy_bytes);
-        }
-        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->dfly2_fd, true);
-        q4_cmd_t cmd; q4_cpl_t cpl;
-        memset(&cmd, 0, sizeof(cmd));
-        memset(&cpl, 0, sizeof(cpl));
-        cmd.opcode    = Q4_OP_DFLY2_LOAD;
-        cmd.aux_vaddr = eng->dfly2_dsp_va;
-        cmd.arg[0]    = (uint64_t)q4dy_bytes;
-        cmd.arg[1]    = load_flags;
-        int prc = eng_ring_submit(eng, &cmd, &cpl, 15000u);
-        if (prc != Q4_OK || cpl.status != Q4_OK) {
-            eng->has_dfly2_mapped = false;
-            eng->hw.has_dfly2     = false;
-            return (prc != Q4_OK) ? prc : cpl.status;
-        }
-        eng->dfly2_hdr            = hdr;
-        eng->dfly2_file_bytes     = hdr.total_file_bytes;
-        eng->has_dfly2_mapped     = true;
-        eng->hw.has_dfly2         = true;
-        eng->hw.dfly2_variant_id  = (uint32_t)cpl.out_val[0];
-        eng->hw.dfly2_n_layers    = (uint32_t)(cpl.out_val[1] & 0xFFFFFFFFULL);
-        eng->hw.dfly2_bytes       = hdr.total_file_bytes;
-        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
-        return Q4_OK;
-    }
-
-    /* Pure CPU-ref validated mock load */
-    eng->dfly2_hdr            = hdr;
-    eng->dfly2_file_bytes     = hdr.total_file_bytes;
-    eng->has_dfly2_mapped     = true;
-    eng->hw.has_dfly2         = true;
-    eng->hw.dfly2_variant_id  = hdr.variant_id;
-    eng->hw.dfly2_n_layers    = hdr.n_layers;
-    eng->hw.dfly2_bytes       = hdr.total_file_bytes;
-    eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
-    return Q4_OK;
-}
-
-static void dfly2_unpack_conf_probs(const q4_cpl_t *cpl, uint32_t n_draft, float *out_conf_probs) {
-    if (!cpl || !out_conf_probs) return;
-    for (uint32_t i = 0u; i < n_draft && i < Q4_DFLY2_MAX_DRAFT; i++) {
-        uint16_t h16 = (i < 4u)
-                     ? (uint16_t)((cpl->out_val[1] >> (i * 16u)) & 0xFFFFu)
-                     : (uint16_t)((cpl->out_val[2] >> ((i - 4u) * 16u)) & 0xFFFFu);
-        float p = spec_f16_bits_to_f32(h16);
-        out_conf_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 0.0f;
-    }
-}
-
-int q4_engine_dfly2_draft(q4_engine_t *eng,
-                          int32_t anchor_token,
-                          uint32_t anchor_pos,
-                          uint32_t n_draft,
-                          uint32_t shortlist_m,
-                          int32_t *out_sel_tokens,
-                          float *out_sel_probs,
-                          float *out_conf_probs,
-                          bool *out_used_w2) {
-    if (out_used_w2) *out_used_w2 = false;
-    if (!eng || !out_sel_tokens || n_draft == 0u) return -1;
-    if (!eng->has_dfly2_mapped || !eng->hw.has_dfly2 ||
-        (eng->dsp_caps & Q4_DSP_CAP_DFLY2) == 0u) {
-        return -1;
-    }
-    if (n_draft > Q4_DFLY2_MAX_DRAFT) n_draft = Q4_DFLY2_MAX_DRAFT;
-    uint32_t eff_m = shortlist_m ? shortlist_m : q4_engine_dfly2_shortlist_m(eng);
-    if (eff_m < Q4_DFLY2_MIN_SHORTLIST_M) eff_m = Q4_DFLY2_MIN_SHORTLIST_M;
-    if (eff_m > Q4_DFLY2_MAX_SHORTLIST_M) eff_m = Q4_DFLY2_MAX_SHORTLIST_M;
-    const uint32_t vocab = eng->hw.vocab_size;
-
-    if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
-        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-        cmd.opcode           = Q4_OP_DFLY2_DRAFT;
-        cmd.anchor_token_id  = (uint32_t)anchor_token;
-        cmd.pos_start        = anchor_pos;
-        cmd.draft_steps      = n_draft;
-        cmd.arg[0]           = (uint64_t)eff_m;
-        cmd.arg[1]           = 0ULL; /* zero-copy internal DSP committed_r_trunk / committed_post_h */
-        cmd.arg[2]           = 0ULL;
-        cmd.arg[3]           = 0ULL;
-        cmd.flags            = Q4_STEP_FLAG_USE_HMX;
-        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-        if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
-
-        bool need_io_pre_sync = false;
-        if (eng->engram && eng->dfly2_hdr.hidden_size == Q4_HIDDEN_SIZE) {
-            float *e_dst = (float *)(eng->io_scratch_host + eng->io_lo.embd_in_off);
-            if (q4_engram_read_token_embd(eng->engram, &anchor_token, 1u, e_dst, NULL) == 0) {
-                cmd.embd_in_vaddr = eng->io_scratch_dsp + eng->io_lo.embd_in_off;
-                cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
-                need_io_pre_sync  = true;
-            }
-            if (eng->dfly2_hdr.variant_id == Q4_DFLY2_VARIANT_AKTOR_5L &&
-                eng->dfly2_hdr.mask_token_id < vocab) {
-                int32_t mid = (int32_t)eng->dfly2_hdr.mask_token_id;
-                float *m_dst = e_dst + Q4_HIDDEN_SIZE;
-                if (q4_engram_read_token_embd(eng->engram, &mid, 1u, m_dst, NULL) == 0) {
-                    cmd.arg[2]       = eng->io_scratch_dsp + eng->io_lo.embd_in_off +
-                                       (uint64_t)Q4_HIDDEN_SIZE * sizeof(float);
-                    need_io_pre_sync = true;
-                }
-            }
-        }
-        cmd.out_tokens_vaddr = eng->io_scratch_dsp + eng->io_lo.out_tokens_off;
-        cmd.top16_vals_vaddr = out_sel_probs ? (eng->io_scratch_dsp + eng->io_lo.top16_vals_off) : 0ULL;
-        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
-            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
-            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
-            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
-        }
-        if (need_io_pre_sync) {
-            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
-        }
-
-        q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
-        int prc = eng_ring_submit(eng, &cmd, &cpl, 60000u);
-        accum_dsp_prof(eng, &cpl.prof);
-        if (prc != Q4_OK || cpl.status != Q4_OK) {
-            log_dsp_cmd_fail(eng, "Q4_OP_DFLY2_DRAFT", &cmd, prc, &cpl);
-            return -1;
-        }
-        if (out_used_w2) *out_used_w2 = (((cpl.out_val[0] >> 40) & 1ULL) != 0ULL);
-        dfly2_unpack_conf_probs(&cpl, n_draft, out_conf_probs);
-
-        uint32_t nd_in = 0u;
-        if (q4_cpl_extract_draft_inline(&cpl, n_draft, vocab, out_sel_tokens, out_sel_probs, &nd_in) &&
-            nd_in == n_draft) {
-            return 0;
-        }
-        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
-        const uint32_t *ot = (const uint32_t *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
-        for (uint32_t i = 0u; i < n_draft; i++) out_sel_tokens[i] = (int32_t)ot[i];
-        if (out_sel_probs) {
-            const float *op = (const float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
-            for (uint32_t i = 0u; i < n_draft; i++) {
-                float p = op[i];
-                out_sel_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
-            }
-        }
-        return 0;
-    }
-
-#if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active) {
-        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
-        if (!hctx || !hctx->dfly2.loaded) return -1;
-        float anchor_embd[Q4_HIDDEN_SIZE];
-        float mask_embd[Q4_HIDDEN_SIZE];
-        bool have_anchor_embd = false;
-        bool have_mask_embd   = false;
-        if (eng->engram && hctx->dfly2.hdr.hidden_size == Q4_HIDDEN_SIZE) {
-            if (q4_engram_read_token_embd(eng->engram, &anchor_token, 1u, anchor_embd, NULL) == 0) {
-                have_anchor_embd = true;
-            }
-            if (hctx->dfly2.hdr.variant_id == Q4_DFLY2_VARIANT_AKTOR_5L &&
-                hctx->dfly2.hdr.mask_token_id < vocab) {
-                int32_t mid = (int32_t)hctx->dfly2.hdr.mask_token_id;
-                if (q4_engram_read_token_embd(eng->engram, &mid, 1u, mask_embd, NULL) == 0) {
-                    have_mask_embd = true;
-                }
-            }
-        }
-        uint32_t dtoks[Q4_DFLY2_MAX_DRAFT];
-        float    dprobs[Q4_DFLY2_MAX_DRAFT];
-        memset(dtoks, 0, sizeof(dtoks));
-        for (uint32_t i = 0u; i < Q4_DFLY2_MAX_DRAFT; i++) dprobs[i] = 1.0f;
-
-        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-        cmd.opcode           = Q4_OP_DFLY2_DRAFT;
-        cmd.anchor_token_id  = (uint32_t)anchor_token;
-        cmd.pos_start        = anchor_pos;
-        cmd.draft_steps      = n_draft;
-        cmd.arg[0]           = (uint64_t)eff_m;
-        cmd.arg[1]           = 0ULL;
-        cmd.arg[2]           = have_mask_embd ? (uint64_t)(uintptr_t)mask_embd : 0ULL;
-        cmd.arg[3]           = 0ULL;
-        cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
-        cmd.top16_vals_vaddr = out_sel_probs ? (uint64_t)(uintptr_t)dprobs : 0ULL;
-        if (have_anchor_embd) {
-            cmd.embd_in_vaddr = (uint64_t)(uintptr_t)anchor_embd;
-            cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
-        }
-        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
-            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
-            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
-            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
-        }
-        q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
-        int rc = q4_dfly2_draft_cmd(hctx, &cmd, &cpl);
-        if (rc != Q4_OK) return -1;
-        if (out_used_w2) *out_used_w2 = (((cpl.out_val[0] >> 40) & 1ULL) != 0ULL);
-        dfly2_unpack_conf_probs(&cpl, n_draft, out_conf_probs);
-        uint32_t nd_in = 0u;
-        if (q4_cpl_extract_draft_inline(&cpl, n_draft, vocab, out_sel_tokens, out_sel_probs, &nd_in) &&
-            nd_in == n_draft) {
-            return 0;
-        }
-        for (uint32_t i = 0u; i < n_draft; i++) out_sel_tokens[i] = (int32_t)dtoks[i];
-        if (out_sel_probs) {
-            for (uint32_t i = 0u; i < n_draft; i++) {
-                float p = dprobs[i];
-                out_sel_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
-            }
-        }
-        return 0;
-    }
-#endif
-
-#ifdef Q4_ENABLE_TEST_MOCKS
-#if !defined(Q4_CPU_REF)
-    if (!eng->cfg.cpu_ref_mode) return -1;
-#endif
-    /* Pure CPU-ref deterministic DFly2 proposal path (honors grammar_mask when active) */
-    float *tmp_row = (float *)malloc((size_t)vocab * sizeof(float));
-    if (!tmp_row) return -1;
-    const uint64_t *gm = (eng->df_gmask_active && eng->df_gmask_host &&
-                          ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u))
-                       ? eng->df_gmask_host : NULL;
-    int32_t prev = anchor_token;
-    for (uint32_t i = 0u; i < n_draft; i++) {
-        uint32_t p = anchor_pos + i;
-        uint64_t sim_st = mix64(eng->cur_state_hash ^ ((uint64_t)(uint32_t)prev + i));
-        cpu_ref_fill_logits(eng->ascii_tok, sim_st, prev, p, vocab, tmp_row, true, 5u);
-        if (gm && (!eng->df_gmask_pos0_only || i == 0u)) {
-            bool any_allowed = false;
-            for (uint32_t vi = 0u; vi < vocab; vi++) {
-                if (((gm[vi >> 6] >> (vi & 63u)) & 1ULL) != 0ULL) {
-                    any_allowed = true;
-                    break;
-                }
-            }
-            if (any_allowed) {
-                for (uint32_t vi = 0u; vi < vocab; vi++) {
-                    if (((gm[vi >> 6] >> (vi & 63u)) & 1ULL) == 0ULL) {
-                        tmp_row[vi] = -1e30f;
-                    }
-                }
-            }
-        }
-        prev = q4_argmax_f32(tmp_row, vocab);
-        out_sel_tokens[i] = prev;
-        if (out_sel_probs)  out_sel_probs[i]  = q4_spec_logit_prob(tmp_row, vocab, prev, 1.0f);
-        if (out_conf_probs) out_conf_probs[i] = 0.85f;
-    }
-    free(tmp_row);
-    return 0;
-#else
-    (void)vocab; (void)anchor_token; (void)anchor_pos; (void)eff_m;
-    (void)out_sel_probs; (void)out_conf_probs; (void)out_used_w2;
-    return -1;
-#endif
 }
 
 bool q4_io_ctrl_extract_draft_top2(const q4_io_ctrl_slab_t *slab,
@@ -29315,477 +28192,8 @@ void q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out) 
 }
 
 /* ============================================================================
- * v4.1 Track 5B Wave-2: Live Q4_OP_AUTONOMOUS_SPEC_WAVE (34) Host Handshake
- * ([0,1)/[1,n_layers) Layer-1 PLE sync + lock-free SPSC token stream + B=16)
- * & Lookahead / ACE GSP accessors
+ * Lookahead / ACE GSP accessors
  * ============================================================================ */
-
-int q4_engine_spec_wave_build_cmd(uint64_t wave_shm_va,
-                                  uint64_t logits_out_va,
-                                  uint32_t max_verify_k,
-                                  uint32_t vocab_size,
-                                  uint64_t ple_emb_va,
-                                  bool want_ple_sync,
-                                  bool ple_bf16,
-                                  uint32_t extra_step_flags,
-                                  q4_cmd_t *out_cmd) {
-    if (!out_cmd || wave_shm_va == 0ULL || logits_out_va == 0ULL) return -1;
-    if (max_verify_k == 0u || max_verify_k > Q4_SPEC_WAVE_MAX_K) return -1;
-    if (vocab_size == 0u || vocab_size > Q4_SPEC_WAVE_MAX_VOCAB) return -1;
-    if (want_ple_sync && ple_emb_va == 0ULL) return -1;
-
-    memset(out_cmd, 0, sizeof(*out_cmd));
-    out_cmd->opcode           = Q4_OP_AUTONOMOUS_SPEC_WAVE;
-    out_cmd->aux_vaddr        = wave_shm_va;
-    out_cmd->logits_out_vaddr = logits_out_va;
-    out_cmd->batch_k          = max_verify_k;
-    out_cmd->arg[0]           = (uint64_t)max_verify_k * (uint64_t)vocab_size * sizeof(float);
-    out_cmd->flags            = Q4_STEP_FLAG_USE_HMX | extra_step_flags;
-    if (want_ple_sync) {
-        out_cmd->flags        |= Q4_STEP_FLAG_HAS_PLE_EMB;
-        out_cmd->ple_emb_vaddr = ple_emb_va;
-        if (ple_bf16) out_cmd->arg[7] |= 2ULL; /* Matches dsp/q4_dsp_main.c:1716 BF16 PLE bit */
-    }
-    return 0;
-}
-
-static int ensure_wave_shm_buf(q4_engine_t *eng) {
-    if (!eng) return -1;
-    const size_t alloc_b = (size_t)q4_align_up_u64((uint64_t)sizeof(q4_wave_shm_t), 4096ULL);
-    if (eng->wave_shm_host && eng->wave_shm_bytes >= alloc_b && eng->wave_shm_dsp_va != 0ULL) {
-        return 0;
-    }
-    if (eng->wave_shm_alloc_failed) return -1;
-
-#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
-    if (eng->dsp_ring_active && eng->dsp_open) {
-        if (eng->va_ledger.initialized) {
-            q4_va_deny_reason_t deny = Q4_VA_ALLOW;
-            if (!q4_va_ledger_can_map(&eng->va_ledger, Q4_RGN_IO_SCRATCH,
-                                      (uint64_t)alloc_b, false, -1, &deny)) {
-                eng->va_ledger.map_refused_count++;
-                eng->va_ledger.last_deny_reason = deny;
-                eng->wave_shm_alloc_failed = true;
-                return -1;
-            }
-        }
-        void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, alloc_b);
-        if (!rp) {
-            eng->wave_shm_alloc_failed = true;
-            return -1;
-        }
-        int rfd = rpcmem_to_fd(rp);
-        int fmrc = (rfd < 0) ? -1
-                             : fastrpc_mmap(CDSP_DOMAIN_ID, rfd, rp, 0, alloc_b, FASTRPC_MAP_FD);
-        if (fmrc != 0) {
-            if (rfd >= 0 && eng->va_ledger.initialized) {
-                q4_va_ledger_mark_poisoned(&eng->va_ledger, fmrc);
-            }
-            rpcmem_free(rp);
-            eng->wave_shm_alloc_failed = true;
-            return -1;
-        }
-        int32_t mrc = -1;
-        uint64 sva = 0ULL, spa = 0ULL;
-        const bool va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) == 0 && mrc == 0);
-        if (!va_mapped || sva == 0ULL || q4_va_is_ext40(sva)) {
-            if (va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, rfd, &urc); }
-            (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, alloc_b);
-            rpcmem_free(rp);
-            eng->wave_shm_alloc_failed = true;
-            return -1;
-        }
-        if (eng->va_ledger.initialized) {
-            (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_IO_SCRATCH,
-                                          (uint64_t)alloc_b, false, rfd, sva, NULL);
-        }
-        memset(rp, 0, alloc_b);
-        q4_arm64_dsb_osh();
-        eng->wave_shm_host       = (q4_wave_shm_t *)rp;
-        eng->wave_shm_dsp_va     = (uint64_t)sva;
-        eng->wave_shm_bytes      = alloc_b;
-        eng->wave_shm_fd         = rfd;
-        eng->wave_shm_is_rpcmem  = true;
-        eng->wave_shm_dsp_mapped = true;
-        eng->wave_shm_va_mapped  = true;
-        return 0;
-    }
-#endif
-
-    void *hp = NULL;
-    if (posix_memalign(&hp, Q4_SPEC_WAVE_CACHELINE, alloc_b) != 0 || !hp) {
-        eng->wave_shm_alloc_failed = true;
-        return -1;
-    }
-    memset(hp, 0, alloc_b);
-    eng->wave_shm_host       = (q4_wave_shm_t *)hp;
-    eng->wave_shm_dsp_va     = (uint64_t)(uintptr_t)hp;
-    eng->wave_shm_bytes      = alloc_b;
-    eng->wave_shm_fd         = -1;
-    eng->wave_shm_is_rpcmem  = false;
-    eng->wave_shm_dsp_mapped = false;
-    eng->wave_shm_va_mapped  = false;
-    return 0;
-}
-
-typedef struct eng_wave_ple_bridge {
-    q4_engine_t         *eng;
-    const q4_wave_shm_t *shm;
-    q4_wave_ple_fetch_fn custom_fn;
-    void                *custom_user;
-    q4_wave_tokens_cb_t  user_toks_cb;
-    void                *user_toks_ctx;
-    uint32_t             init_seq_pos;
-    int32_t              init_anchor_tok; /* Committed KV input token at init_seq_pos */
-    int32_t              seed_prev2[2];   /* Committed KV input tokens at init_seq_pos-2 and init_seq_pos-1 */
-    int32_t              emitted_toks[Q4_SPEC_WAVE_SPSC_CAP]; /* Next-tokens emitted at ent.seq_pos */
-    uint32_t             n_emitted;
-} eng_wave_ple_bridge_t;
-
-static void eng_wave_record_emitted(eng_wave_ple_bridge_t *br,
-                                    const q4_wave_spsc_entry_t *entries,
-                                    uint32_t n) {
-    if (!br || !entries || n == 0u) return;
-    for (uint32_t i = 0u; i < n; i++) {
-        if (entries[i].seq_pos >= br->init_seq_pos) {
-            uint32_t off = entries[i].seq_pos - br->init_seq_pos;
-            if (off < Q4_SPEC_WAVE_SPSC_CAP) {
-                br->emitted_toks[off] = entries[i].token_id;
-                if (off + 1u > br->n_emitted) br->n_emitted = off + 1u;
-            }
-        }
-    }
-}
-
-static void eng_wave_tokens_proxy_cb(void *user,
-                                     const q4_wave_spsc_entry_t *entries,
-                                     uint32_t n) {
-    eng_wave_ple_bridge_t *br = (eng_wave_ple_bridge_t *)user;
-    eng_wave_record_emitted(br, entries, n);
-    if (br && br->user_toks_cb) {
-        br->user_toks_cb(br->user_toks_ctx, entries, n);
-    }
-}
-
-/* Lookup the exact committed KV input token at position `target_pos`:
- *   - target_pos == init_seq_pos      -> init_anchor_tok (T_P)
- *   - target_pos >  init_seq_pos      -> next-token emitted at ent.seq_pos == target_pos - 1
- *   - target_pos == init_seq_pos - 1  -> seed_prev2[1]
- *   - target_pos == init_seq_pos - 2  -> seed_prev2[0] */
-static int32_t eng_wave_lookup_prev_tok(const eng_wave_ple_bridge_t *br, uint32_t target_pos) {
-    if (!br) return -1;
-    if (target_pos == br->init_seq_pos) return br->init_anchor_tok;
-    if (target_pos > br->init_seq_pos) {
-        const uint32_t emit_pos = target_pos - 1u;
-        const uint32_t off      = emit_pos - br->init_seq_pos;
-        if (off < br->n_emitted) return br->emitted_toks[off];
-        /* Peek unread DSP SPSC entries (host has acquire visibility from req_seq!) */
-        if (br->shm) {
-            uint32_t w = atomic_load_explicit(&br->shm->spsc.write_idx, memory_order_acquire);
-            uint32_t r = atomic_load_explicit(&br->shm->spsc.read_idx, memory_order_relaxed);
-            uint32_t avail = w - r;
-            if (avail > Q4_SPEC_WAVE_SPSC_CAP) avail = Q4_SPEC_WAVE_SPSC_CAP;
-            for (uint32_t i = 0u; i < avail; i++) {
-                const q4_wave_spsc_entry_t *e = &br->shm->spsc.entries[(r + i) & Q4_SPEC_WAVE_SPSC_MASK];
-                if (e->seq_pos == emit_pos) return e->token_id;
-            }
-        }
-        return -1;
-    }
-    if (target_pos + 1u == br->init_seq_pos) return br->seed_prev2[1];
-    if (target_pos + 2u == br->init_seq_pos) return br->seed_prev2[0];
-    return -1;
-}
-
-static void eng_wave_commit_hist(q4_engine_t *eng, const eng_wave_ple_bridge_t *br) {
-    if (!eng || !br || br->n_emitted == 0u) return;
-    /* Committed KV inputs at [init_seq_pos .. init_seq_pos + n_emitted - 1] are
-     * [init_anchor_tok, emitted_toks[0 .. n_emitted - 2]] (length == n_emitted). */
-    const uint32_t n = (br->n_emitted <= Q4_SPEC_WAVE_SPSC_CAP) ? br->n_emitted : Q4_SPEC_WAVE_SPSC_CAP;
-    int32_t committed_in[Q4_SPEC_WAVE_SPSC_CAP];
-    committed_in[0] = br->init_anchor_tok;
-    for (uint32_t i = 1u; i < n; i++) {
-        committed_in[i] = br->emitted_toks[i - 1u];
-    }
-    eng_hist_record(eng, br->init_seq_pos, committed_in, n, NULL, 0u);
-}
-
-static int eng_wave_ple_fetch_cb(void *user,
-                                 uint32_t seq_pos,
-                                 const int32_t *token_ids,
-                                 uint32_t n_tokens) {
-    eng_wave_ple_bridge_t *br = (eng_wave_ple_bridge_t *)user;
-    if (!br || !br->eng || !token_ids || n_tokens == 0u || n_tokens > Q4_SPEC_WAVE_MAX_K) {
-        return Q4_WAVE_ERR_INVALID_ARG;
-    }
-    q4_engine_t *eng = br->eng;
-    eng->wave_ple_syncs++;
-    const int32_t prev_m2 = (seq_pos >= 2u) ? eng_wave_lookup_prev_tok(br, seq_pos - 2u) : -1;
-    const int32_t prev_m1 = (seq_pos >= 1u) ? eng_wave_lookup_prev_tok(br, seq_pos - 1u) : -1;
-    eng->wave_last_ple_prev2[0] = prev_m2;
-    eng->wave_last_ple_prev2[1] = prev_m1;
-    if (br->custom_fn) {
-        int rc = br->custom_fn(br->custom_user, seq_pos, token_ids, n_tokens);
-        if (rc == Q4_WAVE_OK && eng->io_scratch_host && eng->io_scratch_fd >= 0 &&
-            !eng->cfg.no_dmabuf_sync) {
-            dmabuf_sync_dir(eng->io_scratch_fd, true);
-        }
-        q4_arm64_dsb_osh();
-        return rc;
-    }
-    if (eng->engram && eng->io_scratch_host) {
-        float *ple_dst = (float *)(eng->io_scratch_host + eng->io_lo.ple_emb_off);
-        /* Exact rolling 2-token history prefix + K candidate tokens across multi-step waves */
-        int32_t hist_win[Q4_SPEC_WAVE_MAX_K + 2u];
-        hist_win[0] = prev_m2;
-        hist_win[1] = prev_m1;
-        for (uint32_t i = 0u; i < n_tokens; i++) hist_win[2u + i] = token_ids[i];
-        int job = q4_engram_prefetch_async(eng->engram, hist_win, (size_t)n_tokens + 2u,
-                                           2u, (size_t)n_tokens, ple_dst, NULL);
-        if (job < 0 || q4_engram_wait(eng->engram, job) != 0) {
-            return Q4_WAVE_ERR_INTERNAL;
-        }
-        if (eng->io_scratch_fd >= 0 && !eng->cfg.no_dmabuf_sync) {
-            dmabuf_sync_dir(eng->io_scratch_fd, true);
-        }
-        q4_arm64_dsb_osh();
-        return Q4_WAVE_OK;
-    }
-    return Q4_WAVE_OK;
-}
-
-int q4_engine_run_spec_wave(q4_engine_t *eng,
-                            int32_t anchor_token_id,
-                            uint32_t seq_pos,
-                            uint32_t max_steps,
-                            uint32_t max_new_tokens,
-                            const q4_wave_sample_cfg_t *sample_cfg_opt,
-                            const q4_wave_dspark_cfg_t *dspark_cfg_opt,
-                            bool want_ple_sync,
-                            q4_wave_ple_fetch_fn custom_ple_fn_opt,
-                            void *custom_ple_user_opt,
-                            q4_wave_tokens_cb_t on_tokens_cb_opt,
-                            void *on_tokens_user_opt,
-                            q4_wave_result_t *out_result) {
-    if (out_result) memset(out_result, 0, sizeof(*out_result));
-    if (!eng || !q4_engine_supports_spec_wave(eng)) return -1;
-
-    const uint32_t vocab = eng->hw.vocab_size;
-    if (vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB) return -1;
-    if (ensure_wave_shm_buf(eng) != 0) return -1;
-
-    if (!eng->wave_host_inited || eng->wave_host_ctx.sample_cfg.vocab_size != vocab) {
-        const bool is_16gb = !q4_engine_is_ufs_spill_mode(eng);
-        if (q4_wave_host_init(&eng->wave_host_ctx, vocab, is_16gb, 3.5f) != Q4_WAVE_OK) {
-            return -1;
-        }
-        eng->wave_host_inited = true;
-    }
-    if (sample_cfg_opt && q4_wave_host_set_sampling(&eng->wave_host_ctx, sample_cfg_opt) != Q4_WAVE_OK) {
-        return -1;
-    }
-    if (dspark_cfg_opt && q4_wave_host_set_dspark(&eng->wave_host_ctx, dspark_cfg_opt) != Q4_WAVE_OK) {
-        return -1;
-    }
-
-    q4_wave_shm_t *shm = eng->wave_shm_host;
-    if (q4_wave_host_prepare_wave(&eng->wave_host_ctx, shm, anchor_token_id,
-                                  seq_pos, max_steps, max_new_tokens, 0ULL) != Q4_WAVE_OK) {
-        return -1;
-    }
-
-    eng_wave_ple_bridge_t ple_br;
-    memset(&ple_br, 0, sizeof(ple_br));
-    ple_br.eng             = eng;
-    ple_br.shm             = shm;
-    ple_br.custom_fn       = custom_ple_fn_opt;
-    ple_br.custom_user     = custom_ple_user_opt;
-    ple_br.user_toks_cb    = on_tokens_cb_opt;
-    ple_br.user_toks_ctx   = on_tokens_user_opt;
-    ple_br.init_seq_pos    = seq_pos;
-    ple_br.init_anchor_tok = anchor_token_id;
-    if (seq_pos <= (uint32_t)eng->hist_len && eng->hist_tokens) {
-        ple_br.seed_prev2[0] = (seq_pos >= 2u) ? eng->hist_tokens[seq_pos - 2u] : -1;
-        ple_br.seed_prev2[1] = (seq_pos >= 1u) ? eng->hist_tokens[seq_pos - 1u] : -1;
-    } else {
-        ple_br.seed_prev2[0] = (eng->hist_len >= 2u && eng->hist_tokens)
-                             ? eng->hist_tokens[eng->hist_len - 2u] : eng->last_ngram[0];
-        ple_br.seed_prev2[1] = (eng->hist_len >= 1u && eng->hist_tokens)
-                             ? eng->hist_tokens[eng->hist_len - 1u] : eng->last_ngram[1];
-    }
-
-    if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
-        uint32_t eff_k = Q4_SPEC_WAVE_MAX_K;
-        if (eng->dsp_max_batch_k > 0u && eng->dsp_max_batch_k < eff_k) eff_k = eng->dsp_max_batch_k;
-        if (Q4_MAX_VERIFY_K < eff_k) eff_k = Q4_MAX_VERIFY_K;
-        const bool do_ple = want_ple_sync && (eng->engram != NULL || custom_ple_fn_opt != NULL);
-        const uint64_t ple_va = do_ple ? (eng->io_scratch_dsp + eng->io_lo.ple_emb_off) : 0ULL;
-
-        uint32_t extra_flags = 0u;
-        if (eng->cfg.dsp_ref_c_kernels) extra_flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-        if (eng->cfg.nop_perturb)       extra_flags |= Q4_STEP_FLAG_NOP_PERTURB;
-
-        q4_cmd_t cmd, cmd_ovl;
-        if (q4_engine_spec_wave_build_cmd(eng->wave_shm_dsp_va,
-                                          eng->io_scratch_dsp + eng->io_lo.logits_out_off,
-                                          eff_k, vocab, ple_va, do_ple, false /* FP32 PLE */,
-                                          extra_flags, &cmd) != 0) {
-            return -1;
-        }
-        const q4_cmd_t *wave_cmd = eng_apply_cmd_accel_overrides(eng, &cmd, &cmd_ovl);
-        q4_arm64_dsb_osh();
-
-        q4_cpl_t cpl;
-        memset(&cpl, 0, sizeof(cpl));
-        const uint64_t timeout_ms = (uint64_t)(shm->ctrl.deadline_us / 1000u) + 5000ULL;
-        const _Atomic bool *loop_exited_ptr = NULL;
-        const _Atomic int  *loop_rc_ptr     = NULL;
-#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
-        loop_exited_ptr = &eng->ring_loop_exited;
-        loop_rc_ptr     = &eng->ring_loop_rc;
-#endif
-        int prc = q4_ipc_ring_submit_and_pump_wave(
-            eng->ring, eng->ecache, eng->kv_paged ? &eng->kv_mb_ctx : NULL,
-            eng->engram, &eng->wave_host_ctx, shm,
-            do_ple ? eng_wave_ple_fetch_cb : NULL, &ple_br,
-            eng_wave_tokens_proxy_cb, &ple_br,
-            wave_cmd, &cpl, &eng->abort_flag, loop_exited_ptr, loop_rc_ptr, timeout_ms);
-        if (prc != Q4_OK) {
-            log_dsp_cmd_fail(eng, "Q4_OP_AUTONOMOUS_SPEC_WAVE", wave_cmd, prc, &cpl);
-            return -1;
-        }
-        q4_wave_spsc_entry_t rem_ent[64];
-        uint32_t rem_n = 0u;
-        int rrc = q4_wave_host_reap_wave(&eng->wave_host_ctx, shm, rem_ent, 64u, &rem_n);
-        if (rem_n > 0u) {
-            eng_wave_tokens_proxy_cb(&ple_br, rem_ent, rem_n);
-        }
-        eng_wave_commit_hist(eng, &ple_br);
-        if (out_result) *out_result = shm->result;
-        if (shm->result.final_seq_pos > eng->kv_pos) {
-            eng->kv_pos     = shm->result.final_seq_pos;
-            eng->last_token = shm->result.final_anchor_token;
-        }
-        return (rrc == Q4_WAVE_OK) ? 0 : -1;
-    }
-
-    /* Deterministic host/CPU-ref wave execution exercising Layer-1 PLE handshake & SPSC stream */
-    const uint32_t steps = shm->ctrl.max_steps;
-    const uint32_t max_tok = shm->ctrl.max_new_tokens;
-    const uint32_t max_d = q4_engine_dflash2_max_draft(eng);
-    const uint32_t eff_k = (shm->dspark_cfg.max_k <= (max_d + 1u))
-                         ? shm->dspark_cfg.max_k : (max_d + 1u);
-    int32_t cur_anc = anchor_token_id;
-    uint32_t cur_pos = seq_pos;
-    uint32_t tot_emit = 0u, tot_draft = 0u, tot_acc = 0u, steps_done = 0u;
-    uint32_t exit_r = (uint32_t)Q4_WAVE_EXIT_COMPLETED;
-    int status_r = Q4_WAVE_OK;
-    uint32_t ple_seq = 0u;
-
-    atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_RUNNING, memory_order_release);
-    for (uint32_t s = 0u; s < steps && tot_emit < max_tok; s++) {
-        if (atomic_load_explicit(&eng->abort_flag, memory_order_acquire) ||
-            atomic_load_explicit(&shm->ctrl.host_preempt, memory_order_acquire) != 0u) {
-            exit_r = (uint32_t)Q4_WAVE_EXIT_PREEMPTED;
-            break;
-        }
-        uint32_t rem = max_tok - tot_emit;
-        uint32_t k = eff_k;
-        if (k > rem) k = rem;
-        if (k == 0u) break;
-        int32_t cand_toks[Q4_SPEC_WAVE_MAX_K];
-        cand_toks[0] = cur_anc;
-        for (uint32_t i = 1u; i < k; i++) {
-            uint64_t h = mix64(eng->cur_state_hash ^ ((uint64_t)(cur_pos + i) << 16) ^ (uint64_t)(uint32_t)cand_toks[i - 1u]);
-            cand_toks[i] = (int32_t)(h % (uint64_t)vocab);
-        }
-        /* Exercise exact Layer-1 [0,1)/[1,n_layers) PLE mailbox req_seq -> ack_seq handshake */
-        if (want_ple_sync) {
-            shm->ple_mb.wave_step = s;
-            shm->ple_mb.seq_pos   = cur_pos;
-            shm->ple_mb.n_tokens  = k;
-            for (uint32_t i = 0u; i < k; i++) shm->ple_mb.token_ids[i] = cand_toks[i];
-            atomic_store_explicit(&shm->ple_mb.req_seq, ++ple_seq, memory_order_release);
-            (void)q4_wave_host_service_ple_mailbox(&eng->wave_host_ctx, shm,
-                                                   eng_wave_ple_fetch_cb, &ple_br);
-            if (atomic_load_explicit(&shm->ple_mb.ack_seq, memory_order_acquire) != ple_seq ||
-                shm->ple_mb.last_status != 0u || shm->ple_mb.last_fetched_count < k) {
-                exit_r   = (uint32_t)Q4_WAVE_EXIT_ERROR;
-                status_r = Q4_WAVE_ERR_INTERNAL;
-                break;
-            }
-        }
-        /* Push drafted+bonus tokens into SPSC ring and drain live */
-        uint32_t w = atomic_load_explicit(&shm->spsc.write_idx, memory_order_relaxed);
-        for (uint32_t i = 0u; i < k; i++) {
-            int32_t emit_tok = (i + 1u < k) ? cand_toks[i + 1u]
-                             : (int32_t)(mix64(eng->cur_state_hash ^ (uint64_t)(cur_pos + k)) % (uint64_t)vocab);
-            q4_wave_spsc_entry_t ent;
-            ent.token_id   = emit_tok;
-            ent.seq_pos    = cur_pos + i;
-            ent.wave_step  = (uint16_t)s;
-            ent.draft_slot = (i + 1u < k) ? (uint16_t)i : 0xFFFFu;
-            ent.flags      = (i + 1u < k) ? Q4_WAVE_TOK_FLAG_ACCEPTED_DRAFT
-                                          : Q4_WAVE_TOK_FLAG_BONUS_OR_RESAMP;
-            shm->spsc.entries[(w + i) & Q4_SPEC_WAVE_SPSC_MASK] = ent;
-            cur_anc = emit_tok;
-        }
-        atomic_store_explicit(&shm->spsc.write_idx, w + k, memory_order_release);
-        {
-            q4_wave_spsc_entry_t drained[Q4_SPEC_WAVE_MAX_K];
-            uint32_t dg = q4_wave_host_poll_spsc(shm, drained, Q4_SPEC_WAVE_MAX_K);
-            if (dg > 0u) eng_wave_tokens_proxy_cb(&ple_br, drained, dg);
-        }
-        shm->result.traces[s].step_idx        = s;
-        shm->result.traces[s].planned_k       = k;
-        shm->result.traces[s].n_drafted       = (k > 1u) ? (k - 1u) : 0u;
-        shm->result.traces[s].n_accepted      = (k > 1u) ? (k - 1u) : 0u;
-        shm->result.traces[s].n_emitted       = k;
-        shm->result.traces[s].next_anchor_tok = cur_anc;
-        shm->result.traces[s].hmx_cliff_hit   = (k >= Q4_SPEC_WAVE_HMX_CLIFF_K) ? 1u : 0u;
-        tot_draft += (k > 1u) ? (k - 1u) : 0u;
-        tot_acc   += (k > 1u) ? (k - 1u) : 0u;
-        tot_emit  += k;
-        cur_pos   += k;
-        steps_done++;
-    }
-    atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_EXITED, memory_order_release);
-
-    shm->result.magic               = Q4_SPEC_WAVE_MAGIC;
-    shm->result.version             = Q4_SPEC_WAVE_ABI_VERSION;
-    shm->result.wave_id             = shm->ctrl.wave_id;
-    shm->result.exit_reason         = exit_r;
-    shm->result.status              = status_r;
-    shm->result.steps_executed      = steps_done;
-    shm->result.total_drafted       = tot_draft;
-    shm->result.total_accepted      = tot_acc;
-    shm->result.total_emitted       = tot_emit;
-    shm->result.final_seq_pos       = cur_pos;
-    shm->result.final_anchor_token  = cur_anc;
-    shm->result.rtt_saved_count     = (steps_done > 1u) ? (steps_done - 1u) : 0u;
-    shm->result.mean_accepted_len   = steps_done ? ((float)tot_emit / (float)steps_done) : 0.0f;
-    shm->result.updated_accept_ema  = eng->wave_host_ctx.dspark_cfg.accept_rate_ema;
-    shm->result.updated_hit_rate_ema = eng->wave_host_ctx.dspark_cfg.ram_hit_rate_ema;
-
-    q4_wave_spsc_entry_t rem_ent[64];
-    uint32_t rem_n = 0u;
-    int rrc = q4_wave_host_reap_wave(&eng->wave_host_ctx, shm, rem_ent, 64u, &rem_n);
-    if (rem_n > 0u) {
-        eng_wave_tokens_proxy_cb(&ple_br, rem_ent, rem_n);
-    }
-    eng_wave_commit_hist(eng, &ple_br);
-    if (out_result) *out_result = shm->result;
-    eng->kv_pos     = cur_pos;
-    eng->last_token = cur_anc;
-    return (rrc == Q4_WAVE_OK) ? 0 : -1;
-}
-
-void q4_engine_wave_last_ple_prev2(const q4_engine_t *eng, int32_t out_prev2[2]) {
-    if (!out_prev2) return;
-    if (!eng) { out_prev2[0] = -1; out_prev2[1] = -1; return; }
-    out_prev2[0] = eng->wave_last_ple_prev2[0];
-    out_prev2[1] = eng->wave_last_ple_prev2[1];
-}
 
 size_t q4_engine_copy_live_hist(const q4_engine_t *eng, int32_t *out_toks, size_t cap) {
     if (!eng || !eng->hist_tokens || eng->hist_len == 0u) return 0u;
@@ -30496,7 +28904,6 @@ int q4_engine_href_attach_external_ctx(q4_engine_t *eng,
                         Q4_DSP_CAP_TREE_VERIFY_K8 |
                         Q4_DSP_CAP_ASTRA_TREE_K8 |
                         Q4_DSP_CAP_HC_FFN_PREFETCH |
-                        Q4_DSP_CAP_DFLY2 |
                         Q4_DSP_CAP_MOE_CECAR_ACE;
     if (q4_engine_spec_commit_and_draft != NULL) {
         eng->dsp_caps |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT;
@@ -30504,16 +28911,6 @@ int q4_engine_href_attach_external_ctx(q4_engine_t *eng,
     if (ectx->df_hdr != NULL) {
         eng->has_df_mapped  = true;
         eng->hw.has_dflash2 = true;
-    }
-    if (ectx->dfly2.loaded) {
-        memcpy(&eng->dfly2_hdr, &ectx->dfly2.hdr, sizeof(eng->dfly2_hdr));
-        eng->dfly2_file_bytes     = ectx->dfly2.hdr.total_file_bytes;
-        eng->has_dfly2_mapped     = true;
-        eng->hw.has_dfly2         = true;
-        eng->hw.dfly2_variant_id  = ectx->dfly2.hdr.variant_id;
-        eng->hw.dfly2_n_layers    = ectx->dfly2.hdr.n_layers;
-        eng->hw.dfly2_bytes       = ectx->dfly2.hdr.total_file_bytes;
-        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
     }
     if (hdr) {
         eng->rm_hdr        = *hdr;

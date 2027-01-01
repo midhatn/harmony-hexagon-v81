@@ -18,7 +18,6 @@
 #include "q4_iq_tables.h"
 #include "q4_dma_pace.h"
 #include "q4_lmhead_w2.h"
-#include "q4_dfly2.h"
 
 #ifndef Q4_STEP_FLAG_EMBD_OVERRIDE
 #define Q4_STEP_FLAG_EMBD_OVERRIDE  (1u << 18)
@@ -1145,8 +1144,6 @@ typedef struct q4_engine_ctx_s {
     } agent_rt;
     /* Sticky first non-OK sub-megakernel barrier error captured by void-returning helpers (#303-7). */
     int                     submk_err;
-    /* EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter runtime (0 B heap when unloaded!). */
-    q4_dfly2_rt_t           dfly2;
     /* v4.1 GAP-6: Live On-DSP CECAR + Card-3 Primal-Dual LRU + ACE Eq. 4 MoE policy
      * (+0 B heap unless Q4AC 20 KiB GSP table is configured; 0-ULP bypass when OFF/pinned!). */
     struct {

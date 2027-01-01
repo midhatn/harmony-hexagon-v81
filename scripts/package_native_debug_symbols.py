@@ -70,11 +70,6 @@ JNI_SYMBOL_TARGETS: Tuple[Tuple[str, str, str], ...] = (
         "src_ocr/build/libharmony_ocr_engine.so",
         "src_ocr/build/symbols/arm64-v8a/libharmony_ocr_engine.so.dbg",
     ),
-    (
-        "libharmony_reflex_engine.so",
-        "src_reflex/build/libharmony_reflex_engine.so",
-        "src_reflex/build/symbols/arm64-v8a/libharmony_reflex_engine.so.dbg",
-    ),
 )
 
 

@@ -4817,9 +4817,12 @@ int q4_img_gemm_prep_rowslice_out(const q4_img_weight_ref_t *w_full,
         sub_w.base_va64 += (uint64_t)row_start * (uint64_t)K * 2ULL;
     } else if (w_full->qtype == Q4_IMG_QT_FP8_E4M3 ||
                (w_full->qtype == Q4_QT_HVX_Q8_G64 && w_full->layout_mode == Q4_LAYOUT_ROW_MAJOR)) {
+        const uint32_t sg = (w_full->qtype == Q4_IMG_QT_FP8_E4M3) ? w_full->scale_group : 0u;
+        if (sg != 0u && (sg != 64u || (K & 63u) != 0u)) {
+            return Q4_ERR_INVALID_ARG;
+        }
         const uint64_t full_sc_off = ((uint64_t)w_full->n_rows * (uint64_t)K + 127ULL) & ~127ULL;
-        const uint32_t s_per_row   = (w_full->qtype == Q4_IMG_QT_FP8_E4M3 && w_full->scale_group == 64u)
-                                   ? (K >> 6) : 1u;
+        const uint32_t s_per_row   = (sg == 64u) ? (K >> 6) : 1u;
         override_sc     = w_full->base_va64 + full_sc_off +
                           (uint64_t)row_start * (uint64_t)s_per_row * 4ULL;
         sub_w.base_va64 = w_full->base_va64 + (uint64_t)row_start * (uint64_t)K;

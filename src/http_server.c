@@ -591,8 +591,8 @@ typedef struct chat_req {
     bool                  has_effort;
     bool                  effort_auto;
     q4_think_effort_t     effort;
-    bool                  has_reflex_override;
-    bool                  reflex_override_val;
+    bool                  has_effort_auto;
+    /* harmony_reflex_fastpath removed in v5.0 */
     bool                  preserve_thinking;
     bool                  has_think_open_newline;
     bool                  think_open_newline;
@@ -1669,12 +1669,6 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                     j_skip_value(&c, 1);
                 }
             }
-        } else if (strcmp(key, "harmony_reflex_fastpath") == 0) {
-            bool b = false;
-            if (j_parse_bool(&c, &b)) {
-                r->has_reflex_override = true;
-                r->reflex_override_val = b;
-            } else j_skip_value(&c, 1);
         } else if (strcmp(key, "spec_mode") == 0 || strcmp(key, "spec") == 0) {
             char *v = j_parse_string(&c);
             if (v) { (void)q4_spec_from_str(v, &r->gp.spec_mode); free(v); }
@@ -2338,7 +2332,26 @@ static void send_http_resp(int fd, int status, const char *status_txt,
                       "Cache-Control: no-cache\r\n"
                       "Connection: close\r\n\r\n",
                       status, status_txt, ctype, blen, cors);
-    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)send_all(fd, hdr, (size_t)hn);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        /* #416: Retry without optional CORS headers before failing closed; never emit raw unframed body. */
+        hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Connection: close\r\n\r\n",
+                      status, status_txt ? status_txt : "Error",
+                      ctype ? ctype : "application/octet-stream", blen);
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+            static const char k_fallback_500[] =
+                "HTTP/1.1 500 Internal Server Error\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            (void)send_all(fd, k_fallback_500, sizeof(k_fallback_500) - 1u);
+            return;
+        }
+    }
+    if (!send_all(fd, hdr, (size_t)hn)) return;
     if (body && blen > 0) (void)send_all(fd, body, blen);
 }
 
@@ -3030,7 +3043,21 @@ static void send_http_503_suspended(const q4_http_server_t *srv, int fd) {
                       sizeof(k_body) - 1u,
                       (unsigned long long)epoch,
                       cors);
-    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)send_all(fd, hdr, (size_t)hn);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        /* #416: Retry without optional CORS headers; never send raw body without valid HTTP header. */
+        hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 503 Service Unavailable\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %zu\r\n"
+                      "X-Harmony-Dispatch: not-dispatched\r\n"
+                      "X-Harmony-Engine-Epoch: %llu\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Connection: close\r\n\r\n",
+                      sizeof(k_body) - 1u,
+                      (unsigned long long)epoch);
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return;
+    }
+    if (!send_all(fd, hdr, (size_t)hn)) return;
     (void)send_all(fd, k_body, sizeof(k_body) - 1u);
 }
 
@@ -3061,7 +3088,20 @@ static void send_http_413_too_large(const q4_http_server_t *srv, int fd, size_t 
                       "Cache-Control: no-cache\r\n"
                       "Connection: close\r\n\r\n",
                       bn, (unsigned long long)epoch, cors);
-    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)send_all(fd, hdr, (size_t)hn);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        /* #416: Retry without optional CORS headers; never send raw body without valid HTTP header. */
+        hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 413 Payload Too Large\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %d\r\n"
+                      "X-Harmony-Dispatch: not-dispatched\r\n"
+                      "X-Harmony-Engine-Epoch: %llu\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Connection: close\r\n\r\n",
+                      bn, (unsigned long long)epoch);
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return;
+    }
+    if (!send_all(fd, hdr, (size_t)hn)) return;
     (void)send_all(fd, body, (size_t)bn);
 }
 
@@ -4092,161 +4132,9 @@ static int32_t encode_http_chat_ex(q4_tokenizer_t *tok, const chat_req_t *req,
 }
 
 typedef struct http_v8_hdr_opts {
-    bool has_reflex_hdr;
-    bool reflex_hdr_val;
     bool has_auto_effort_hdr;
     bool auto_effort_hdr_val;
-    bool has_use_notes_hdr;
-    bool use_notes_hdr_val;
-    bool has_noise_gate_hdr;
-    bool noise_gate_hdr_val;
 } http_v8_hdr_opts_t;
-
-static void http_apply_v8_prefill_noise_gate(q4_v8_endpoints_t *ep,
-                                             const http_v8_hdr_opts_t *v8_hdr,
-                                             chat_req_t *req) {
-    if (!req) return;
-    if (!q4_v8_ep_is_noise_gate_active(ep,
-                                       v8_hdr && v8_hdr->has_noise_gate_hdr,
-                                       v8_hdr && v8_hdr->noise_gate_hdr_val)) {
-        return;
-    }
-    for (size_t i = 0u; i < req->n_msgs; i++) {
-        if (req->msgs[i].n_parts > 0u) {
-            bool any_changed = false;
-            for (size_t j = 0u; j < req->msgs[i].n_parts; j++) {
-                if (req->msgs[i].parts[j].kind == Q4_PART_TEXT &&
-                    req->msgs[i].parts[j].text_or_uri) {
-                    size_t plen = strlen(req->msgs[i].parts[j].text_or_uri);
-                    char *comp = NULL;
-                    if (q4_v8_ep_compact_noise_for_prefill(ep, req->msgs[i].parts[j].text_or_uri,
-                                                           plen, &comp, NULL, NULL, NULL) == 1 && comp) {
-                        free(req->msgs[i].parts[j].text_or_uri);
-                        req->msgs[i].parts[j].text_or_uri = comp;
-                        any_changed = true;
-                    }
-                }
-            }
-            if (any_changed) {
-                sbuf_t rebuilt = {0};
-                for (size_t j = 0u; j < req->msgs[i].n_parts; j++) {
-                    if (req->msgs[i].parts[j].kind == Q4_PART_TEXT &&
-                        req->msgs[i].parts[j].text_or_uri) {
-                        sbuf_puts(&rebuilt, req->msgs[i].parts[j].text_or_uri);
-                    }
-                }
-                char *new_c = rebuilt.data ? rebuilt.data : strdup("");
-                if (new_c) {
-                    free(req->msgs[i].content);
-                    req->msgs[i].content = new_c;
-                } else {
-                    sbuf_free(&rebuilt);
-                }
-            }
-        } else if (req->msgs[i].content) {
-            size_t clen = strlen(req->msgs[i].content);
-            char *comp = NULL;
-            if (q4_v8_ep_compact_noise_for_prefill(ep, req->msgs[i].content, clen,
-                                                   &comp, NULL, NULL, NULL) == 1 && comp) {
-                free(req->msgs[i].content);
-                req->msgs[i].content = comp;
-            }
-        }
-    }
-}
-
-static void http_apply_v8_auto_notes_inject(q4_v8_endpoints_t *ep,
-                                            const http_v8_hdr_opts_t *v8_hdr,
-                                            chat_req_t *req) {
-    if (!ep || !req || req->n_msgs == 0u) return;
-    if (!q4_v8_ep_is_auto_notes_active(ep,
-                                       v8_hdr && v8_hdr->has_use_notes_hdr,
-                                       v8_hdr && v8_hdr->use_notes_hdr_val)) {
-        return;
-    }
-    const owned_msg_t *last_u = NULL;
-    for (size_t i = 0u; i < req->n_msgs; i++) {
-        if (req->msgs[i].role && strcmp(req->msgs[i].role, "user") == 0) {
-            last_u = &req->msgs[i];
-        }
-    }
-    if (!last_u) return;
-
-    sbuf_t qbuf = {0};
-    const char *qtxt = NULL;
-    size_t qlen = 0u;
-    if (last_u->content && last_u->content[0]) {
-        qtxt = last_u->content;
-        qlen = strlen(qtxt);
-    } else if (last_u->n_parts > 0u) {
-        for (size_t j = 0u; j < last_u->n_parts; j++) {
-            if (last_u->parts[j].kind == Q4_PART_TEXT && last_u->parts[j].text_or_uri) {
-                if (qbuf.len > 0u) sbuf_append(&qbuf, "\n", 1u);
-                sbuf_puts(&qbuf, last_u->parts[j].text_or_uri);
-            }
-        }
-        qtxt = qbuf.data;
-        qlen = qbuf.len;
-    }
-    if (!qtxt || qlen == 0u) {
-        sbuf_free(&qbuf);
-        return;
-    }
-
-    char *nblk = NULL;
-    size_t nblk_len = 0u;
-    int irc = q4_v8_ep_build_notes_prompt_block(ep, qtxt, qlen, 0u, 0u, &nblk, &nblk_len);
-    sbuf_free(&qbuf);
-    if (irc != 1 || !nblk || nblk_len == 0u) {
-        free(nblk);
-        return;
-    }
-
-    if (req->msgs[0].role && strcmp(req->msgs[0].role, "system") == 0) {
-        const char *old = req->msgs[0].content ? req->msgs[0].content : "";
-        size_t olen = strlen(old);
-        size_t sep  = (olen > 0u) ? 2u : 0u;
-        char *comb = (char *)malloc(olen + sep + nblk_len + 1u);
-        if (comb) {
-            if (olen > 0u) {
-                memcpy(comb, old, olen);
-                comb[olen]      = '\n';
-                comb[olen + 1u] = '\n';
-            }
-            memcpy(comb + olen + sep, nblk, nblk_len + 1u);
-            free(req->msgs[0].content);
-            req->msgs[0].content = comb;
-        }
-        if (req->msgs[0].n_parts > 0u) {
-            char *pstr = (char *)malloc(sep + nblk_len + 1u);
-            if (pstr) {
-                if (sep > 0u) {
-                    pstr[0] = '\n';
-                    pstr[1] = '\n';
-                }
-                memcpy(pstr + sep, nblk, nblk_len + 1u);
-                (void)msg_push_part(&req->msgs[0], Q4_PART_TEXT, pstr);
-            }
-        }
-        free(nblk);
-        return;
-    }
-
-    if (!req_ensure_msg_cap(req, req->n_msgs + 1u, false)) {
-        free(nblk);
-        return;
-    }
-    char *srole = strdup("system");
-    if (!srole) {
-        free(nblk);
-        return;
-    }
-    memmove(&req->msgs[1], &req->msgs[0], req->n_msgs * sizeof(owned_msg_t));
-    memset(&req->msgs[0], 0, sizeof(owned_msg_t));
-    req->msgs[0].role    = srole;
-    req->msgs[0].content = nblk;
-    req->n_msgs++;
-}
 
 static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size_t blen,
                            http_api_proto_t proto,
@@ -4280,24 +4168,17 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         return;
     }
 
-    /* Harmony V8 Opt-In Prefill Noise Gate (#208) & Bilingual Notes Auto-Injection (#204) */
-    http_apply_v8_prefill_noise_gate(srv->v8_ep, v8_hdr, &req);
-    http_apply_v8_auto_notes_inject(srv->v8_ep, v8_hdr, &req);
-
-    /* Harmony V8 Orchestrator: Stage A (Tier-0 Reflex <1ms, 0 NPU cycles) & Stage B (Auto Effort) */
+    /* Harmony V8 Orchestrator: Automatic `reasoning_effort: "auto"` Bilingual Router (#190) */
     if (srv->v8_orch) {
         const owned_msg_t *last_u = NULL;
-        uint32_t n_user_msgs = 0u;
-        bool has_sys_override = false;
         bool has_tool_turn = false;
         size_t prior_bytes = 0u;
+        uint32_t n_user_msgs = 0u;
         for (size_t i = 0u; i < req.n_msgs; i++) {
             const char *rl = req.msgs[i].role ? req.msgs[i].role : "";
             if (strcmp(rl, "user") == 0) {
-                n_user_msgs++;
                 last_u = &req.msgs[i];
-            } else if (strcmp(rl, "system") == 0 || strcmp(rl, "developer") == 0) {
-                has_sys_override = true;
+                n_user_msgs++;
             } else if (strcmp(rl, "tool") == 0) {
                 has_tool_turn = true;
             }
@@ -4323,79 +4204,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             }
         }
 
-        /* Stage A: Fail-closed Tier-0 Bilingual Reflex Bypass (0 NPU cycles!) */
-        if (proto == PROTO_OPENAI_CHAT) {
-            q4_v8_reflex_req_t rreq;
-            memset(&rreq, 0, sizeof(rreq));
-            rreq.user_prompt            = user_txt;
-            rreq.user_prompt_len        = user_txt_len;
-            rreq.n_messages             = (uint32_t)req.n_msgs;
-            rreq.n_user_messages        = n_user_msgs;
-            rreq.n_content_parts        = (req.n_msgs == 1u && last_u) ? (uint32_t)last_u->n_parts : 0u;
-            rreq.n_tools                = (uint32_t)req.n_tools +
-                                          ((last_u && (last_u->n_tool_calls > 0u || last_u->tool_call_id)) ? 1u : 0u);
-            rreq.n_images               = (uint32_t)req.n_images;
-            rreq.n_videos               = (uint32_t)req.n_videos;
-            rreq.has_system_override    = has_sys_override;
-            rreq.has_grammar_constraint = (req.gp.grammar_mode != Q4_GRAMMAR_OFF);
-            rreq.want_logprobs          = req.want_logprobs;
-            if (req.has_reflex_override) {
-                rreq.force_enable_for_req  = req.reflex_override_val;
-                rreq.force_disable_for_req = !req.reflex_override_val;
-            } else if (v8_hdr && v8_hdr->has_reflex_hdr) {
-                rreq.force_enable_for_req  = v8_hdr->reflex_hdr_val;
-                rreq.force_disable_for_req = !v8_hdr->reflex_hdr_val;
-            }
-
-            q4_v8_reflex_decision_t rdec;
-            if (q4_v8_orchestrator_try_reflex(srv->v8_orch, &rreq, &rdec)) {
-                uint64_t rseq = atomic_fetch_add_explicit(&srv->req_seq, 1ULL, memory_order_relaxed) + 1ULL;
-                char rcid[48];
-                snprintf(rcid, sizeof(rcid), "chatcmpl-q4-%llu", (unsigned long long)rseq);
-                const long rcreated = (long)time(NULL);
-                if (req.stream) {
-                    char sse_buf[4096];
-                    int sbn = q4_v8_format_reflex_completion_sse(
-                        rcid, rcreated, srv->model_copy, &rdec,
-                        req.stream_include_usage, sse_buf, sizeof(sse_buf));
-                    if (sbn > 0) {
-                        char cors[768];
-                        cors[0] = '\0';
-                        int cn = http_format_cors_hdrs(cors, sizeof(cors), false);
-                        if (cn < 0 || (size_t)cn >= sizeof(cors)) cors[0] = '\0';
-                        char shdr[1280];
-                        int shn = snprintf(shdr, sizeof(shdr),
-                                           "HTTP/1.1 200 OK\r\n"
-                                           "Content-Type: text/event-stream; charset=utf-8\r\n"
-                                           "Cache-Control: no-cache\r\n"
-                                           "X-Accel-Buffering: no\r\n"
-                                           "%s"
-                                           "Connection: close\r\n\r\n",
-                                           cors);
-                        if (shn > 0 && (size_t)shn < sizeof(shdr) &&
-                            send_all(fd, shdr, (size_t)shn)) {
-                            (void)send_all(fd, sse_buf, (size_t)sbn);
-                        }
-                        sbuf_free(&user_txt_buf);
-                        chat_req_free(&req);
-                        return;
-                    }
-                } else {
-                    char jbuf[4096];
-                    int jn = q4_v8_format_reflex_completion_json(
-                        rcid, rcreated, srv->model_copy, &rdec, jbuf, sizeof(jbuf));
-                    if (jn > 0) {
-                        send_http_resp(fd, 200, "OK", "application/json; charset=utf-8",
-                                       jbuf, (size_t)jn);
-                        sbuf_free(&user_txt_buf);
-                        chat_req_free(&req);
-                        return;
-                    }
-                }
-            }
-        }
-
-        /* Stage B: Automatic `reasoning_effort: "auto"` Fail-Upward Bilingual Router (#190) */
+        /* Automatic `reasoning_effort: "auto"` Fail-Upward Bilingual Router (#190) */
         const bool explicit_user_override =
             (req.has_effort && !req.effort_auto) ||
             (req.has_enable_thinking && !req.enable_thinking);
@@ -4791,14 +4600,6 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
                            "Failed to encode chat messages (invalid role, tools schema, or tool_calls arguments)");
         return;
-    }
-
-    if (srv->v8_orch && prompt_ids && n_prompt > 0 && n_vis_spans == 0u) {
-        /* Stage C (#183): Zero-loss Radix Prefix lookup & bounded PLD+ context ingest (text-only) */
-        (void)q4_v8_orchestrator_radix_match(srv->v8_orch, prompt_ids, (uint32_t)n_prompt,
-                                             NULL, 0u, NULL);
-        (void)q4_v8_orchestrator_pld_ingest(srv->v8_orch, prompt_ids, (size_t)n_prompt,
-                                            Q4_SPEC_TURBO_SRC_PROMPT, 0u);
     }
 
     if (!gen_locked) {
@@ -5334,11 +5135,6 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
                                   !atomic_load_explicit(&srv->suspended, memory_order_acquire));
     if (is_engine_fault) {
         atomic_store_explicit(&srv->engine_fault, true, memory_order_release);
-    } else if (srv->v8_orch && prompt_ids && cur_n_prompt > 0u && n_vis_spans == 0u &&
-               !sc.peer_disconnected && fr != Q4_FINISH_ERROR && fr != Q4_FINISH_ABORT &&
-               !atomic_load_explicit(&srv->deferred_shrink_v8_reset, memory_order_acquire)) {
-        (void)q4_v8_orchestrator_radix_insert(srv->v8_orch, prompt_ids, NULL,
-                                              cur_n_prompt, 0ULL, NULL);
     }
     if (!is_engine_fault && chat_pda && gen_still_locked && srv->eng &&
         prompt_ids && cur_n_prompt > 0u && n_vis_spans == 0u &&
@@ -6196,7 +5992,18 @@ static void send_http_401(int fd) {
                       "%s"
                       "Connection: close\r\n\r\n",
                       strlen(body), cors);
-    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)send_all(fd, hdr, (size_t)hn);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        /* #416: Retry without optional CORS headers; never send raw body without valid HTTP header. */
+        hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 401 Unauthorized\r\n"
+                      "Content-Type: application/json\r\n"
+                      "WWW-Authenticate: Bearer\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      strlen(body));
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return;
+    }
+    if (!send_all(fd, hdr, (size_t)hn)) return;
     (void)send_all(fd, body, strlen(body));
 }
 
@@ -6769,23 +6576,6 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                 memcpy(pv, v, vl);
                 pv[vl] = '\0';
                 agent_prio = q4_agent_parse_prio(pv, Q4_AGENT_PRIO_P0_USER_VOICE);
-            } else if ((llen >= 20u && strncasecmp(h, "X-Harmony-V8-Reflex:", 20) == 0) ||
-                       (llen >= 26u && strncasecmp(h, "X-Harmony-Reflex-Fastpath:", 26) == 0)) {
-                const char *v = h + ((strncasecmp(h, "X-Harmony-V8-Reflex:", 20) == 0) ? 20 : 26);
-                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-                char rv[16];
-                size_t vl = (size_t)(line_end - v);
-                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
-                if (vl >= sizeof(rv)) vl = sizeof(rv) - 1u;
-                memcpy(rv, v, vl);
-                rv[vl] = '\0';
-                if (strcmp(rv, "1") == 0 || strcasecmp(rv, "true") == 0 || strcasecmp(rv, "on") == 0) {
-                    v8_hdr.has_reflex_hdr = true;
-                    v8_hdr.reflex_hdr_val = true;
-                } else if (strcmp(rv, "0") == 0 || strcasecmp(rv, "false") == 0 || strcasecmp(rv, "off") == 0) {
-                    v8_hdr.has_reflex_hdr = true;
-                    v8_hdr.reflex_hdr_val = false;
-                }
             } else if (llen >= 22u && strncasecmp(h, "X-Harmony-Auto-Effort:", 22) == 0) {
                 const char *v = h + 22;
                 while (v < line_end && (*v == ' ' || *v == '\t')) v++;
@@ -6801,38 +6591,6 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                 } else if (strcmp(av, "0") == 0 || strcasecmp(av, "false") == 0 || strcasecmp(av, "off") == 0) {
                     v8_hdr.has_auto_effort_hdr = true;
                     v8_hdr.auto_effort_hdr_val = false;
-                }
-            } else if (llen >= 20u && strncasecmp(h, "X-Harmony-Use-Notes:", 20) == 0) {
-                const char *v = h + 20;
-                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-                char nv[16];
-                size_t vl = (size_t)(line_end - v);
-                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
-                if (vl >= sizeof(nv)) vl = sizeof(nv) - 1u;
-                memcpy(nv, v, vl);
-                nv[vl] = '\0';
-                if (strcmp(nv, "1") == 0 || strcasecmp(nv, "true") == 0 || strcasecmp(nv, "on") == 0) {
-                    v8_hdr.has_use_notes_hdr = true;
-                    v8_hdr.use_notes_hdr_val = true;
-                } else if (strcmp(nv, "0") == 0 || strcasecmp(nv, "false") == 0 || strcasecmp(nv, "off") == 0) {
-                    v8_hdr.has_use_notes_hdr = true;
-                    v8_hdr.use_notes_hdr_val = false;
-                }
-            } else if (llen >= 21u && strncasecmp(h, "X-Harmony-Noise-Gate:", 21) == 0) {
-                const char *v = h + 21;
-                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-                char gv[16];
-                size_t vl = (size_t)(line_end - v);
-                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
-                if (vl >= sizeof(gv)) vl = sizeof(gv) - 1u;
-                memcpy(gv, v, vl);
-                gv[vl] = '\0';
-                if (strcmp(gv, "1") == 0 || strcasecmp(gv, "true") == 0 || strcasecmp(gv, "on") == 0) {
-                    v8_hdr.has_noise_gate_hdr = true;
-                    v8_hdr.noise_gate_hdr_val = true;
-                } else if (strcmp(gv, "0") == 0 || strcasecmp(gv, "false") == 0 || strcasecmp(gv, "off") == 0) {
-                    v8_hdr.has_noise_gate_hdr = true;
-                    v8_hdr.noise_gate_hdr_val = false;
                 }
             }
             if (!nl) break;
@@ -7752,78 +7510,6 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                            eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
             q4_v8_ep_resp_free(&eresp);
         }
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/notes/query") == 0) {
-        q4_v8_ep_resp_t eresp;
-        (void)q4_v8_ep_handle_notes_query(srv->v8_ep, body, have_body, &eresp);
-        send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
-                       eresp.status_text ? eresp.status_text : "Internal Server Error",
-                       "application/json; charset=utf-8",
-                       eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
-        q4_v8_ep_resp_free(&eresp);
-    } else if (strcmp(path, "/v1/harmony/notes") == 0 ||
-               (strncmp(path, "/v1/harmony/notes/", 18) == 0 && path[18] != '\0' &&
-                strcmp(path, "/v1/harmony/notes/query") != 0)) {
-        char path_id_qs[32];
-        const char *eff_qs = query_str;
-        bool has_path_id = (strncmp(path, "/v1/harmony/notes/", 18) == 0 && path[18] != '\0');
-        bool bad_path_id = false;
-        if (has_path_id) {
-            const char *pid = path + 18;
-            size_t pid_len = strlen(pid);
-            bool all_digits  = (pid_len > 0u && pid_len <= 20u);
-            bool any_nonzero = false;
-            for (size_t pi = 0u; all_digits && pi < pid_len; pi++) {
-                if (pid[pi] < '0' || pid[pi] > '9') {
-                    all_digits = false;
-                } else if (pid[pi] != '0') {
-                    any_nonzero = true;
-                }
-            }
-            if (!all_digits || !any_nonzero) {
-                bad_path_id = true;
-            } else {
-                memcpy(path_id_qs, "id=", 3u);
-                memcpy(path_id_qs + 3u, pid, pid_len + 1u);
-                eff_qs = path_id_qs;
-            }
-        }
-        q4_v8_ep_resp_t eresp;
-        memset(&eresp, 0, sizeof(eresp));
-        if ((strcmp(method, "POST") == 0 && has_path_id) ||
-            (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0 &&
-             strcmp(method, "PUT") != 0 && strcmp(method, "DELETE") != 0)) {
-            const char *ma = "{\"error\":{\"message\":\"Method not allowed\",\"type\":\"invalid_request_error\"}}";
-            send_http_resp(fd, 405, "Method Not Allowed", "application/json; charset=utf-8", ma, strlen(ma));
-            eresp.http_status = -1;
-        } else if (bad_path_id) {
-            const char *bi = "{\"error\":{\"message\":\"Path note ID must be a positive integer\","
-                             "\"type\":\"invalid_request_error\",\"code\":\"invalid_id\"}}";
-            send_http_resp(fd, 400, "Bad Request", "application/json; charset=utf-8", bi, strlen(bi));
-            eresp.http_status = -1;
-        } else if (strcmp(method, "GET") == 0) {
-            (void)q4_v8_ep_handle_notes_get(srv->v8_ep, eff_qs, &eresp);
-        } else if (strcmp(method, "POST") == 0) {
-            (void)q4_v8_ep_handle_notes_post(srv->v8_ep, body, have_body, &eresp);
-        } else if (strcmp(method, "PUT") == 0) {
-            (void)q4_v8_ep_handle_notes_put(srv->v8_ep, eff_qs, body, have_body, &eresp);
-        } else {
-            (void)q4_v8_ep_handle_notes_delete(srv->v8_ep, eff_qs, body, have_body, &eresp);
-        }
-        if (eresp.http_status >= 0) {
-            send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
-                           eresp.status_text ? eresp.status_text : "Internal Server Error",
-                           "application/json; charset=utf-8",
-                           eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
-            q4_v8_ep_resp_free(&eresp);
-        }
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/salient/scan") == 0) {
-        q4_v8_ep_resp_t eresp;
-        (void)q4_v8_ep_handle_salient_scan(srv->v8_ep, body, have_body, &eresp);
-        send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
-                       eresp.status_text ? eresp.status_text : "Internal Server Error",
-                       "application/json; charset=utf-8",
-                       eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
-        q4_v8_ep_resp_free(&eresp);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/v1/agents") == 0) {
         char ajson[8192];
         int an = q4_agent_pool_format_json(srv->agent_pool, ajson, sizeof(ajson));
@@ -8016,51 +7702,10 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     return ok ? 0 : -1;
 }
 
-static int http_spec_turbo_encode_cb(void *user,
-                                     const char *utf8,
-                                     size_t utf8_len,
-                                     int32_t *out_tokens,
-                                     uint32_t max_tokens) {
-    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
-    if (!tok || !utf8 || utf8_len == 0u || !out_tokens || max_tokens == 0u) return 0;
-    int32_t cap = (max_tokens > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)max_tokens;
-    int32_t n = q4_tok_encode(tok, utf8, utf8_len, false, out_tokens, cap);
-    return (n > 0) ? (int)n : 0;
-}
-
-static size_t http_spec_turbo_decode_cb(void *user,
-                                        int32_t token_id,
-                                        char *out_buf,
-                                        size_t out_cap) {
-    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
-    if (!tok || !out_buf || out_cap == 0u) return 0u;
-    const uint8_t *p = NULL;
-    size_t n = q4_tok_piece(tok, token_id, &p);
-    if (!p || n == 0u) return 0u;
-    if (n > out_cap) n = out_cap;
-    memcpy(out_buf, p, n);
-    return n;
-}
-
 static void http_bind_v8_orch_to_engine(q4_http_server_t *srv, q4_engine_t *eng) {
     if (!srv || !srv->v8_orch) return;
     if (eng) {
-        q4_tokenizer_t *tok = q4_engine_tokenizer(eng);
-        if (tok) {
-            (void)q4_v8_orchestrator_bind_tokenizer(
-                srv->v8_orch,
-                http_spec_turbo_encode_cb,
-                http_spec_turbo_decode_cb,
-                tok,
-                Q4_SPEC_TURBO_GRAM_QWEN4_XML);
-        } else {
-            (void)q4_v8_orchestrator_bind_tokenizer(
-                srv->v8_orch, NULL, NULL, NULL, Q4_SPEC_TURBO_GRAM_OFF);
-        }
         q4_engine_set_v8_orchestrator(eng, srv->v8_orch);
-    } else {
-        (void)q4_v8_orchestrator_bind_tokenizer(
-            srv->v8_orch, NULL, NULL, NULL, Q4_SPEC_TURBO_GRAM_OFF);
     }
 }
 

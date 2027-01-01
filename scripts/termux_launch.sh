@@ -153,7 +153,6 @@ fi
 MODEL_FILE=""
 ENGRAM_FILE=""
 DFLASH2_FILE=""
-DFLY2_FILE=""
 LMHEAD_W2_FILE=""
 LMHEAD_W2_ORPHAN=""
 VISION_FILE=""
@@ -187,7 +186,6 @@ detect_assets() {
     MODEL_FILE=""
     ENGRAM_FILE=""
     DFLASH2_FILE=""
-    DFLY2_FILE=""
     LMHEAD_W2_FILE=""
     LMHEAD_W2_ORPHAN=""
     VISION_FILE=""
@@ -285,13 +283,6 @@ detect_assets() {
         fi
     fi
 
-    # 5. DFly2 zero-KV QSA drafter (--dfly2): Shisuiki v2 -> dfly2*.q4d
-    if [ -f "${MODEL_DIR}/dfly2_shisuiki_v2_hc3_w4.q4d" ]; then
-        DFLY2_FILE="${MODEL_DIR}/dfly2_shisuiki_v2_hc3_w4.q4d"
-    else
-        DFLY2_FILE="$(pick_first_glob "${MODEL_DIR}" "dfly2*.q4d")"
-    fi
-
     # 6. Vision encoder: qwen4_vision_q8.q4v -> *.q4v
     if [ -f "${MODEL_DIR}/qwen4_vision_q8.q4v" ]; then
         VISION_FILE="${MODEL_DIR}/qwen4_vision_q8.q4v"
@@ -360,7 +351,6 @@ run_q4_npu() {
     [ -n "${TOK_FILE}" ]       && set -- "$@" --tokenizer "${TOK_FILE}"
     [ -n "${LMHEAD_W2_FILE}" ] && set -- "$@" --lm-head-w2 "${LMHEAD_W2_FILE}"
     [ -n "${DFLASH2_FILE}" ]   && set -- "$@" --dflash2 "${DFLASH2_FILE}"
-    [ -n "${DFLY2_FILE}" ]     && set -- "$@" --dfly2 "${DFLY2_FILE}"
     [ -n "${VISION_FILE}" ]    && set -- "$@" --vision "${VISION_FILE}"
     [ -n "${PROFILE_FILE}" ]   && set -- "$@" --expert-profile "${PROFILE_FILE}"
     [ -n "${FRSPEC_FILE}" ]    && set -- "$@" --frspec-vocab "${FRSPEC_FILE}"
@@ -493,7 +483,6 @@ cmd_serve() {
     echo "[harmony]   Engram       : ${ENGRAM_FILE:-none}"
     echo "[harmony]   LM-Head W2   : ${LMHEAD_W2_FILE:-none}"
     echo "[harmony]   DFlash2      : ${DFLASH2_FILE:-none}"
-    echo "[harmony]   DFly2        : ${DFLY2_FILE:-none}"
     echo "[harmony]   Vision       : ${VISION_FILE:-none}"
     echo "[harmony]   Expert Perm  : ${EXPERT_PERM_FILE:-none}"
     echo "[harmony]   ACE GSP      : ${ACE_GSP_FILE:-none}"
@@ -521,12 +510,8 @@ cmd_serve() {
         export HARMONY_API_KEY="${API_KEY}"
     fi
     set -- --serve --host "${HOST}" --port "${PORT}" "$@"
-    if [ -n "${DFLASH2_FILE}" ] && [ -n "${DFLY2_FILE}" ]; then
-        set -- --spec auto "$@"
-    elif [ -n "${DFLASH2_FILE}" ]; then
+    if [ -n "${DFLASH2_FILE}" ]; then
         set -- --spec dflash2 "$@"
-    elif [ -n "${DFLY2_FILE}" ]; then
-        set -- --spec dfly2 "$@"
     fi
 
     if [ "${WAKE_HELD}" -eq 1 ]; then
@@ -541,12 +526,8 @@ cmd_serve() {
 
 cmd_chat() {
     detect_assets
-    if [ -n "${DFLASH2_FILE}" ] && [ -n "${DFLY2_FILE}" ]; then
-        set -- --spec auto -i "$@"
-    elif [ -n "${DFLASH2_FILE}" ]; then
+    if [ -n "${DFLASH2_FILE}" ]; then
         set -- --spec dflash2 -i "$@"
-    elif [ -n "${DFLY2_FILE}" ]; then
-        set -- --spec dfly2 -i "$@"
     else
         set -- -i "$@"
     fi
@@ -695,7 +676,6 @@ cmd_doctor() {
         echo "  [INFO] LM-Head W2 (.q4sc)  : not found"
     fi
     echo "  [INFO] DFlash2 (.q4d)      : ${DFLASH2_FILE:-not found}"
-    echo "  [INFO] DFly2 (.q4d)        : ${DFLY2_FILE:-not found}"
     echo "  [INFO] Vision (.q4v)       : ${VISION_FILE:-not found}"
     echo "  [INFO] Profile (.q4p)      : ${PROFILE_FILE:-not found}"
     echo "  [INFO] Tokenizer (.q4t)    : ${TOK_FILE:-not found}"

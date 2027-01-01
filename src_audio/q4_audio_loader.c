@@ -21,6 +21,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -831,16 +834,12 @@ int q4_aud_validate_header(const q4_audio_header_t *hdr,
         set_err(err_buf, err_cap, "q4_aud_file_open: unsupported Q4AU version");
         return Q4_AUD_ERR_FORMAT;
     }
-    if (hdr->model_kind != (uint32_t)Q4_AUD_MODEL_QWEN3_ASR_06B &&
-        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS &&
-        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_COHERE_ASR2 &&
-        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC &&
-        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_SUPERTONIC3 &&
+    if (hdr->model_kind != (uint32_t)Q4_AUD_MODEL_COHERE_ASR2 &&
         hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_CED_TINY &&
         hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_CAMPP &&
         hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_YUNET &&
         hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_LRASD) {
-        set_err(err_buf, err_cap, "q4_aud_file_open: unknown model_kind");
+        set_err(err_buf, err_cap, "q4_aud_file_open: unsupported or removed legacy model_kind");
         return Q4_AUD_ERR_FORMAT;
     }
     if (hdr->n_tensors > Q4_AUD_MAX_TENSORS) {
@@ -5397,6 +5396,38 @@ bool q4_aud_verify_cache_record(const char *cache_dir, const char *pack_path) {
         return false;
     }
     return true;
+}
+
+uint64_t q4_aud_resolve_seed(uint64_t requested_seed) {
+    if (requested_seed != 0ULL) return requested_seed;
+    uint64_t v = 0ULL;
+    bool got = false;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) == (long)sizeof(v)) got = true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+    got = true;
+#endif
+    if (!got) {
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd >= 0) {
+            if (read(rfd, &v, sizeof(v)) != (ssize_t)sizeof(v)) v = 0ULL;
+            close(rfd);
+        }
+    }
+    static _Atomic uint64_t s_aud_ent_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_aud_ent_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t z = v
+               ^ q4_aud_now_ns()
+               ^ (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+               ^ ((uint64_t)getpid() << 32u)
+               ^ (seq * 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31u);
+    return (z != 0ULL) ? z : 0xA0761D6478BD642FULL;
 }
 
 #if defined(__aarch64__) && defined(__clang__)

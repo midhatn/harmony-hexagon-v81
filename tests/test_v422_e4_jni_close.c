@@ -2,14 +2,8 @@
  *
  * test_v422_e4_jni_close.c — Host C11 Regression Tests for #369 #10
  *
- * Dual-mode host test covering BOTH JNI bridges without requiring an Android NDK:
- *   - Default mode:                tests src_reflex/harmony_reflex_jni.c
- *                                  (rf_jni_close concurrent teardown wait +
- *                                   rf_jni_mul_size_ok overflow guard)
- *   - -DV422_E4_TEST_AUDIO_JNI:    tests src_audio/q4_audio_jni.c
- *                                  (aud_jni_close & st_jni_close concurrent
- *                                   teardown wait + jbuf_append SIZE_MAX
- *                                   doubling-overflow guard)
+ * Host test covering src_audio/q4_audio_jni.c (aud_jni_close & st_jni_close
+ * concurrent teardown wait + jbuf_append SIZE_MAX doubling-overflow guard).
  */
 
 #define _GNU_SOURCE
@@ -35,7 +29,6 @@ static int g_fail = 0;
     }                                                                       \
 } while (0)
 
-#ifdef V422_E4_TEST_AUDIO_JNI
 
 #define Q4_AUD_JNI_MOCK_HEADER "../tests/mock_jni_v422_e4.h"
 #include "../src_audio/q4_audio_jni.c"
@@ -131,37 +124,6 @@ int q4_asr_transcribe_pcm16(q4_asr_ctx_t *ctx, const int16_t *pcm16,
     return Q4_AUD_ERR_ARG;
 }
 void q4_asr_result_free(q4_asr_result_t *res) { (void)res; }
-uint32_t q4_tts_get_model_kind(const q4_tts_ctx_t *ctx) { (void)ctx; return 0u; }
-int q4_tts_synthesize_to_wav(q4_tts_ctx_t *ctx, const char *utf8_text,
-                             const char *lang_hint_opt, const char *out_wav_path,
-                             float speed, uint32_t ode_steps, bool use_midpoint,
-                             q4_tts_stats_t *out_stats) {
-    (void)ctx; (void)utf8_text; (void)lang_hint_opt; (void)out_wav_path;
-    (void)speed; (void)ode_steps; (void)use_midpoint; (void)out_stats;
-    return Q4_AUD_ERR_ARG;
-}
-int q4_tts_synthesize_pcm16(q4_tts_ctx_t *ctx, const char *utf8_text,
-                            const char *lang_hint_opt, float speed,
-                            uint32_t ode_steps, bool use_midpoint,
-                            uint32_t target_sample_rate, int16_t **out_pcm16,
-                            size_t *out_n_samples, uint32_t *out_sample_rate,
-                            q4_tts_stats_t *out_stats) {
-    (void)ctx; (void)utf8_text; (void)lang_hint_opt; (void)speed;
-    (void)ode_steps; (void)use_midpoint; (void)target_sample_rate;
-    (void)out_pcm16; (void)out_n_samples; (void)out_sample_rate; (void)out_stats;
-    return Q4_AUD_ERR_ARG;
-}
-int q4_tts_synthesize_pcm16_stream(q4_tts_ctx_t *ctx, const char *utf8_text,
-                                   const char *lang_hint_opt, float speed,
-                                   uint32_t ode_steps, bool use_midpoint,
-                                   uint32_t target_sample_rate,
-                                   q4_pcm_chunk_cb_t cb, void *user,
-                                   q4_tts_stats_t *out_stats) {
-    (void)ctx; (void)utf8_text; (void)lang_hint_opt; (void)speed;
-    (void)ode_steps; (void)use_midpoint; (void)target_sample_rate;
-    (void)cb; (void)user; (void)out_stats;
-    return Q4_AUD_ERR_ARG;
-}
 int q4_smart_turn_open(const char *q4st_path, bool verify_sha256, int n_threads,
                        q4_smart_turn_ctx_t **out_ctx, char *err_buf, size_t err_cap) {
     (void)q4st_path; (void)verify_sha256; (void)n_threads;
@@ -352,176 +314,3 @@ int main(void) {
     return (g_fail == 0) ? 0 : 1;
 }
 
-#else /* Reflex JNI mode */
-
-#define Q4_RF_JNI_MOCK_HEADER "../tests/mock_jni_v422_e4.h"
-#include "../src_reflex/harmony_reflex_jni.c"
-
-/* =========================================================================
- * Controllable Backend Stubs for src_reflex/harmony_reflex_jni.c
- * ========================================================================= */
-
-static _Atomic int g_rf_mark_closing_calls = 0;
-static _Atomic int g_rf_close_entered      = 0;
-static _Atomic int g_rf_close_finished     = 0;
-static _Atomic int g_rf_close_calls        = 0;
-static _Atomic int g_rf_close_delay_ms     = 60;
-
-static int g_dummy_rf_eng;
-
-void q4_reflex_cfg_default(q4_reflex_cfg_t *cfg) {
-    if (cfg) memset(cfg, 0, sizeof(*cfg));
-}
-void q4_reflex_sample_cfg_default(q4_reflex_sample_cfg_t *scfg) {
-    if (scfg) memset(scfg, 0, sizeof(*scfg));
-}
-int q4_reflex_open(const char *q4rf_path, const q4_reflex_cfg_t *cfg_opt,
-                   q4_reflex_engine_t **out_eng, char *err_buf, size_t err_cap) {
-    (void)q4rf_path; (void)cfg_opt; (void)err_buf; (void)err_cap;
-    if (!out_eng) return Q4_RF_ERR_ARG;
-    *out_eng = (q4_reflex_engine_t *)&g_dummy_rf_eng;
-    return Q4_RF_OK;
-}
-void q4_reflex_mark_closing(q4_reflex_engine_t *eng) {
-    (void)eng;
-    atomic_fetch_add_explicit(&g_rf_mark_closing_calls, 1, memory_order_acq_rel);
-}
-void q4_reflex_close(q4_reflex_engine_t *eng) {
-    (void)eng;
-    atomic_fetch_add_explicit(&g_rf_close_calls, 1, memory_order_acq_rel);
-    atomic_store_explicit(&g_rf_close_entered, 1, memory_order_release);
-    int d = atomic_load_explicit(&g_rf_close_delay_ms, memory_order_acquire);
-    if (d > 0) usleep((useconds_t)d * 1000u);
-    atomic_store_explicit(&g_rf_close_finished, 1, memory_order_release);
-}
-void q4_reflex_reset(q4_reflex_engine_t *eng) { (void)eng; }
-int q4_reflex_set_bus_pace(q4_reflex_engine_t *eng, float max_tok_s) {
-    (void)eng; (void)max_tok_s; return Q4_RF_OK;
-}
-int q4_reflex_set_core_affinity(q4_reflex_engine_t *eng, uint64_t core_mask,
-                                uint64_t *out_applied_mask) {
-    (void)eng; (void)core_mask; if (out_applied_mask) *out_applied_mask = 0ULL; return Q4_RF_OK;
-}
-void q4_reflex_cancel(q4_reflex_engine_t *eng) { (void)eng; }
-void q4_reflex_clear_cancel(q4_reflex_engine_t *eng) { (void)eng; }
-int q4_reflex_prefill(q4_reflex_engine_t *eng, const int32_t *token_ids,
-                      uint32_t n_tokens, float *out_logits_opt, uint32_t logits_cap) {
-    (void)eng; (void)token_ids; (void)n_tokens; (void)out_logits_opt; (void)logits_cap;
-    return Q4_RF_OK;
-}
-int q4_reflex_step(q4_reflex_engine_t *eng, int32_t token_id,
-                   const q4_reflex_sample_cfg_t *sample_opt, float *out_logits_opt,
-                   uint32_t logits_cap, int32_t *out_next_token) {
-    (void)eng; (void)token_id; (void)sample_opt; (void)out_logits_opt; (void)logits_cap;
-    if (out_next_token) *out_next_token = 0;
-    return Q4_RF_OK;
-}
-int q4_reflex_generate(q4_reflex_engine_t *eng, const int32_t *prompt_ids,
-                       uint32_t n_prompt, uint32_t max_new_tokens,
-                       const q4_reflex_sample_cfg_t *sample_opt,
-                       q4_reflex_token_cb cb_opt, void *cb_user,
-                       int32_t *out_tokens, uint32_t *out_n_generated) {
-    (void)eng; (void)prompt_ids; (void)n_prompt; (void)max_new_tokens;
-    (void)sample_opt; (void)cb_opt; (void)cb_user; (void)out_tokens;
-    if (out_n_generated) *out_n_generated = 0u;
-    return Q4_RF_OK;
-}
-char *q4_reflex_format_stats_json(const q4_reflex_engine_t *eng) {
-    (void)eng;
-    return strdup("{}");
-}
-int q4_reflex_slot_create(q4_reflex_engine_t *eng, int32_t *out_slot_id) {
-    (void)eng; if (out_slot_id) *out_slot_id = 0; return Q4_RF_OK;
-}
-int q4_reflex_slot_reset(q4_reflex_engine_t *eng, int32_t slot_id) {
-    (void)eng; (void)slot_id; return Q4_RF_OK;
-}
-int q4_reflex_slot_select(q4_reflex_engine_t *eng, int32_t slot_id) {
-    (void)eng; (void)slot_id; return Q4_RF_OK;
-}
-int q4_reflex_slot_destroy(q4_reflex_engine_t *eng, int32_t slot_id) {
-    (void)eng; (void)slot_id; return Q4_RF_OK;
-}
-int q4_reflex_set_tps_cap(q4_reflex_engine_t *eng, float max_tps) {
-    (void)eng; (void)max_tps; return Q4_RF_OK;
-}
-int q4_reflex_route_intent(q4_reflex_engine_t *eng, const int32_t *prompt_ids,
-                           uint32_t n_prompt, const int32_t route_token_ids[Q4_RF_ROUTE_COUNT],
-                           const int32_t handle_token_ids[Q4_RF_HANDLE_COUNT],
-                           bool enforce_none_for_local, q4_rf_route_result_t *out_res) {
-    (void)eng; (void)prompt_ids; (void)n_prompt; (void)route_token_ids;
-    (void)handle_token_ids; (void)enforce_none_for_local; (void)out_res;
-    return Q4_RF_ERR_ARG;
-}
-
-typedef struct rf_close_arg_s {
-    jlong handle;
-    int   saw_done;
-} rf_close_arg_t;
-
-static void *rf_closer_thread(void *p) {
-    rf_close_arg_t *a = (rf_close_arg_t *)p;
-    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeClose(NULL, NULL, a->handle);
-    a->saw_done = atomic_load_explicit(&g_rf_close_finished, memory_order_acquire);
-    return NULL;
-}
-
-static void test_rf_jni_concurrent_close(void) {
-    printf("--- [Reflex JNI #369 #10] Concurrent rf_jni_close() teardown wait ---\n");
-    atomic_store(&g_rf_mark_closing_calls, 0);
-    atomic_store(&g_rf_close_entered, 0);
-    atomic_store(&g_rf_close_finished, 0);
-    atomic_store(&g_rf_close_calls, 0);
-
-    jlong h = rf_jni_register((q4_reflex_engine_t *)&g_dummy_rf_eng);
-    CHECK(h > 0, "rf_jni_register returns valid handle");
-
-    q4_reflex_engine_t *acq = rf_jni_acquire(h);
-    CHECK(acq == (q4_reflex_engine_t *)&g_dummy_rf_eng, "rf_jni_acquire succeeds before close");
-
-    rf_close_arg_t a1 = { h, 0 }, a2 = { h, 0 }, a3 = { h, 0 };
-    pthread_t t1, t2, t3;
-    CHECK(pthread_create(&t1, NULL, rf_closer_thread, &a1) == 0, "spawn rf closer t1");
-
-    for (int i = 0; i < 200 && atomic_load(&g_rf_mark_closing_calls) == 0; i++) usleep(1000u);
-    CHECK(atomic_load(&g_rf_mark_closing_calls) == 1, "t1 called q4_reflex_mark_closing");
-    CHECK(rf_jni_acquire(h) == NULL, "new rf_jni_acquire rejected while closing");
-
-    rf_jni_release(h);
-    for (int i = 0; i < 200 && atomic_load(&g_rf_close_entered) == 0; i++) usleep(1000u);
-    CHECK(atomic_load(&g_rf_close_entered) == 1, "t1 entered q4_reflex_close");
-    CHECK(atomic_load(&g_rf_close_finished) == 0, "rf teardown still running when t2/t3 start");
-
-    CHECK(pthread_create(&t2, NULL, rf_closer_thread, &a2) == 0, "spawn concurrent rf closer t2");
-    CHECK(pthread_create(&t3, NULL, rf_closer_thread, &a3) == 0, "spawn concurrent rf closer t3");
-
-    pthread_join(t2, NULL);
-    pthread_join(t3, NULL);
-    pthread_join(t1, NULL);
-
-    CHECK(a1.saw_done == 1, "rf closer t1 returned after teardown");
-    CHECK(a2.saw_done == 1, "concurrent rf closer t2 did NOT return prematurely");
-    CHECK(a3.saw_done == 1, "concurrent rf closer t3 did NOT return prematurely");
-    CHECK(atomic_load(&g_rf_close_calls) == 1, "q4_reflex_close called exactly once");
-    CHECK(rf_jni_acquire(h) == NULL, "rf handle invalid after teardown");
-
-    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeClose(NULL, NULL, h);
-    CHECK(atomic_load(&g_rf_close_calls) == 1, "repeat rf nativeClose after teardown is no-op");
-}
-
-static void test_rf_jni_overflow_helper(void) {
-    printf("--- [Reflex JNI] rf_jni_mul_size_ok() overflow guard ---\n");
-    size_t out = 0u;
-    CHECK(rf_jni_mul_size_ok(0u, SIZE_MAX, &out) && out == 0u, "0 * SIZE_MAX == 0");
-    CHECK(rf_jni_mul_size_ok(1024u, 4u, &out) && out == 4096u, "1024 * 4 == 4096");
-    CHECK(!rf_jni_mul_size_ok((SIZE_MAX / 4u) + 1u, 4u, &out), "rejects size_t overflow");
-}
-
-int main(void) {
-    test_rf_jni_concurrent_close();
-    test_rf_jni_overflow_helper();
-    printf("\n=== test_v422_e4_jni_close (REFLEX): %d passed, %d failed ===\n", g_pass, g_fail);
-    return (g_fail == 0) ? 0 : 1;
-}
-
-#endif /* V422_E4_TEST_AUDIO_JNI */

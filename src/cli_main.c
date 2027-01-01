@@ -41,8 +41,6 @@ static void print_usage(const char *prog) {
         "  --engram <path.q4e>         20B BF16/Q8_0/IQ4_NL Engram table (0-RAM O_DIRECT)\n"
         "  --tokenizer <path.q4t>      Binary BPE tokenizer\n"
         "  --dflash2 <path.q4d>        Optional RadixArk DFlash2 draft model\n"
-        "  --dfly2 <path.q4d>          Optional EG-B5 Q4DY DFly2 zero-KV QSA drafter (env Q4_DFLY2_PATH)\n"
-        "  --dfly2-shortlist-m <32..128> DFly2 Stage-B C2A W2 shortlist M (def: 64; env Q4_DFLY2_SHORTLIST_M)\n"
         "  --mtp <path.q4m>            Optional standalone MTP sidecar\n"
         "  --loop <path.q4lp>          Optional Q4LP zero-LoRA recurrent-depth sidecar\n"
         "  --loop-mode off|auto|t2|t3  Q4LP recurrent-depth mode (default: auto w/ --loop, else off)\n"
@@ -109,12 +107,8 @@ static void print_usage(const char *prog) {
         "  --port <port>               Bind port (default: 8080)\n"
         "  --api-key <key>             Opt-in Bearer API key for /v1/* endpoints (default: open; env HARMONY_API_KEY)\n"
         "  --strict-fastpath           Fail non-zero on unexpected NPU/NEON slow-path fallback (env HARMONY_STRICT_FASTPATH=1)\n"
-        "  --strict                    Force strict 0-ULP Sacred Quran mode (FP32 R_all + bypass EVICT/trec; alias: --strict-quran; env HARMONY_STRICT_QURAN=1)\n"
-        "  --v8-reflex-fastpath        Opt-in Harmony V8 Tier-0 bilingual reflex bypass (<1 ms, 0 NPU; def: off)\n"
+        "  --strict                    Force strict 0-ULP Sacred Quran mode (FP32 R_all; alias: --strict-quran; env HARMONY_STRICT_QURAN=1)\n"
         "  --auto-effort               Opt-in Harmony V8 bilingual fail-upward auto reasoning_effort (def: off)\n"
-        "  --v8-noise-gate             Opt-in Harmony V8 Regime-3 prefill ambient noise filter (def: off)\n"
-        "  --notes-db <path>           Opt-in Harmony V8 editable bilingual notes DB (mode 0600; env HARMONY_NOTES_DB)\n"
-        "  --auto-notes                Opt-in Harmony V8 <user_notes> auto-injection in chat (def: off)\n"
         "  --prompt <text>             Single-shot prompt\n"
         "  --prompt-file <path>        Read single-shot prompt from file\n"
         "  --file <path>               Attach text/MD/code/JSON/CSV/HTML file (repeatable, <=2MiB/file, <=4MiB total)\n"
@@ -160,7 +154,7 @@ static void print_usage(const char *prog) {
         "  --thinking-budget <N>       Max reasoning tokens w/ 32-tok soft landing before </think> (alias: --max-think-tokens, 0=unlimited)\n"
         "  --think-eos-ban / --no-think-eos-ban Ban EOS inside <think> so reasoning never exits without an answer (default: on)\n"
         "  --no-preserve-thinking      Strip historical <think> traces from multi-turn prompts (default: preserve)\n"
-        "  --spec off|mtp|dflash2|dfly2|dmtp|sam|ngram|auto Speculative decoding mode (default: mtp; auto: <32K DF2+Astra / >=32K DFly2)\n"
+        "  --spec off|mtp|dflash2|dmtp|sam|ngram|auto Speculative decoding mode (default: mtp)\n"
         "  --dmtp-conf-min <0.0..1.0>  DMTP MTP T1 confidence gate for dual-anchor DFlash2 (default: 0.65)\n"
         "  --drafter auto|dflash2|mtp  Drafter policy (auto: DFlash2 for T==0, MTP for T>0 when both loaded)\n"
         "  --coupled-sampling          Exact zero-bias coupled speculative sampling for T>0 (default: on)\n"
@@ -1108,11 +1102,7 @@ int main(int argc, char **argv) {
     const char *api_key = NULL;
     bool strict_fastpath = false;
     bool strict_quran_cli = false;
-    bool v8_reflex_explicit = false, v8_reflex_val = false;
     bool v8_auto_effort_explicit = false, v8_auto_effort_val = false;
-    bool v8_noise_gate_explicit = false, v8_noise_gate_val = false;
-    bool v8_auto_notes_explicit = false, v8_auto_notes_val = false;
-    const char *v8_notes_db = NULL;
     const char *engram_warmseed_path = NULL;
     const char *prompt = NULL;
     const char *prompt_file = NULL;
@@ -1208,27 +1198,6 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--engram") == 0) { NEED_ARG(); ecfg.engram_path = argv[++i]; }
         else if (strcmp(a, "--tokenizer") == 0) { NEED_ARG(); ecfg.tokenizer_path = argv[++i]; }
         else if (strcmp(a, "--dflash2") == 0) { NEED_ARG(); ecfg.dflash2_path = argv[++i]; }
-        else if (strcmp(a, "--dfly2") == 0) { NEED_ARG(); ecfg.dfly2_path = argv[++i]; }
-        else if (strcmp(a, "--dfly2-shortlist-m") == 0) {
-            NEED_ARG();
-            const char *mv = argv[++i];
-            char *endp = NULL;
-            if (!mv[0] || mv[0] == '-') {
-                fprintf(stderr, "Invalid --dfly2-shortlist-m (use %u..%u)\n",
-                        Q4_DFLY2_MIN_SHORTLIST_M, Q4_DFLY2_MAX_SHORTLIST_M);
-                return 2;
-            }
-            unsigned long m = strtoul(mv, &endp, 10);
-            if (!endp || *endp != '\0' ||
-                m < (unsigned long)Q4_DFLY2_MIN_SHORTLIST_M ||
-                m > (unsigned long)Q4_DFLY2_MAX_SHORTLIST_M) {
-                fprintf(stderr, "Invalid --dfly2-shortlist-m (use %u..%u)\n",
-                        Q4_DFLY2_MIN_SHORTLIST_M, Q4_DFLY2_MAX_SHORTLIST_M);
-                return 2;
-            }
-            ecfg.dfly2_shortlist_m          = (uint32_t)m;
-            ecfg.dfly2_shortlist_m_explicit = true;
-        }
         else if (strcmp(a, "--mtp") == 0) { NEED_ARG(); ecfg.mtp_path = argv[++i]; }
         else if (strcmp(a, "--vision") == 0) { NEED_ARG(); ecfg.vision_path = argv[++i]; }
         else if (strcmp(a, "--image") == 0) {
@@ -1724,15 +1693,8 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--api-key") == 0) { NEED_ARG(); api_key = argv[++i]; }
         else if (strcmp(a, "--strict-fastpath") == 0) { strict_fastpath = true; }
         else if (strcmp(a, "--strict") == 0 || strcmp(a, "--strict-quran") == 0) { strict_quran_cli = true; }
-        else if (strcmp(a, "--v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = true; }
-        else if (strcmp(a, "--no-v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = false; }
         else if (strcmp(a, "--auto-effort") == 0) { v8_auto_effort_explicit = true; v8_auto_effort_val = true; }
         else if (strcmp(a, "--no-auto-effort") == 0) { v8_auto_effort_explicit = true; v8_auto_effort_val = false; }
-        else if (strcmp(a, "--v8-noise-gate") == 0) { v8_noise_gate_explicit = true; v8_noise_gate_val = true; }
-        else if (strcmp(a, "--no-v8-noise-gate") == 0) { v8_noise_gate_explicit = true; v8_noise_gate_val = false; }
-        else if (strcmp(a, "--notes-db") == 0) { NEED_ARG(); v8_notes_db = argv[++i]; }
-        else if (strcmp(a, "--auto-notes") == 0) { v8_auto_notes_explicit = true; v8_auto_notes_val = true; }
-        else if (strcmp(a, "--no-auto-notes") == 0) { v8_auto_notes_explicit = true; v8_auto_notes_val = false; }
         else if (strcmp(a, "--prompt") == 0 || strcmp(a, "-p") == 0) { NEED_ARG(); prompt = argv[++i]; }
         else if (strcmp(a, "--prompt-file") == 0) { NEED_ARG(); prompt_file = argv[++i]; }
         else if (strcmp(a, "--file") == 0) {
@@ -1780,7 +1742,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--spec") == 0 || strcmp(a, "--speculative") == 0) {
             NEED_ARG();
             if (!q4_spec_from_str(argv[++i], &gp.spec_mode)) {
-                fprintf(stderr, "Invalid --spec/--speculative value (use off|mtp|dflash2|dfly2|dmtp|sam|ngram|auto)\n"); return 2;
+                fprintf(stderr, "Invalid --spec/--speculative value (use off|mtp|dflash2|dmtp|sam|ngram|auto)\n"); return 2;
             }
         } else if (strcmp(a, "--dmtp-conf-min") == 0) {
             NEED_ARG();
@@ -2313,24 +2275,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[q4-npu] ERROR: failed to bind http://%s:%u\n", host, port);
             rc = 1;
         } else {
-            if (v8_reflex_explicit || v8_auto_effort_explicit) {
+            if (v8_auto_effort_explicit) {
                 q4_v8_orch_cfg_t v8cfg;
                 q4_v8_orchestrator_get_config(q4_http_v8_orchestrator(srv), &v8cfg);
-                if (v8_reflex_explicit)      v8cfg.enable_reflex_fastpath = v8_reflex_val;
-                if (v8_auto_effort_explicit) v8cfg.enable_auto_effort     = v8_auto_effort_val;
+                v8cfg.enable_auto_effort = v8_auto_effort_val;
                 (void)q4_http_v8_set_config(srv, &v8cfg);
-            }
-            if (v8_noise_gate_explicit || v8_auto_notes_explicit || v8_notes_db != NULL) {
-                q4_v8_ep_cfg_t epcfg;
-                q4_v8_ep_cfg_default(&epcfg);
-                q4_v8_ep_cfg_apply_env(&epcfg);
-                if (v8_noise_gate_explicit) epcfg.enable_noise_gate = v8_noise_gate_val;
-                if (v8_auto_notes_explicit) epcfg.enable_auto_notes = v8_auto_notes_val;
-                if (v8_notes_db != NULL)    epcfg.notes_db_path     = v8_notes_db;
-                if (q4_http_v8_endpoints_init(srv, &epcfg) != 0) {
-                    fprintf(stderr, "[q4-npu] WARN: failed to configure V8 endpoints (notes_db=%s)\n",
-                            v8_notes_db ? v8_notes_db : "(none)");
-                }
             }
             fprintf(stderr, "[q4-npu] serving UI & OpenAI API at http://%s:%u (backend=%s, Ctrl-C to stop)\n",
                     host, q4_http_port(srv), q4_engine_hw_info(eng)->backend);
@@ -2616,31 +2565,49 @@ int main(int argc, char **argv) {
                 char *pbuf = pbuf_stack;
                 size_t pbuf_cap = sizeof(pbuf_stack);
                 int pn = 0;
+                bool prefix_ok = true;
                 if (tool_choice == Q4_TOOL_CHOICE_FUNCTION && forced_tool_name) {
-                    size_t need_sz = strlen(forced_tool_name) + 16u;
-                    if (need_sz > pbuf_cap) {
-                        char *dyn = (char *)malloc(need_sz);
-                        if (dyn) { pbuf = dyn; pbuf_cap = need_sz; }
+                    size_t fn_len = strlen(forced_tool_name);
+                    if (fn_len > SIZE_MAX - 16u) {
+                        prefix_ok = false;
+                    } else {
+                        size_t need_sz = fn_len + 16u;
+                        if (need_sz > pbuf_cap) {
+                            char *dyn = (char *)malloc(need_sz);
+                            if (!dyn) {
+                                /* #420: Fail closed on OOM instead of truncating tool name into pbuf_stack. */
+                                prefix_ok = false;
+                            } else {
+                                pbuf = dyn;
+                                pbuf_cap = need_sz;
+                            }
+                        }
+                        if (prefix_ok) {
+                            pn = snprintf(pbuf, pbuf_cap, "\n<function=%s>\n", forced_tool_name);
+                            if (pn <= 0 || (size_t)pn >= pbuf_cap) prefix_ok = false;
+                        }
                     }
-                    pn = snprintf(pbuf, pbuf_cap, "\n<function=%s>\n", forced_tool_name);
                 } else {
                     pn = snprintf(pbuf, pbuf_cap, "\n");
+                    if (pn <= 0 || (size_t)pn >= pbuf_cap) prefix_ok = false;
                 }
-                size_t plen_safe = 0u;
-                if (pn > 0) {
-                    plen_safe = ((size_t)pn < pbuf_cap) ? (size_t)pn : (pbuf_cap - 1u);
-                }
-                int32_t need = (plen_safe > 0u) ? q4_tok_encode(tk, pbuf, plen_safe, false, NULL, 0) : 0;
-                forced_pt = (int32_t *)malloc((size_t)(1 + (need > 0 ? need : 0)) * sizeof(int32_t));
-                if (forced_pt) {
-                    forced_pt[0] = tc_open;
-                    n_forced_pt = 1u;
-                    if (need > 0) {
-                        q4_tok_encode(tk, pbuf, plen_safe, false, forced_pt + 1, need);
-                        n_forced_pt += (uint32_t)need;
+                if (!prefix_ok) {
+                    fprintf(stderr, "ERROR: unable to allocate/format forced tool prefix for '%s'\n",
+                            forced_tool_name ? forced_tool_name : "");
+                } else {
+                    size_t plen_safe = (size_t)pn;
+                    int32_t need = (plen_safe > 0u) ? q4_tok_encode(tk, pbuf, plen_safe, false, NULL, 0) : 0;
+                    forced_pt = (int32_t *)malloc((size_t)(1 + (need > 0 ? need : 0)) * sizeof(int32_t));
+                    if (forced_pt) {
+                        forced_pt[0] = tc_open;
+                        n_forced_pt = 1u;
+                        if (need > 0) {
+                            q4_tok_encode(tk, pbuf, plen_safe, false, forced_pt + 1, need);
+                            n_forced_pt += (uint32_t)need;
+                        }
+                        run_gp.forced_post_think_ids = forced_pt;
+                        run_gp.n_forced_post_think   = n_forced_pt;
                     }
-                    run_gp.forced_post_think_ids = forced_pt;
-                    run_gp.n_forced_post_think   = n_forced_pt;
                 }
                 if (pbuf != pbuf_stack) free(pbuf);
             }

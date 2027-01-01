@@ -20,10 +20,6 @@
  *                       promotion (0 256-entry leak) + pre-checked admission
  *   8. [PR192-2]        src_img/q4_img_flux2k_v8.c: uint64_t trim alignment
  *                       (zero uint32_t wrap -> zero OOB memmove)
- *   9. [PR194-1]        dsp/q4_spec_wave.c & src/q4_spec_wave_host.c: ILP32
- *                       vocab arithmetic overflow & heapsort wrap guards
- *  10. [PR192-3]        src_img/q4_img_arabic_glyph_cond.c: cp_cap * 4 size_t
- *                       overflow guard in q4_ar_glyph_shape_rtl()
  */
 #define _GNU_SOURCE
 
@@ -45,10 +41,7 @@
 
 #include "q4_runtime.h"
 #include "q4_moe_lookahead.h"
-#include "../dsp/q4_spec_wave.h"
-#include "q4_spec_wave_host.h"
 #include "q4_img_flux2k_v8.h"
-#include "q4_img_arabic_glyph_cond.h"
 #include "img_hmx_crouton_v2.h"
 
 extern int q4_dequant_row_ref(uint16_t qtype, uint8_t layout_mode, uint32_t qmode,
@@ -1201,126 +1194,6 @@ static void test_pr192_2_flux2k_v8_trim_wrap(void) {
           "PR192-2: valid trim_prompt_embeds(33->64) preserves active tokens & zero-pads tail");
 }
 
-/* =========================================================================
- * 9. [PR194-1] dsp/q4_spec_wave.c & src/q4_spec_wave_host.c Vocab Overflows
- * ========================================================================= */
-static int sw_dummy_draft1(void *u, int32_t a, uint32_t p, uint32_t m, uint32_t v,
-                           uint64_t s, int32_t *t, float *c, float *q, int *hq) {
-    (void)u; (void)a; (void)p; (void)m; (void)v; (void)s; (void)t; (void)c; (void)q;
-    if (hq) *hq = 0;
-    return 0;
-}
-static int sw_dummy_verify(void *u, const int32_t *t, uint32_t k, uint32_t p, uint32_t v,
-                           float *l, uint32_t *ml, uint32_t *me, uint32_t *cm) {
-    (void)u; (void)t; (void)k; (void)p; (void)v; (void)l; (void)ml; (void)me; (void)cm;
-    return Q4_WAVE_VERIFY_OK;
-}
-static int sw_dummy_commit(void *u, uint32_t p, uint32_t nk, int32_t lt) {
-    (void)u; (void)p; (void)nk; (void)lt;
-    return Q4_WAVE_OK;
-}
-
-static void test_pr194_1_spec_wave_vocab_overflow(void) {
-    printf("[#205-9] [PR194-1] q4_spec_wave DSP & Host ILP32 vocab overflow guards\n");
-
-    const uint32_t bad_vocabs[4] = {
-        0u,
-        Q4_SPEC_WAVE_MAX_VOCAB + 1u,
-        0x40000000u, /* Wraps vocab * sizeof(float) on ILP32! */
-        0xFFFFFFFFu  /* Wraps heapsort 2*root+1 & memset! */
-    };
-
-    q4_wave_host_ctx_t hctx;
-    for (uint32_t i = 0u; i < 4u; i++) {
-        CHECK(q4_wave_host_init(&hctx, bad_vocabs[i], true, 3.5f) == Q4_WAVE_ERR_INVALID_ARG,
-              "PR194-1: q4_wave_host_init rejects 0 / overflowing vocab_size");
-    }
-    CHECK(q4_wave_host_init(&hctx, 248320u, true, 3.5f) == Q4_WAVE_OK,
-          "PR194-1: q4_wave_host_init accepts Qwen4 vocab_size=248320");
-
-    q4_wave_sample_cfg_t scfg;
-    q4_wave_sample_cfg_default(&scfg, 248320u);
-    scfg.vocab_size = Q4_SPEC_WAVE_MAX_VOCAB + 1u;
-    CHECK(q4_wave_host_set_sampling(&hctx, &scfg) == Q4_WAVE_ERR_INVALID_ARG,
-          "PR194-1: q4_wave_host_set_sampling rejects vocab_size > Q4_SPEC_WAVE_MAX_VOCAB");
-
-    float dummy_logits[4] = { 1.0f, 2.0f, 3.0f, 0.5f };
-    float dummy_probs[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float work_v[4]       = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t work_i[4]    = { 0u, 0u, 0u, 0u };
-
-    for (uint32_t i = 0u; i < 4u; i++) {
-        CHECK(q4_wave_logits_to_probs(dummy_logits, bad_vocabs[i], 1.0f, 2u, 0.9f, 0.0f,
-                                      dummy_probs, work_v, work_i) == Q4_WAVE_ERR_INVALID_ARG,
-              "PR194-1: q4_wave_logits_to_probs rejects 0 / overflowing vocab (0 memset wrap!)");
-    }
-
-    q4_wave_shm_t shm;
-    memset(&shm, 0, sizeof(shm));
-    shm.ctrl.magic           = Q4_SPEC_WAVE_MAGIC;
-    shm.ctrl.version         = Q4_SPEC_WAVE_ABI_VERSION;
-    shm.ctrl.opcode          = Q4_OP_AUTONOMOUS_SPEC_WAVE;
-    shm.ctrl.anchor_token_id = 0;
-    shm.sample_cfg.vocab_size = Q4_SPEC_WAVE_MAX_VOCAB + 1u;
-
-    q4_spec_wave_ops_t ops;
-    memset(&ops, 0, sizeof(ops));
-    ops.draft_stage1    = sw_dummy_draft1;
-    ops.verify_trunk    = sw_dummy_verify;
-    ops.commit_rollback = sw_dummy_commit;
-
-    q4_wave_scratch_t scratch;
-    memset(&scratch, 0, sizeof(scratch));
-    scratch.target_logits = dummy_logits;
-    scratch.p_probs_tmp   = dummy_probs;
-    scratch.work_vals     = work_v;
-    scratch.work_ids      = work_i;
-    scratch.vocab_cap     = UINT32_MAX;
-
-    CHECK(q4_spec_wave_execute(&shm, &ops, NULL, &scratch) == Q4_WAVE_ERR_INVALID_ARG,
-          "PR194-1: q4_spec_wave_execute rejects vocab > Q4_SPEC_WAVE_MAX_VOCAB");
-
-    uint8_t parent[2] = { Q4_WAVE_TREE_NO_PARENT, 0u };
-    int32_t ttoks[2]  = { 0, 1 };
-    q4_wave_tree_verify_out_t tout;
-    CHECK(q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_GREEDY, parent, ttoks, NULL, 2u,
-                                    dummy_probs, NULL, 0x80000000u, 1ULL, NULL, NULL, &tout)
-              == Q4_WAVE_ERR_INVALID_ARG,
-          "PR194-1: q4_wave_verify_tree_exact rejects overflowing vocab");
-
-    /* Valid small softmax + top-k heapsort still produces exact normalized probabilities */
-    CHECK(q4_wave_logits_to_probs(dummy_logits, 4u, 1.0f, 2u, 1.0f, 0.0f,
-                                  dummy_probs, work_v, work_i) == Q4_WAVE_OK &&
-          dummy_probs[2] > dummy_probs[1] &&
-          dummy_probs[0] == 0.0f && dummy_probs[3] == 0.0f &&
-          fabsf((dummy_probs[1] + dummy_probs[2]) - 1.0f) < 1e-5f,
-          "PR194-1: valid q4_wave_logits_to_probs top-k=2 heapsort exact");
-}
-
-/* =========================================================================
- * 10. [PR192-3] q4_img_arabic_glyph_cond.c cp_cap * sizeof(uint32_t) Guard
- * ========================================================================= */
-static void test_pr192_3_arabic_glyph_overflow(void) {
-    printf("[#205-10] [PR192-3] q4_img_arabic_glyph_cond cp_cap * sizeof(uint32_t) overflow guard\n");
-
-    q4_ar_shaped_glyph_t glyphs[64];
-    size_t cnt = 123u;
-    const char *sample = "a";
-
-    CHECK(q4_ar_glyph_shape_rtl(sample, (SIZE_MAX / sizeof(uint32_t)), glyphs, 64u, &cnt)
-              == Q4_ERR_INVALID_ARG && cnt == 0u,
-          "PR192-3: rejects utf8_len == SIZE_MAX/4 (cp_cap*4 overflow!)");
-    CHECK(q4_ar_glyph_shape_rtl(sample, SIZE_MAX, glyphs, 64u, &cnt)
-              == Q4_ERR_INVALID_ARG && cnt == 0u,
-          "PR192-3: rejects utf8_len == SIZE_MAX");
-
-    /* Valid Arabic phrase with Lam-Alef ligature ("صباح الخير") shapes cleanly RTL */
-    const char *ar_utf8 = "\xD8\xB5\xD8\xA8\xD8\xA7\xD8\xAD \xD8\xA7\xD9\x84\xD8\xAE\xD9\x8A\xD8\xB1";
-    CHECK(q4_ar_glyph_shape_rtl(ar_utf8, strlen(ar_utf8), glyphs, 64u, &cnt) == Q4_OK &&
-          cnt == 10u && glyphs[0].is_rtl == 1u,
-          "PR192-3: valid Arabic RTL shaping succeeds cleanly");
-}
-
 int main(void) {
     printf("=== Issue #205 Comprehensive Regression & Equivalence Suite ===\n");
     test_p0_tier2_fitq_rejection_and_math_equivalence();
@@ -1330,8 +1203,6 @@ int main(void) {
     test_pr192_1_crouton_v2_ilp32_overflows();
     test_pr196_1_and_2_moe_lookahead();
     test_pr192_2_flux2k_v8_trim_wrap();
-    test_pr194_1_spec_wave_vocab_overflow();
-    test_pr192_3_arabic_glyph_overflow();
 
     printf("=== Issue #205 Results: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

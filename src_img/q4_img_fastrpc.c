@@ -1237,47 +1237,6 @@ int q4_img_fastrpc_te_layer(q4_img_fastrpc_t *rpc, const q4_img_te_layer_params_
     return dispatch_dsp_rc(rpc, r, st, pc, out_pcycles);
 }
 
-int q4_img_fastrpc_s3_block(q4_img_fastrpc_t *rpc, const q4_img_s3_block_params_t *p, uint64_t *out_pcycles) {
-    if (out_pcycles) *out_pcycles = 0ULL;
-    if (!rpc || !p) return Q4_IMG_ERR_ARG;
-    int ready = check_rpc_compute_ready(rpc);
-    if (ready != Q4_IMG_OK) return ready;
-    if (!rpc->handle_open) return Q4_IMG_ERR_DSP;
-    int32 st = -1; uint64 pc = 0ULL;
-    AEEResult r = q4_img_dsp_s3_block(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
-    return dispatch_dsp_rc(rpc, r, st, pc, out_pcycles);
-}
-
-int q4_img_fastrpc_moe_chunk(q4_img_fastrpc_t *rpc, const q4_img_moe_chunk_params_t *p, uint64_t *out_pcycles) {
-    if (out_pcycles) *out_pcycles = 0ULL;
-    if (!rpc || !p) return Q4_IMG_ERR_ARG;
-    int ready = check_rpc_compute_ready(rpc);
-    if (ready != Q4_IMG_OK) return ready;
-#if defined(Q4_IMG_HAVE_DSP_MOE_CHUNK)
-    if (!rpc->handle_open) return Q4_IMG_ERR_DSP;
-    int32 st = -1; uint64 pc = 0ULL;
-    AEEResult r = q4_img_dsp_moe_chunk(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
-    return dispatch_dsp_rc(rpc, r, st, pc, out_pcycles);
-#else
-    return Q4_IMG_ERR_DSP;
-#endif
-}
-
-int q4_img_fastrpc_ocr_reader_run(q4_img_fastrpc_t *rpc, const q4_img_ocr_reader_params_t *p, uint64_t *out_pcycles) {
-    if (out_pcycles) *out_pcycles = 0ULL;
-    if (!rpc || !p) return Q4_IMG_ERR_ARG;
-    int ready = check_rpc_compute_ready(rpc);
-    if (ready != Q4_IMG_OK) return ready;
-#if defined(Q4_IMG_HAVE_DSP_OCR_READER)
-    if (!rpc->handle_open) return Q4_IMG_ERR_DSP;
-    int32 st = -1; uint64 pc = 0ULL;
-    AEEResult r = q4_img_dsp_ocr_reader_run(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
-    return dispatch_dsp_rc(rpc, r, st, pc, out_pcycles);
-#else
-    return Q4_IMG_ERR_DSP;
-#endif
-}
-
 int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
                                     uint64_t dsp_va,
                                     uint32_t n_rows,
@@ -1286,7 +1245,7 @@ int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
         return Q4_IMG_ERR_ARG;
     }
     if (!rpc->handle_open) return Q4_IMG_ERR_DSP;
-    q4_img_s3_block_params_t sp;
+    q4_img_single_block_params_t sp;
     memset(&sp, 0, sizeof(sp));
     sp.x_va        = dsp_va;
     sp.n_tot       = n_rows;
@@ -1296,9 +1255,9 @@ int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
     int32 st = 0; uint64 pc = 0ULL;
     /* Intentionally bypass check_rpc_compute_ready() so dirty DSP L2 lines are flushed
      * even if host-side preempt/yield was armed asynchronously after the prior block.
-     * On the DSP, both enter_rc != Q4_OK (-5 / -14) and scratch_va == 0 (-1) execute
-     * q4_dcache_flush_inv(x_va, n_rows * row_floats * 4) before returning AEE_SUCCESS. */
-    AEEResult r = q4_img_dsp_s3_block(rpc->handle, (const unsigned char *)&sp, (int)sizeof(sp), &st, &pc);
+     * On the DSP, q4_img_dsp_single_block executes img_dcache_finish_io_buf(x_va, ...)
+     * before returning AEE_SUCCESS on both enter_rc != Q4_OK and scratch_va == 0 (-1). */
+    AEEResult r = q4_img_dsp_single_block(rpc->handle, (const unsigned char *)&sp, (int)sizeof(sp), &st, &pc);
     if (r == 0 && (st == -1 || st == Q4_IMG_ERR_PREEMPTED || st == -5)) {
         if (st == -5 || (st == Q4_IMG_ERR_PREEMPTED && q4_img_fastrpc_auto_yield_requested(rpc))) {
             (void)mark_host_vtcm_yielded(rpc);
@@ -1326,9 +1285,6 @@ DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_adaln,        q4_img_adaln_params_t,     
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_double_block, q4_img_double_block_params_t, Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_single_block, q4_img_single_block_params_t, Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_te_layer,     q4_img_te_layer_params_t,     Q4_IMG_ERR_DSP)
-DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_s3_block,     q4_img_s3_block_params_t,     Q4_IMG_ERR_DSP)
-DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_moe_chunk,       q4_img_moe_chunk_params_t,       Q4_IMG_ERR_DSP)
-DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_ocr_reader_run,  q4_img_ocr_reader_params_t,      Q4_IMG_ERR_DSP)
 
 int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
                                     uint64_t dsp_va,

@@ -85,18 +85,15 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/q4_engine.c"
         "${SCRIPT_DIR}/deltanet_hmx.c"
         "${SCRIPT_DIR}/q4_treewy_gdn.c"
-        "${SCRIPT_DIR}/q4_spec_wave.c"
         "${SCRIPT_DIR}/q4_turboquant_kv.c"
         "${SCRIPT_DIR}/qsa_attn.c"
         "${SCRIPT_DIR}/moe_fused.c"
         "${SCRIPT_DIR}/spec_draft.c"
-        "${SCRIPT_DIR}/spec_dfly2.c"
         "${SCRIPT_DIR}/vision_vit.c"
         "${SCRIPT_DIR}/q4_cdsp_hypervisor.c"
-        "${SCRIPT_DIR}/q4_audio_hmx.c"
     )
     "${HOST_CC}" -O3 -std=gnu11 -fPIC -shared -pthread \
-        -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 -DQ4_TURBOQUANT_LINKED=1 \
+        -DQ4_TREEWY_LINKED=1 -DQ4_TURBOQUANT_LINKED=1 \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
         "${HOST_SRCS[@]}" -lm -o "${BUILD_DIR}/libq4_host_ref.so"
@@ -106,7 +103,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         base="$(basename "${src}" .c)"
         hobj="${BUILD_DIR}/host_obj/${base}.o"
         "${HOST_CC}" -O3 -std=gnu11 -fPIC -pthread \
-            -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 -DQ4_TURBOQUANT_LINKED=1 \
+            -DQ4_TREEWY_LINKED=1 -DQ4_TURBOQUANT_LINKED=1 \
             -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
             -c "${src}" -o "${hobj}"
@@ -200,14 +197,11 @@ C_SRCS=(
     "${SCRIPT_DIR}/moe_fused.c"
     "${SCRIPT_DIR}/deltanet_hmx.c"
     "${SCRIPT_DIR}/q4_treewy_gdn.c"
-    "${SCRIPT_DIR}/q4_spec_wave.c"
     "${SCRIPT_DIR}/q4_turboquant_kv.c"
     "${SCRIPT_DIR}/qsa_attn.c"
     "${SCRIPT_DIR}/spec_draft.c"
-    "${SCRIPT_DIR}/spec_dfly2.c"
     "${SCRIPT_DIR}/vision_vit.c"
     "${SCRIPT_DIR}/q4_cdsp_hypervisor.c"
-    "${SCRIPT_DIR}/q4_audio_hmx.c"
 )
 
 ASM_SRCS=(
@@ -499,11 +493,9 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_s
         "${OBJ_DIR}/moe_fused.o"
         "${OBJ_DIR}/deltanet_hmx.o"
         "${OBJ_DIR}/q4_treewy_gdn.o"
-        "${OBJ_DIR}/q4_spec_wave.o"
         "${OBJ_DIR}/q4_turboquant_kv.o"
         "${OBJ_DIR}/qsa_attn.o"
         "${OBJ_DIR}/spec_draft.o"
-        "${OBJ_DIR}/spec_dfly2.o"
         "${OBJ_DIR}/vision_vit.o"
         "${OBJ_DIR}/hvx_dequant_iq.o"
         "${OBJ_DIR}/hmx_gemm_v81.o"
@@ -536,11 +528,9 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_treewy_sim.c" ]]; t
         "${OBJ_DIR}/moe_fused.o"
         "${OBJ_DIR}/deltanet_hmx.o"
         "${OBJ_DIR}/q4_treewy_gdn.o"
-        "${OBJ_DIR}/q4_spec_wave.o"
         "${OBJ_DIR}/q4_turboquant_kv.o"
         "${OBJ_DIR}/qsa_attn.o"
         "${OBJ_DIR}/spec_draft.o"
-        "${OBJ_DIR}/spec_dfly2.o"
         "${OBJ_DIR}/vision_vit.o"
         "${OBJ_DIR}/hvx_dequant_iq.o"
         "${OBJ_DIR}/hmx_gemm_v81.o"
@@ -560,22 +550,6 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_treewy_sim.c" ]]; t
     echo "${TW_OUT}" | grep -q "TREEWY SIM SUMMARY: fails=0"
 fi
 
-if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_spec_wave_sim.c" ]]; then
-    echo "[sim-wave] Building & running Hexagon ${SIM_MFLAG} Spec-Wave + MFD 1+3x5 + TreeWY suite..."
-    SW_ELF="${BUILD_DIR}/test_spec_wave_sim_${HEXAGON_ARCH}.elf"
-    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 -DQ4_HEXAGON_SIM -DQ4_TEST_SPEC_WAVE_LIVE_TREEWY=1 \
-        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
-        "-I${SCRIPT_DIR}" \
-        "-I${ROOT_DIR}/include" \
-        "${SCRIPT_DIR}/tests_sim/test_spec_wave_sim.c" \
-        "${SCRIPT_DIR}/q4_spec_wave.c" \
-        "${SCRIPT_DIR}/q4_treewy_gdn.c" \
-        -lhexagon -lm -o "${SW_ELF}"
-    SW_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${SW_ELF}" 2>&1)"
-    echo "${SW_OUT}"
-    echo "${SW_OUT}" | grep -q "SPEC WAVE SIM SUMMARY: fails=0"
-fi
-
 if [[ "${MODE}" == "sim" && -f "${ROOT_DIR}/tests/test_flashadapter_sim.c" ]]; then
     echo "[sim-flashadapter] Building & running Hexagon ${SIM_MFLAG} FlashAdapter-KV + #217 TQ + #181 BUG-6 suite..."
     FA_ELF="${BUILD_DIR}/test_flashadapter_sim_${HEXAGON_ARCH}.elf"
@@ -588,11 +562,9 @@ if [[ "${MODE}" == "sim" && -f "${ROOT_DIR}/tests/test_flashadapter_sim.c" ]]; t
         "${OBJ_DIR}/moe_fused.o"
         "${OBJ_DIR}/deltanet_hmx.o"
         "${OBJ_DIR}/q4_treewy_gdn.o"
-        "${OBJ_DIR}/q4_spec_wave.o"
         "${OBJ_DIR}/q4_turboquant_kv.o"
         "${OBJ_DIR}/qsa_attn.o"
         "${OBJ_DIR}/spec_draft.o"
-        "${OBJ_DIR}/spec_dfly2.o"
         "${OBJ_DIR}/vision_vit.o"
         "${OBJ_DIR}/hvx_dequant_iq.o"
         "${OBJ_DIR}/hmx_gemm_v81.o"
@@ -624,11 +596,9 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_v41_gap6_moe_sim.c"
         "${OBJ_DIR}/moe_fused.o"
         "${OBJ_DIR}/deltanet_hmx.o"
         "${OBJ_DIR}/q4_treewy_gdn.o"
-        "${OBJ_DIR}/q4_spec_wave.o"
         "${OBJ_DIR}/q4_turboquant_kv.o"
         "${OBJ_DIR}/qsa_attn.o"
         "${OBJ_DIR}/spec_draft.o"
-        "${OBJ_DIR}/spec_dfly2.o"
         "${OBJ_DIR}/vision_vit.o"
         "${OBJ_DIR}/hvx_dequant_iq.o"
         "${OBJ_DIR}/hmx_gemm_v81.o"

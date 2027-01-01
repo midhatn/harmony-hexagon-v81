@@ -2,8 +2,7 @@
  *
  * mock_jni_v422_e4.h — Minimal Clean-Room JNI 1.6 Mock Header for Host C11 Tests
  *
- * Enables compiling & testing src_reflex/harmony_reflex_jni.c and
- * src_audio/q4_audio_jni.c directly on host Linux under GCC/Clang + ASan/UBSan
+ * Enables compiling & testing src_audio/q4_audio_jni.c directly on host Linux under GCC/Clang + ASan/UBSan
  * to verify concurrent close() teardown synchronization and jbuf_append()
  * overflow safety (#369 #10).
  */

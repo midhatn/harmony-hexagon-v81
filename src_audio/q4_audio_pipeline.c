@@ -1201,121 +1201,9 @@ int q4_audio_npu_try_layernorm(q4_audio_npu_domain_t domain,
 }
 
 /* =========================================================================
- * v4.1 GAP-1: Production CDSP Hypervisor HMX Auto-Wiring (Weak-Ref Safe)
+ * Voice Hexagon CDSP HMX offload removed in Harmony v5.0 (ARM64 CPU runs 11.3x RT).
+ * Pluggable NPU registry stays available for unit tests; auto_acquire stays CPU-only.
  * ========================================================================= */
-
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
-#define Q4_AUD_HYP_WEAK __attribute__((weak))
-#else
-#define Q4_AUD_HYP_WEAK
-#endif
-
-extern int  q4_hyp_host_audio_runtime_acquire(void **out_bridge_ctx) Q4_AUD_HYP_WEAK;
-extern void q4_hyp_host_audio_runtime_release(void) Q4_AUD_HYP_WEAK;
-extern int  q4_hyp_host_audio_bridge_gemm(void *ctx, uint32_t domain,
-                                          const uint8_t *w_data, uint32_t qtype,
-                                          uint32_t M, uint32_t N, uint32_t K,
-                                          const float *bias_opt, const float *X, float *Y,
-                                          const _Atomic bool *abort_opt) Q4_AUD_HYP_WEAK;
-extern int  q4_hyp_host_audio_bridge_dwconv1d(void *ctx, uint32_t domain,
-                                              const float *X, const float *W_kd,
-                                              const float *bias_opt,
-                                              uint32_t T, uint32_t D, uint32_t K_tap,
-                                              uint32_t dilation, bool causal, bool edge_pad,
-                                              float *Y, const _Atomic bool *abort_opt) Q4_AUD_HYP_WEAK;
-extern int  q4_hyp_host_audio_bridge_mhsa(void *ctx, uint32_t domain,
-                                          const float *Q, const float *K, const float *V,
-                                          uint32_t T, uint32_t n_heads, uint32_t head_dim,
-                                          float scale, bool causal,
-                                          const float *rope_cos_opt, const float *rope_sin_opt,
-                                          float *O, const _Atomic bool *abort_opt) Q4_AUD_HYP_WEAK;
-extern int  q4_hyp_host_audio_bridge_swiglu(void *ctx, uint32_t domain,
-                                            const float *gate, const float *up,
-                                            uint32_t n_elems, float *out,
-                                            const _Atomic bool *abort_opt) Q4_AUD_HYP_WEAK;
-extern int  q4_hyp_host_audio_bridge_layernorm(void *ctx, uint32_t domain,
-                                               const float *X, const float *weight,
-                                               const float *bias_opt,
-                                               uint32_t n_rows, uint32_t D, float eps,
-                                               float *Y, const _Atomic bool *abort_opt) Q4_AUD_HYP_WEAK;
-extern void q4_hyp_host_audio_bridge_signal_barge_in(void *ctx) Q4_AUD_HYP_WEAK;
-extern void q4_hyp_host_audio_bridge_clear_barge_in(void *ctx) Q4_AUD_HYP_WEAK;
-
-#undef Q4_AUD_HYP_WEAK
-
-/* Exact-signature UBSan-clean thunks (zero function-pointer casts). */
-static int aud_pipe_hyp_thunk_gemm(void *ctx, q4_audio_npu_domain_t domain,
-                                   const uint8_t *w_data, uint32_t qtype,
-                                   uint32_t M, uint32_t N, uint32_t K,
-                                   const float *bias_opt, const float *X, float *Y,
-                                   const _Atomic bool *abort_opt) {
-    if (!q4_hyp_host_audio_bridge_gemm) return Q4_AUD_NPU_UNAVAIL;
-    return q4_hyp_host_audio_bridge_gemm(ctx, (uint32_t)domain, w_data, qtype,
-                                         M, N, K, bias_opt, X, Y, abort_opt);
-}
-
-static int aud_pipe_hyp_thunk_dwconv1d(void *ctx, q4_audio_npu_domain_t domain,
-                                       const float *X, const float *W_kd,
-                                       const float *bias_opt,
-                                       uint32_t T, uint32_t D, uint32_t K_tap,
-                                       uint32_t dilation, bool causal, bool edge_pad,
-                                       float *Y, const _Atomic bool *abort_opt) {
-    if (!q4_hyp_host_audio_bridge_dwconv1d) return Q4_AUD_NPU_UNAVAIL;
-    return q4_hyp_host_audio_bridge_dwconv1d(ctx, (uint32_t)domain, X, W_kd, bias_opt,
-                                             T, D, K_tap, dilation, causal, edge_pad, Y, abort_opt);
-}
-
-static int aud_pipe_hyp_thunk_mhsa(void *ctx, q4_audio_npu_domain_t domain,
-                                   const float *Q, const float *K, const float *V,
-                                   uint32_t T, uint32_t n_heads, uint32_t head_dim,
-                                   float scale, bool causal,
-                                   const float *rope_cos_opt, const float *rope_sin_opt,
-                                   float *O, const _Atomic bool *abort_opt) {
-    if (!q4_hyp_host_audio_bridge_mhsa) return Q4_AUD_NPU_UNAVAIL;
-    return q4_hyp_host_audio_bridge_mhsa(ctx, (uint32_t)domain, Q, K, V,
-                                         T, n_heads, head_dim, scale, causal,
-                                         rope_cos_opt, rope_sin_opt, O, abort_opt);
-}
-
-static int aud_pipe_hyp_thunk_swiglu(void *ctx, q4_audio_npu_domain_t domain,
-                                     const float *gate, const float *up,
-                                     uint32_t n_elems, float *out,
-                                     const _Atomic bool *abort_opt) {
-    if (!q4_hyp_host_audio_bridge_swiglu) return Q4_AUD_NPU_UNAVAIL;
-    return q4_hyp_host_audio_bridge_swiglu(ctx, (uint32_t)domain, gate, up,
-                                           n_elems, out, abort_opt);
-}
-
-static int aud_pipe_hyp_thunk_layernorm(void *ctx, q4_audio_npu_domain_t domain,
-                                        const float *X, const float *weight,
-                                        const float *bias_opt,
-                                        uint32_t n_rows, uint32_t D, float eps,
-                                        float *Y, const _Atomic bool *abort_opt) {
-    if (!q4_hyp_host_audio_bridge_layernorm) return Q4_AUD_NPU_UNAVAIL;
-    return q4_hyp_host_audio_bridge_layernorm(ctx, (uint32_t)domain, X, weight, bias_opt,
-                                              n_rows, D, eps, Y, abort_opt);
-}
-
-static void aud_pipe_hyp_thunk_sig_barge(void *ctx) {
-    if (q4_hyp_host_audio_bridge_signal_barge_in) {
-        q4_hyp_host_audio_bridge_signal_barge_in(ctx);
-    }
-}
-
-static void aud_pipe_hyp_thunk_clr_barge(void *ctx) {
-    if (q4_hyp_host_audio_bridge_clear_barge_in) {
-        q4_hyp_host_audio_bridge_clear_barge_in(ctx);
-    }
-}
-
-static bool aud_str_ieq_n(const char *a, size_t a_len, const char *b) {
-    if (!a || !b) return false;
-    size_t i = 0u;
-    for (; i < a_len && b[i] != '\0'; ++i) {
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
-    }
-    return (i == a_len && b[i] == '\0');
-}
 
 int q4_audio_npu_register_backend(const q4_audio_npu_backend_t *backend) {
     if (!backend) return Q4_AUD_ERR_ARG;
@@ -1327,106 +1215,14 @@ void q4_audio_npu_unregister_backend(void) {
 }
 
 bool q4_audio_npu_env_enabled(void) {
-    const char *v = getenv("HARMONY_VOICE_NPU_OFFLOAD");
-    if (!v || !v[0]) return false; /* Production default: opt-in only (fast CPU NEON) */
-    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
-    size_t len = strlen(v);
-    while (len > 0u && (v[len - 1u] == ' ' || v[len - 1u] == '\t' ||
-                        v[len - 1u] == '\r' || v[len - 1u] == '\n')) {
-        len--;
-    }
-    if (len == 0u) return false;
-    /* Opt-in ONLY for explicit developer / silicon benchmarking values */
-    if (aud_str_ieq_n(v, len, "1") || aud_str_ieq_n(v, len, "true") ||
-        aud_str_ieq_n(v, len, "yes") || aud_str_ieq_n(v, len, "on")) {
-        return true;
-    }
-    /* Unset, empty, "0"/"off"/"false"/"no"/"disabled"/"cpu"/"auto", or unknown: stay on CPU */
     return false;
 }
 
-static bool aud_npu_unregister_if_ctx_matches(void *expected_ctx) {
-    pthread_mutex_lock(&g_aud_npu_reg.mu);
-    if (!g_aud_npu_reg.active || g_aud_npu_reg.backend.ctx != expected_ctx) {
-        pthread_mutex_unlock(&g_aud_npu_reg.mu);
-        return false;
-    }
-    g_aud_npu_reg.drain_waiters++;
-    while (g_aud_npu_reg.inflight > 0u) {
-        pthread_cond_wait(&g_aud_npu_reg.cv_idle, &g_aud_npu_reg.mu);
-    }
-    bool unregistered = false;
-    if (g_aud_npu_reg.active && g_aud_npu_reg.backend.ctx == expected_ctx) {
-        memset(&g_aud_npu_reg.backend, 0, sizeof(g_aud_npu_reg.backend));
-        g_aud_npu_reg.active = false;
-        unregistered = true;
-    }
-    g_aud_npu_reg.drain_waiters--;
-    pthread_mutex_unlock(&g_aud_npu_reg.mu);
-    return unregistered;
-}
-
-static pthread_mutex_t g_aud_npu_auto_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t        g_aud_npu_auto_refs = 0u;
-static bool            g_aud_npu_auto_wired = false;
-static void           *g_aud_npu_auto_ctx = NULL;
-
 bool q4_audio_npu_auto_acquire(void) {
-    pthread_mutex_lock(&g_aud_npu_auto_mu);
-    if (g_aud_npu_auto_refs < UINT32_MAX) {
-        g_aud_npu_auto_refs++;
-    }
-    if (g_aud_npu_auto_refs == 1u) {
-        g_aud_npu_auto_wired = false;
-        g_aud_npu_auto_ctx   = NULL;
-    }
-    if (!g_aud_npu_auto_wired && q4_audio_npu_env_enabled() && !q4_audio_npu_is_available()) {
-        if (q4_hyp_host_audio_runtime_acquire &&
-            q4_hyp_host_audio_runtime_release &&
-            q4_hyp_host_audio_bridge_gemm) {
-            void *bridge_ctx = NULL;
-            if (q4_hyp_host_audio_runtime_acquire(&bridge_ctx) == 0 && bridge_ctx != NULL) {
-                q4_audio_npu_backend_t b;
-                memset(&b, 0, sizeof(b));
-                b.ctx             = bridge_ctx;
-                b.gemm            = aud_pipe_hyp_thunk_gemm;
-                b.dwconv1d        = aud_pipe_hyp_thunk_dwconv1d;
-                b.mhsa            = aud_pipe_hyp_thunk_mhsa;
-                b.swiglu          = aud_pipe_hyp_thunk_swiglu;
-                b.layernorm       = aud_pipe_hyp_thunk_layernorm;
-                b.signal_barge_in = aud_pipe_hyp_thunk_sig_barge;
-                b.clear_barge_in  = aud_pipe_hyp_thunk_clr_barge;
-                if (q4_audio_npu_register_backend(&b) == Q4_AUD_OK) {
-                    g_aud_npu_auto_wired = true;
-                    g_aud_npu_auto_ctx   = bridge_ctx;
-                } else {
-                    q4_hyp_host_audio_runtime_release();
-                }
-            }
-        }
-    }
-    const bool live = q4_audio_npu_is_available();
-    pthread_mutex_unlock(&g_aud_npu_auto_mu);
-    return live;
+    return false;
 }
 
 void q4_audio_npu_auto_release(void) {
-    pthread_mutex_lock(&g_aud_npu_auto_mu);
-    if (g_aud_npu_auto_refs == 0u) {
-        pthread_mutex_unlock(&g_aud_npu_auto_mu);
-        return;
-    }
-    g_aud_npu_auto_refs--;
-    if (g_aud_npu_auto_refs == 0u && g_aud_npu_auto_wired) {
-        /* Drain & unregister ONLY our auto-wired backend BEFORE tearing down CDSP handle */
-        (void)aud_npu_unregister_if_ctx_matches(g_aud_npu_auto_ctx);
-        if (q4_hyp_host_audio_runtime_release) {
-            q4_hyp_host_audio_runtime_release();
-        }
-        g_aud_npu_auto_wired = false;
-        g_aud_npu_auto_ctx   = NULL;
-    }
-    pthread_mutex_unlock(&g_aud_npu_auto_mu);
 }
 
 #if defined(__aarch64__) && defined(__clang__)

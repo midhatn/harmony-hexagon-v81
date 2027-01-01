@@ -16,12 +16,12 @@
 #            with explicit availability reporting (never fakes CBMC if absent)
 #   Stage 3: Clang Static Analyzer (`clang --analyze -Xanalyzer -analyzer-output=text`)
 #            plus optional `clang-tidy` across all host-compilable C11 engine modules
-#            (src/, src_img/, src_ocr/, src_reflex/, src_audio/)
+#            (src/, src_img/, src_ocr/, src_audio/)
 #
 # Usage:
 #   bash tests/run_static_analysis_gate.sh
-#   bash tests/run_static_analysis_gate.sh --modules host,img,ocr,reflex,audio
-#   bash tests/run_static_analysis_gate.sh --modules img,ocr,reflex,audio --cbmc-timeout 45
+#   bash tests/run_static_analysis_gate.sh --modules host,img,ocr,audio
+#   bash tests/run_static_analysis_gate.sh --modules img,ocr,audio --cbmc-timeout 45
 #   bash tests/run_static_analysis_gate.sh --no-docker --skip-cbmc
 #   bash tests/run_static_analysis_gate.sh --no-docker --skip-sanitizer --skip-cbmc --shard 1/4
 set -euo pipefail
@@ -29,7 +29,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-MODULES="host,img,ocr,reflex,audio,tools,dsp"
+MODULES="host,img,ocr,audio,tools,dsp"
 RUN_SANITIZER=1
 RUN_CBMC=1
 RUN_ANALYZER=1
@@ -203,7 +203,7 @@ if [[ "${RUN_SANITIZER}" == "1" ]]; then
             "${SAN_CC}" ${SAN_COMMON} -Wno-unused-function -DQ4_CPU_REF -DQ4_NO_ASM \
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/dsp_img" \
                 -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_ocr" \
-                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_reflex" \
+                -I"${ROOT_DIR}/src_audio" \
                 -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
                 -c "${ROOT_DIR}/tests/formal/cbmc_contracts.c" -o "${SAN_OBJ_DIR}/cbmc_contracts.o" && \
             "${SAN_CC}" ${SAN_COMMON} -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
@@ -308,7 +308,7 @@ if [[ "${RUN_CBMC}" == "1" ]]; then
                 -DQ4_CPU_REF -DQ4_NO_ASM \
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/dsp_img" \
                 -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_ocr" \
-                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_reflex" \
+                -I"${ROOT_DIR}/src_audio" \
                 -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
                 --function "${fn}" "${CBMC_DROP_UNUSED[@]}" \
                 --bounds-check --pointer-check --div-by-zero-check \
@@ -446,13 +446,6 @@ PYEOF
             append_module_tus "ocr" "${OCR_FLAGS}" "${OCR_SRCS[@]}"
         fi
 
-        if module_enabled "reflex"; then
-            mapfile -t REFLEX_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_reflex/build_reflex_host.sh" "${ROOT_DIR}/src_reflex")
-            [[ -f "${ROOT_DIR}/src_reflex/q4_reflex_cli.c" ]] && REFLEX_SRCS+=("${ROOT_DIR}/src_reflex/q4_reflex_cli.c")
-            REFLEX_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_reflex"
-            append_module_tus "reflex" "${REFLEX_FLAGS}" "${REFLEX_SRCS[@]}"
-        fi
-
         if module_enabled "audio"; then
             mapfile -t AUDIO_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_audio/build_audio.sh" "${ROOT_DIR}/src_audio")
             [[ -f "${ROOT_DIR}/src_audio/q4_audio_cli.c" ]] && AUDIO_SRCS+=("${ROOT_DIR}/src_audio/q4_audio_cli.c")
@@ -486,14 +479,10 @@ PYEOF
                 "${ROOT_DIR}/dsp/q4_iq_tables.c" \
                 "${ROOT_DIR}/dsp/q4_matmul.c" \
                 "${ROOT_DIR}/dsp/qsa_attn.c" \
-                "${ROOT_DIR}/dsp/spec_dfly2.c" \
                 "${ROOT_DIR}/dsp/spec_draft.c" \
                 "${ROOT_DIR}/dsp/vision_vit.c" \
                 "${ROOT_DIR}/dsp_img/img_attn.c" \
-                "${ROOT_DIR}/dsp_img/img_gemm.c" \
-                "${ROOT_DIR}/dsp_img/img_ocr_reader.c" \
-                "${ROOT_DIR}/dsp_img/img_s3_block.c" \
-                "${ROOT_DIR}/dsp_img/img_video_dit.c"; do
+                "${ROOT_DIR}/dsp_img/img_gemm.c"; do
                 [[ -f "${df}" ]] && DSP_SRCS+=("${df}")
             done
             if [[ ${#DSP_SRCS[@]} -gt 0 ]]; then

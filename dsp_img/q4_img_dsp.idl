@@ -86,20 +86,6 @@ interface q4_img_dsp : remote_handle64 {
         rout uint64        pcycles
     );
 
-    /* Full S3-DiT block (Ming-Image-0.2-Design / Z-Image, q4_img_s3_block_params_t). */
-    AEEResult s3_block(
-        in sequence<octet> params,
-        rout int32         status,
-        rout uint64        pcycles
-    );
-
-    /* Fused Contiguous MoE Super-Chunk (Ming BailingMoeV2 TE, q4_img_moe_chunk_params_t). */
-    AEEResult moe_chunk(
-        in sequence<octet> params,
-        rout int32         status,
-        rout uint64        pcycles
-    );
-
     /* v2.1: Step-boundary preemptible VTCM/HMX/HVX/clock yield (keeps DMA-BUF maps alive). */
     AEEResult yield_vtcm(
         in uint32   flags,
@@ -121,19 +107,5 @@ interface q4_img_dsp : remote_handle64 {
         in uint32   ctrl_flags,
         rout int32  status,
         rout uint32 prev_flags
-    );
-
-    /* v2.1: Full Waraqa v1 Arabic OCR Reader (8-conv Q8 stem + 6L Q8 Transformer + CTC head). */
-    AEEResult ocr_reader_run(
-        in sequence<octet> params,
-        rout int32         status,
-        rout uint64        pcycles
-    );
-
-    /* v2.2: Preemptible Video DiT block (LTX-Video-2B: 3D-RoPE + XAttention + W4A8 FFN). */
-    AEEResult video_dit_block_run(
-        in sequence<octet> params,
-        rout int32         status,
-        rout uint64        pcycles
     );
 };

@@ -5,7 +5,6 @@
  * tests/test_v42_srv_perf_guard.c - Comprehensive C11 Regression & Guardrail Suite
  *
  * Verifies every bullet of GitHub Issues #300 and #304 + Track 4.2-9A:
- *   1. #300.1  Q4AL uint32 ceiling-division wraparound OOB rejection (seq_len=0xFFFFFFFF, n_pages=0)
  *   2. #300.2  Shared agent_id active priority/cancel isolation + waiter_count/generation anti-recycle
  *   3. #300.3  ADPF concurrent set_adpf(NULL)/reattach synchronization (gen_mu -> eng_rwlock)
  *   4. #300.4  tool_call.c O(N) EOF stack matcher (K=2000 unclosed opens) & O(N) FSM_STREAM_STR_VAL
@@ -21,7 +20,6 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "q4_runtime.h"
-#include "q4_allotrope_kv.h"
 #include "q4_flashadapter_kv.h"
 #include "q4_kv_streamer.h"
 #include "q4_kv_snapshot.h"
@@ -30,7 +28,6 @@
 #include "q4_hkv_v051.h"
 #include "q4_kv_aead.h"
 #include "sampler_neon.h"
-#include "q4_suffix_tree.h"
 #include "agent_pool.h"
 #include "adpf_hint.h"
 
@@ -123,81 +120,6 @@ static int http_raw_exchange(uint16_t port, const char *req, size_t req_len,
     if (resp && resp_cap > 0u) resp[got] = '\0';
     close(fd);
     return (int)got;
-}
-
-/* =========================================================================
- * 1. #300.1: Q4AL uint32 ceiling-division wraparound OOB rejection
- * ========================================================================= */
-typedef struct test_allo_snap_hdr {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t n_layers;
-    uint32_t kv_heads;
-    uint32_t head_dim;
-    uint32_t page_tokens;
-    uint32_t seq_len;
-    uint32_t n_pages;
-    uint32_t n_native_saved;
-    uint8_t  backing_fmt;
-    uint8_t  native_fmt;
-    uint16_t flags;
-    uint64_t payload_bytes;
-    uint32_t payload_crc32;
-    uint32_t header_crc32;
-    uint32_t reserved[2];
-} test_allo_snap_hdr_t;
-
-static void test_300_1_q4al_uint32_wrap(void) {
-    printf("[1/11] #300.1 Q4AL uint32 ceiling-division wraparound OOB guard...\n");
-    q4_allotrope_config_t cfg;
-    q4_allotrope_config_default(&cfg);
-    cfg.n_layers       = 2u;
-    cfg.kv_heads       = 2u;
-    cfg.head_dim       = 64u;
-    cfg.page_tokens    = 16u;
-    cfg.max_seqs       = 2u;
-    cfg.num_native_slots  = 4u;
-    cfg.budget_bytes      = 0ULL;
-    cfg.max_logical_pages = 32u;
-    cfg.backing_fmt    = Q4_ALLO_FMT_FP16;
-    cfg.native_fmt     = Q4_ALLO_FMT_FP16;
-    cfg.policy.recent_tokens_per_seq = UINT32_MAX;
-    q4_allotrope_kv_t *kv = q4_allotrope_kv_create(&cfg);
-    CHECK(kv != NULL, "#300.1 create Q4AL KV instance");
-    if (!kv) return;
-
-    uint32_t sid = 0u;
-    CHECK(q4_allotrope_kv_seq_alloc(kv, &sid) == 0, "#300.1 seq_alloc");
-
-    /* Craft Q4AL snapshot with seq_len = 0xFFFFFFFF and n_pages = 0 (old formula wrapped to 0!) */
-    const uint32_t bad_lens[2] = { 0xFFFFFFFFu, 0xFFFFFFF1u };
-    for (int i = 0; i < 2; i++) {
-        test_allo_snap_hdr_t hdr;
-        memset(&hdr, 0, sizeof(hdr));
-        hdr.magic          = Q4_ALLOTROPE_SNAP_MAGIC;
-        hdr.version        = Q4_ALLOTROPE_SNAP_VER;
-        hdr.n_layers       = cfg.n_layers;
-        hdr.kv_heads       = cfg.kv_heads;
-        hdr.head_dim       = cfg.head_dim;
-        hdr.page_tokens    = cfg.page_tokens;
-        hdr.seq_len        = bad_lens[i];
-        hdr.n_pages        = 0u;
-        hdr.n_native_saved = 0u;
-        hdr.backing_fmt    = (uint8_t)cfg.backing_fmt;
-        hdr.native_fmt     = (uint8_t)cfg.native_fmt;
-        hdr.payload_bytes  = 0ULL;
-        hdr.payload_crc32  = 0u;
-        hdr.header_crc32   = test_crc32(&hdr, offsetof(test_allo_snap_hdr_t, header_crc32));
-
-        int rc = q4_allotrope_kv_snapshot_load(kv, sid, (const uint8_t *)&hdr, sizeof(hdr));
-        CHECK(rc != 0, "#300.1 crafted wrapped seq_len with n_pages=0 rejected fail-closed");
-    }
-
-    /* Rebalance with recent_tokens_per_seq = UINT32_MAX must not wrap */
-    (void)q4_allotrope_kv_policy_rebalance(kv);
-    CHECK(true, "#300.1 policy_rebalance with UINT32_MAX recent_tokens completes without wrap/crash");
-
-    q4_allotrope_kv_destroy(kv);
 }
 
 /* =========================================================================
@@ -2154,42 +2076,6 @@ static void test_v42_http_spec_upstream_hardening(void) {
                       "sglang#60192 prior turn </think> does not bleed past <|im_end|>/<|im_start|> into open <think>");
             }
 
-            /* E. MNN#5322: Skip unused prompt Suffix-Tree indexing when max_tokens <= 1 */
-            {
-                q4_suffix_tree_t *st = q4_engine_suffix_tree(eng);
-                CHECK(st != NULL, "MNN#5322 engine suffix tree present");
-                if (st) {
-                    q4_suffix_tree_reset_all(st);
-                    int32_t p_rep[24];
-                    for (uint32_t i = 0u; i < 24u; i++) p_rep[i] = (int32_t)('a' + (i % 6u));
-                    q4_gen_params_t gp;
-                    q4_gen_params_default(&gp);
-                    gp.max_tokens         = 1;
-                    gp.think_effort       = Q4_THINK_OFF;
-                    gp.spec_mode          = Q4_SPEC_NGRAM;
-                    gp.sample.temperature = 0.0f;
-                    int32_t out1[4] = {0};
-                    uint32_t n1 = 0u;
-                    q4_finish_reason_t fr1 = q4_generate(eng, p_rep, 24u, &gp, NULL, NULL, out1, &n1, NULL);
-                    q4_suffix_tree_stats_t s1;
-                    q4_suffix_tree_get_stats(st, &s1);
-                    CHECK(fr1 != Q4_FINISH_ERROR && n1 <= 1u &&
-                          s1.turn_count == 0u && s1.local_tokens == 0u,
-                          "MNN#5322 max_tokens=1 skips unused prompt suffix-tree indexing");
-
-                    /* Now max_tokens=4 MUST index the prompt normally */
-                    gp.max_tokens = 4;
-                    int32_t out4[8] = {0};
-                    uint32_t n4 = 0u;
-                    q4_finish_reason_t fr4 = q4_generate(eng, p_rep, 24u, &gp, NULL, NULL, out4, &n4, NULL);
-                    q4_suffix_tree_stats_t s4;
-                    q4_suffix_tree_get_stats(st, &s4);
-                    CHECK(fr4 != Q4_FINISH_ERROR && n4 <= 4u &&
-                          s4.turn_count == 1u && s4.local_tokens >= 24u,
-                          "MNN#5322 max_tokens=4 indexes prompt into suffix tree cleanly");
-                }
-            }
-
             /* F. LiteRT-LM#5322 tail-budget cap + LiteRT-LM#5323 fail-closed checkpoint/rollback guards */
             {
                 int32_t p_tail[16];
@@ -2337,7 +2223,6 @@ static void test_325_3_agent_pool_p0_livelock_and_prio_theft(void) {
 
 int main(void) {
     printf("=== Harmony v4.2 Server/Parsers/Scripts (#300/#304/#326) & Track 4.2-9A Guardrails Suite ===\n");
-    test_300_1_q4al_uint32_wrap();
     test_300_2_agent_pool_shared_slot_races();
     test_300_4_tool_call_linear_complexity();
     test_300_http_hardening();

@@ -110,8 +110,6 @@ jobs:
           python3 -B tools/verify_v42_jni_abi_parity.py --self-test
           python3 -B tools/verify_v42_jni_abi_parity.py --engine-root .
           python3 -B -m unittest -v tests/test_verify_v42_jni_abi_parity.py
-          python3 -B tools/eval_arabic_expressive_tts.py --selftest
-          python3 -B -m unittest -v tests/test_eval_arabic_expressive_tts.py
           python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
 
       - name: Verify Static Analyzer shard partition completeness (100% TU parity)
@@ -125,7 +123,7 @@ jobs:
               )
               return [ln for ln in out.splitlines() if re.match(r"^\d+:[a-z]+:", ln)]
           full = list_tus()
-          assert len(full) >= 100, f"Unexpectedly few TUs: {len(full)}"
+          assert len(full) >= 70, f"Unexpectedly few TUs: {len(full)}"
           for n in (4, 8):
               shards = [list_tus("--shard", f"{k}/{n}") for k in range(1, n + 1)]
               combined = [t for s in shards for t in s]
@@ -177,7 +175,6 @@ jobs:
               pathlib.Path("hw_quant/dflash2_v5"),
               pathlib.Path("hw_quant/image"),
               pathlib.Path("hw_quant/ocr"),
-              pathlib.Path("hw_quant/reflex"),
               pathlib.Path("hw_quant/v6"),
               pathlib.Path("hw_quant/v7"),
               pathlib.Path("hw_quant/video"),
@@ -255,7 +252,6 @@ jobs:
             dsp/qsa_attn.c
             dsp/moe_fused.c
             dsp/spec_draft.c
-            dsp/spec_dfly2.c
             dsp/vision_vit.c
           )
           printf '%s\n' "${HOST_SRCS[@]}" | xargs -P "$(nproc)" -I{} bash -c '
@@ -402,7 +398,6 @@ jobs:
           fail=0
           run_suite "LLM Host"         "./src/build/test_host_unit"         bash src/build_host.sh cpu || fail=1
           run_suite "LLM Guard #300"   "./src/build/test_v42_srv_perf_guard" true                      || fail=1
-          run_suite "SuffixTree v4.2"  "./src/build/test_v42_suffix_tree"    true                      || fail=1
           run_suite "HorizonKV v0.8.3" "./src/build/test_hkv_v051"           true                      || fail=1
           run_suite "GDN Ckpt+DASC"    "./src/build/test_v42_gdn_ckpt_dasc"  true                      || fail=1
           run_suite "8GB UFS + H-OPT"  "./src/build/test_v42_8gb_ufs_hopt"   true                      || fail=1
@@ -420,7 +415,7 @@ jobs:
           ccache -s || true
 
   c11-multimodal-units:
-    name: Host C11 Multimodal Units (Image, OCR, Audio, Reflex)
+    name: Host C11 Multimodal Units (Image, OCR, Audio)
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
     runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
@@ -464,7 +459,7 @@ jobs:
           echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
           ccache --zero-stats || true
 
-      - name: Build & run Image, OCR, Audio & Reflex Host C11 Unit Suites (2 parallel lanes)
+      - name: Build & run Image, OCR & Audio Host C11 Unit Suites (2 parallel lanes)
         run: |
           set -euo pipefail
           LOG_DIR="$(mktemp -d /tmp/c11_mm_logs.XXXXXX)"
@@ -502,8 +497,6 @@ jobs:
             f=0
             run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"                     bash src_ocr/build_ocr_host.sh cpu       || f=1
             run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"                 bash src_audio/build_audio.sh cpu        || f=1
-            run_suite "Voice NPU v4.2"  "./src_audio/build/test_v42_voice_npu_and_tts_ctrl" true                                     || f=1
-            run_suite "Tier-0 Reflex"   "./src_reflex/build/test_reflex_unit"               bash src_reflex/build_reflex_host.sh cpu || f=1
             exit "${f}"
           ) > "${LOG_DIR}/lane_other.log" 2>&1 &
           pid_other=$!
@@ -515,7 +508,7 @@ jobs:
 
           echo "--- Lane 1: Image Studio + Image v4.2 (rc=${rc_img}) ---"
           cat "${LOG_DIR}/lane_img.log"
-          echo "--- Lane 2: Waraqa OCR + Audio + Voice NPU + Reflex (rc=${rc_other}) ---"
+          echo "--- Lane 2: Waraqa OCR + Audio (rc=${rc_other}) ---"
           cat "${LOG_DIR}/lane_other.log"
           ccache -s || true
           [[ "${rc_img}" -eq 0 && "${rc_other}" -eq 0 ]]
@@ -726,6 +719,8 @@ jobs:
               set -euo pipefail
               python3 -B -m unittest hw_quant/image/test_pack_image_q4img.py
               python3 -B -m unittest hw_quant/video/test_ltx2b_pack.py
+              python3 -B -m unittest -v tools/test_bench_quran_tashkeel.py
+              python3 -B tests/test_parity.py --self-test
             ) > "${LOG_DIR}/lane_b.log" 2>&1 &
             pid_2=$!
 
@@ -742,8 +737,7 @@ jobs:
           else
             (
               set -euo pipefail
-              bash src_reflex/build_reflex_host.sh cpu
-              for t in hw_quant/dflash2_v5/test_*.py hw_quant/reflex/test_*.py; do
+              for t in hw_quant/dflash2_v5/test_*.py; do
                 echo "=== Running ${t} ==="
                 if grep -q "unittest.TestCase" "${t}"; then
                   python3 -B -m unittest "${t}"
@@ -772,7 +766,7 @@ jobs:
             wait "${pid_2}"; rc_2=$?
             set -e
 
-            echo "--- Lane C: dflash2_v5 + reflex (rc=${rc_1}) ---"
+            echo "--- Lane C: dflash2_v5 (rc=${rc_1}) ---"
             cat "${LOG_DIR}/lane_c.log"
             echo "--- Lane D: v6 + v7 (rc=${rc_2}) ---"
             cat "${LOG_DIR}/lane_d.log"
@@ -780,7 +774,7 @@ jobs:
           fi
 
   hw-quant-python:
-    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
+    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, v6, v7, video)
     needs: [changes, hw-quant-python-shard]
     if: always() && !cancelled()
     runs-on: ubuntu-latest

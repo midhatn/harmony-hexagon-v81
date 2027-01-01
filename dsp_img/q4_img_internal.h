@@ -14,8 +14,6 @@
 #include <stdint.h>
 #include "q4_dsp_internal.h"
 #include "q4_img_format.h"
-#include "q4_img_ocr.h"
-#include "q4_img_video.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -310,24 +308,27 @@ int q4_img_gemm_select_fp8_w8a8_plan(q4_img_gemm_vtcm_layout_t *vlay,
                                      int want_udma, int any_va40, int any_unaligned128,
                                      int any_swiglu, uint32_t *out_chkb,
                                      size_t *out_vbuf_blk64_bytes);
-uint32_t q4_img_ocr_select_conv_m64(uintptr_t base_va, size_t budget_bytes,
-                                    uint32_t k_pad128, uint32_t n_pairs, uint32_t sp_out,
-                                    size_t *out_total_bytes);
 int q4_img_attn_run(q4_img_session_t *sess, const q4_img_attn_params_t *p);
 int q4_img_attn_run_masked(q4_img_session_t *sess, const q4_img_attn_params_t *p,
                            const uint8_t *kv_mask);
 int q4_img_attn_run_ex(q4_img_session_t *sess, const q4_img_attn_params_t *p,
                        const uint8_t *kv_mask, uint32_t o_tok_stride);
+/* XAttention Antidiagonal Block-Sparse Attention configuration (internal & C API). */
+typedef struct q4_img_xattn_cfg_s {
+    float    threshold;      /* cumulative antidiag softmax mass threshold (e.g. 0.90f; <=0 => keep_ratio) */
+    float    keep_ratio;     /* fraction of active KV blocks kept in (0, 1] (>=1.0 => dense exact) */
+    uint32_t min_keep_blks;  /* minimum blocks kept per query block (0 => 1) */
+    uint32_t flags;          /* bit 0: force-keep diagonal (kb==qb) + sink (kb==0) */
+} q4_img_xattn_cfg_t;
+
+#define Q4_IMG_XATTN_FLAG_FORCE_DIAG_SINK (1u << 0)
+
 int q4_img_attn_run_xattn(q4_img_session_t *sess, const q4_img_attn_params_t *p,
                           const uint8_t *kv_mask, uint32_t o_tok_stride,
                           const q4_img_xattn_cfg_t *xattn,
                           uint32_t *out_blocks_kept, uint32_t *out_blocks_total);
 int q4_img_mrope_run(q4_img_session_t *sess, const q4_img_mrope_params_t *p);
 int q4_img_adaln_run(q4_img_session_t *sess, const q4_img_adaln_params_t *p);
-int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *p);
-int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t *p);
-int q4_img_ocr_reader_run(q4_img_session_t *sess, const q4_img_ocr_reader_params_t *p);
-int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_params_t *p);
 void q4_img_rope3d_build_grid_tables(float *cos_out, float *sin_out,
                                      uint32_t grid_t, uint32_t grid_h, uint32_t grid_w,
                                      uint32_t head_dim, const uint32_t axis_pairs_opt[3],

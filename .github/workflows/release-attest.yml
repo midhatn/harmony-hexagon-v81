@@ -92,8 +92,6 @@ jobs:
             bash /work/src_audio/build_audio.sh android-jni
             bash /work/src_audio/build_audio.sh av-video-jni
             bash /work/src_audio/build_audio.sh android
-            bash /work/src_reflex/build_reflex_host.sh android-jni
-            bash /work/src_reflex/build_reflex_host.sh android
           '
 
       - name: Run automated DSP ASM & ARM64 ELF release gate on freshly built binaries
@@ -132,8 +130,6 @@ jobs:
             "src_audio/build/libharmony_av_video_engine.so"
             "src_audio/build/q4-audio"
             "src_audio/build/q4-av-video"
-            "src_reflex/build/libharmony_reflex_engine.so"
-            "src_reflex/build/q4-reflex"
           )
 
           for rel in "${BUILT_ARTIFACTS[@]}"; do

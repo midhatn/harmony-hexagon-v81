@@ -9,15 +9,14 @@ Fail-closed cross-repo verification gate locking `midhatn/harmony-hexagon-v81`
   1. Kotlin `external fun` <-> C `JNIEXPORT` <-> Linker `.map` 3-Way Parity:
        - Auto-discovers every non-test `external fun` declaration in the Android
          source tree (`HarmonyNative`, `HarmonyImageNative`, `WaraqaNativeBridge`,
-         `ReflexNativeBridge`, `HarmonyAudioNative`, `HarmonyAvVideoNative`, plus
+         `HarmonyAudioNative`, `HarmonyAvVideoNative`, plus
          any newly added native bridge).
        - Verifies exact 1:1 JNI symbol name parity, exact parameter count, exact
          JNI parameter & return C-type parity, and linker `.map` visibility
          coverage (`LEGACY_JNI_SIG_DIFF == 0`).
   2. All 6 ARM64 Android `.so` Binary Audits (Pure-Python ELF64 + optional `nm -D`):
        - `libharmony_engine.so`, `libharmony_image_engine.so`,
-         `libharmony_ocr_engine.so`, `libharmony_reflex_engine.so`,
-         `libharmony_audio_engine.so`, `libharmony_av_video_engine.so`.
+         `libharmony_ocr_engine.so`,          `libharmony_audio_engine.so`, `libharmony_av_video_engine.so`.
        - Enforces `EM_AARCH64`, `ET_DYN`, 100% `PT_LOAD p_align == 0x4000` (16 KB),
          0 vendor `DT_NEEDED` (strict NDK allowlist), 0 `DT_RUNPATH`/`DT_RPATH`,
          exact `DT_SONAME`, `__stack_chk_fail` stack canary, 0 missing Kotlin
@@ -184,19 +183,6 @@ JNI_BRIDGE_SPECS: Tuple[JniBridgeSpec, ...] = (
         map_relpath="src_ocr/harmony_ocr_jni.map",
         kotlin_class_fqn="com.harmony.qwen4.ocr.WaraqaNativeBridge",
         jni_symbol_prefix="Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_",
-        require_onload_unload=True,
-        required_artifact=True,
-    ),
-    JniBridgeSpec(
-        artifact_key="reflex_jni_arm64",
-        lib_name="harmony_reflex_engine",
-        so_filename="libharmony_reflex_engine.so",
-        local_relpath="src_reflex/build/libharmony_reflex_engine.so",
-        stage_relpath="app/src/main/jniLibs/arm64-v8a/libharmony_reflex_engine.so",
-        c_relpath="src_reflex/harmony_reflex_jni.c",
-        map_relpath="src_reflex/harmony_reflex_jni.map",
-        kotlin_class_fqn="com.harmony.qwen4.reflex.ReflexNativeBridge",
-        jni_symbol_prefix="Java_com_harmony_qwen4_reflex_ReflexNativeBridge_",
         require_onload_unload=True,
         required_artifact=True,
     ),
@@ -2008,7 +1994,7 @@ def check_env_contract(
     strict: bool = False,
 ) -> CheckResult:
     """Audit v4.2 Engine <-> APK environment variables across C and Kotlin sources (comments stripped)."""
-    engine_dirs = ("src", "include", "src_img", "src_ocr", "src_reflex", "src_audio")
+    engine_dirs = ("src", "include", "src_img", "src_ocr", "src_audio")
     engine_corpus_parts: List[str] = []
     for d in engine_dirs:
         p = engine_root / d

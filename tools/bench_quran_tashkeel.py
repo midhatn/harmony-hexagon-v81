@@ -462,31 +462,64 @@ def align_up_32(x: int) -> int:
     return max(32, ((int(x) + 31) // 32) * 32)
 
 
+_Q4_VIS_MAX_IMG_DIM = 8192
+_Q4_VIS_MAX_DECODED_PIXELS = 32 * 1024 * 1024
+
+
+def _c_round_half_away(x: float) -> float:
+    return math.floor(x + 0.5) if x >= 0.0 else math.ceil(x - 0.5)
+
+
 def smart_resize_32(w: int, h: int, max_pixels: int, min_pixels: int = 65_536) -> tuple[int, int]:
-    """Exact 32px-aligned aspect-preserving resize matching Harmony `q4_vis_smart_resize`."""
-    rw = max(32, int(round(w / 32.0)) * 32)
-    rh = max(32, int(round(h / 32.0)) * 32)
-    if rw * rh > max_pixels:
-        beta = math.sqrt((rw * rh) / float(max(1024, max_pixels)))
-        rw = max(32, int(math.floor(rw / beta / 32.0)) * 32)
-        rh = max(32, int(math.floor(rh / beta / 32.0)) * 32)
-    elif rw * rh < min_pixels:
-        beta = math.sqrt(float(min_pixels) / max(1.0, float(w * h)))
-        rw = max(32, int(math.ceil(w * beta / 32.0)) * 32)
-        rh = max(32, int(math.ceil(h * beta / 32.0)) * 32)
-    # Enforce hard upper bound rw * rh <= max_pixels even for extreme aspect ratios (e.g. 50000x10)
-    if max_pixels >= 1024 and rw * rh > max_pixels:
-        beta = math.sqrt((rw * rh) / float(max_pixels))
-        rw = max(32, int(math.floor(rw / beta / 32.0)) * 32)
-        rh = max(32, int(math.floor(rh / beta / 32.0)) * 32)
-        while rw * rh > max_pixels and (rw > 32 or rh > 32):
-            if rw >= rh and rw > 32:
-                rw = max(32, min(rw - 32, (max_pixels // rh // 32) * 32))
-            elif rh > 32:
-                rh = max(32, min(rh - 32, (max_pixels // rw // 32) * 32))
-            else:
-                break
-    return rw, rh
+    """Exact 32px-aligned aspect-preserving resize matching Harmony `q4_vis_smart_resize` (#442)."""
+    align = 32
+    if w <= 0 or h <= 0:
+        raise ValueError(f"smart_resize_32: invalid dimensions {w}x{h}")
+    aspect = float(max(w, h)) / float(min(w, h))
+    if aspect > 200.0:
+        raise ValueError(f"smart_resize_32: aspect ratio {aspect:.2f} exceeds 200.0 (matching q4_vis_smart_resize)")
+
+    max_aligned_dim = (_Q4_VIS_MAX_IMG_DIM // align) * align
+    hard_area_cap = min(max_aligned_dim * max_aligned_dim, _Q4_VIS_MAX_DECODED_PIXELS)
+    eff_max_px = min(int(max_pixels), hard_area_cap) if int(max_pixels) > 0 else hard_area_cap
+    eff_min_px = min(max(0, int(min_pixels)), eff_max_px)
+
+    da = float(align)
+    raw_wb_d = max(da, _c_round_half_away(float(w) / da) * da)
+    raw_hb_d = max(da, _c_round_half_away(float(h) / da) * da)
+    raw_area = raw_wb_d * raw_hb_d
+
+    wb = min(max_aligned_dim, int(raw_wb_d))
+    hb = min(max_aligned_dim, int(raw_hb_d))
+
+    if raw_area > float(eff_max_px) or raw_wb_d > float(max_aligned_dim) or raw_hb_d > float(max_aligned_dim):
+        beta = max(1.0, math.sqrt(raw_area / float(eff_max_px)))
+        h_dn = math.floor(raw_hb_d / beta / da) * da
+        w_dn = math.floor(raw_wb_d / beta / da) * da
+        hb = align if h_dn < da else min(max_aligned_dim, int(h_dn))
+        wb = align if w_dn < da else min(max_aligned_dim, int(w_dn))
+    elif eff_min_px > 0 and wb * hb < eff_min_px:
+        beta = max(1.0, math.sqrt(float(eff_min_px) / (float(h) * float(w))))
+        h_up = math.ceil(float(h) * beta / da) * da
+        w_up = math.ceil(float(w) * beta / da) * da
+        hb = align if h_up < da else min(max_aligned_dim, int(h_up))
+        wb = align if w_up < da else min(max_aligned_dim, int(w_up))
+
+    wb = min(wb, max_aligned_dim)
+    hb = min(hb, max_aligned_dim)
+    while wb * hb > eff_max_px:
+        if wb >= hb and wb > align:
+            cand = max(align, (eff_max_px // hb // align) * align)
+            wb = cand if cand < wb else (wb - align)
+        elif hb > align:
+            cand = max(align, (eff_max_px // wb // align) * align)
+            hb = cand if cand < hb else (hb - align)
+        else:
+            break
+
+    if wb <= 0 or hb <= 0 or wb > _Q4_VIS_MAX_IMG_DIM or hb > _Q4_VIS_MAX_IMG_DIM or wb * hb > hard_area_cap or (int(max_pixels) > 0 and wb * hb > int(max_pixels)):
+        raise ValueError(f"smart_resize_32: cannot satisfy pixel budget {max_pixels} for {w}x{h}")
+    return int(wb), int(hb)
 
 
 class MushafStripTiler:

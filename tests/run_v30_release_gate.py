@@ -21,16 +21,15 @@ exclusively under /tmp):
        - src/build/libharmony_engine.so             (16KB PT_LOAD, 0 vendor, Java JNI=11, 13 exports)
        - src_img/build/libharmony_image_engine.so   (16KB PT_LOAD, 0 vendor, Java JNI=5, 7 exports)
        - src_ocr/build/libharmony_ocr_engine.so     (16KB PT_LOAD, 0 vendor, Java JNI=7, 9 exports)
-       - src_reflex/build/libharmony_reflex_engine.so (16KB PT_LOAD, 0 vendor, Java JNI=17, 19 exports)
-       - src_audio/build/libharmony_audio_engine.so (16KB PT_LOAD, 0 vendor, Java JNI=11)
-       - CLIs: q4-npu (allowlists libcdsprpc.so), q4-img, q4-ocr, q4-reflex, q4-audio.
+            - src_audio/build/libharmony_audio_engine.so (16KB PT_LOAD, 0 vendor, Java JNI=11)
+       - CLIs: q4-npu (allowlists libcdsprpc.so), q4-img, q4-ocr, q4-audio.
        - Full Vulkan vk_pb_* GLSL + SPIR-V 1.6 G1-G4 guardrails.
 
   3. Dynamic Hardening (ASan+UBSan+Fuzz) & hw_quant/ Unittest Suites:
        - tests/run_asan_ubsan_gate.sh (all 5 host C11 unit suites +
          tests/fuzz/fuzz_containers_and_http.c under -fsanitize=address,undefined).
        - All portable hw_quant/ unittest suites (audio/, test_lmhead_w2_packer.py,
-         v7/, v6/, image/, ocr/, reflex/, video/, dflash2_v5/) with
+         v7/, v6/, image/, ocr/, video/, dflash2_v5/) with
          PYTHONDONTWRITEBYTECODE=1.
        - Optional dsp/build/test_golden_host --unit-only and tests/test_video_mrope_q4v1.c.
 
@@ -112,28 +111,6 @@ V30_FROZEN_OCR_JNI_EXPORTS: Set[str] = FROZEN_OCR_JNI_EXPORTS | {
     "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf",
 }
 
-FROZEN_REFLEX_JNI_EXPORTS: Set[str] = {
-    "JNI_OnLoad",
-    "JNI_OnUnload",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeCancel",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeClearCancel",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeClose",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeGenerate",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeGetStatsJson",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeOpen",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativePrefill",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeReset",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeRouteIntentJson",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSetBusPace",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSetCoreAffinity",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSetTpsCap",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotCreate",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotDestroy",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotReset",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotSelect",
-    "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeStep",
-}
-
 FROZEN_AUDIO_JAVA_EXPORTS: Set[str] = {
     "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeOpen",
     "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeClose",
@@ -166,14 +143,12 @@ V30_SPDX_PREFIXES: Tuple[str, ...] = (
     "dsp_img/",
     "src_img/",
     "src_ocr/",
-    "src_reflex/",
     "src_audio/",
     "hw_quant/audio/",
     "hw_quant/v6/",
     "hw_quant/v7/",
     "hw_quant/image/",
     "hw_quant/ocr/",
-    "hw_quant/reflex/",
     "hw_quant/video/",
     "hw_quant/dflash2_v5/",
     "hw_quant/test_lmhead_w2_packer.py",
@@ -202,7 +177,6 @@ V30_HW_QUANT_GLOBS: Tuple[str, ...] = (
     "hw_quant/v6/test_*.py",
     "hw_quant/image/test_*.py",
     "hw_quant/ocr/test_*.py",
-    "hw_quant/reflex/test_*.py",
     "hw_quant/video/test_*.py",
     "hw_quant/dflash2_v5/test_*.py",
 )
@@ -516,12 +490,6 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
             V30_FROZEN_OCR_JNI_EXPORTS,
             "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_",
         ),
-        (
-            "src_reflex/build/libharmony_reflex_engine.so",
-            "libharmony_reflex_engine.so",
-            FROZEN_REFLEX_JNI_EXPORTS,
-            "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_",
-        ),
     ]
     for rel, soname, expected, prefix in exact_jnis:
         results.append(
@@ -560,7 +528,6 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
         ("src/build/q4-npu", CLI_Q4_NPU_ALLOWED_NEEDED, False),
         ("src_img/build/q4-img", NDK_SYSTEM_NEEDED, True),
         ("src_ocr/build/q4-ocr", NDK_SYSTEM_NEEDED, True),
-        ("src_reflex/build/q4-reflex", NDK_SYSTEM_NEEDED, True),
         ("src_audio/build/q4-audio", NDK_SYSTEM_NEEDED, True),
     ]
     for rel, allowed_need, forbid_rp in clis:
@@ -590,7 +557,7 @@ def run_asan_ubsan_fuzz_gate(
     posix_repo = _to_posix_path(repo_root)
     cmd_str = (
         f"cd '{posix_repo}' && bash '{posix_repo}/tests/run_asan_ubsan_gate.sh' "
-        f"--suites host,img,ocr,reflex,audio,fuzz --fuzz-iters {int(fuzz_iters)}"
+        f"--suites host,img,ocr,audio,fuzz --fuzz-iters {int(fuzz_iters)}"
     )
     if libfuzzer_runs > 0:
         cmd_str += f" --libfuzzer-runs {int(libfuzzer_runs)}"
@@ -820,7 +787,7 @@ def run_selftest() -> int:
         "DSP v85 non-zero hazard caught",
     )
 
-    # 2. Audio JNI (JNI=11 exact), Image JNI (7 exact), OCR JNI (9 exact) & Reflex JNI (19 exact)
+    # 2. Audio JNI (JNI=11 exact), Image JNI (7 exact), and OCR JNI (9 exact)
     good_aud = v20._make_synthetic_elf64(
         needed=("libc.so", "libm.so", "liblog.so"),
         soname="libharmony_audio_engine.so",
@@ -881,22 +848,6 @@ def run_selftest() -> int:
         "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_",
     )
     expect(ro1.passed and len(V30_FROZEN_OCR_JNI_EXPORTS) == 9, "OCR JNI=9 clean PASS")
-
-    good_ref = v20._make_synthetic_elf64(
-        needed=("libc.so", "libm.so", "liblog.so", "libdl.so"),
-        soname="libharmony_reflex_engine.so",
-        exports=sorted(FROZEN_REFLEX_JNI_EXPORTS),
-    )
-    rr1 = audit_arm64_elf_bytes(
-        "libharmony_reflex_engine.so",
-        good_ref,
-        NDK_SYSTEM_NEEDED,
-        True,
-        "libharmony_reflex_engine.so",
-        FROZEN_REFLEX_JNI_EXPORTS,
-        "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_",
-    )
-    expect(rr1.passed, "Reflex JNI=19 clean PASS")
 
     # 2b. Cross-platform shell helper sanity check
     bash_argv = _posix_bash_argv("echo ok")

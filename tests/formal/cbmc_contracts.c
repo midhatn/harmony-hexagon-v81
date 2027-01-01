@@ -66,7 +66,6 @@
 #include "q4_runtime.h"
 #include "q4_audio_format.h"
 #include "q4_ocr.h"
-#include "q4_reflex_format.h"
 #include "q4_vtcm_layout.h"
 #include "q4_lmhead_w2.h"
 #include "fitq_ref.h"
@@ -139,7 +138,6 @@ _Static_assert(sizeof(q4_img_header_t) == 4096u, "Q4IM header must be 4096 B");
 _Static_assert(sizeof(q4_img_tensor_desc_t) == 128u, "q4_img_tensor_desc_t must be 128 B");
 _Static_assert(sizeof(q4_img_weight_ref_t) == 48u, "q4_img_weight_ref_t must be 48 B");
 _Static_assert(sizeof(q4_img_gemm_params_t) == 104u, "q4_img_gemm_params_t must be 104 B");
-_Static_assert(sizeof(q4_img_s3_block_params_t) == 384u, "q4_img_s3_block_params_t must be 384 B");
 _Static_assert(sizeof(q4_img_moe_exp_desc_t) == 32u, "q4_img_moe_exp_desc_t must be 32 B");
 _Static_assert(sizeof(q4_audio_header_t) == 128u, "Q4AU header must be 128 B");
 _Static_assert(sizeof(q4_audio_tensor_entry_t) == 128u, "Q4AU tensor entry must be 128 B");
@@ -219,7 +217,7 @@ static void proof_q4_format_alignment_and_rm_step(uint64_t val,
                       "aligned4k minimal non-wrapping ceiling");
     }
 
-    /* Real production q4_qtype_* & fitq_ref.h & engram_page4k_ref.h & q4_reflex_format.h checks */
+    /* Real production q4_qtype_* & fitq_ref.h & engram_page4k_ref.h checks */
     {
         /* Production q4_qtype_* helpers: verify all 128 enum slots + power-of-2 block_elems */
         const uint16_t qt = (uint16_t)(val & 0x7Fu);
@@ -272,18 +270,6 @@ static void proof_q4_format_alignment_and_rm_step(uint64_t val,
                       pg_idx * 62ULL + (uint64_t)slot == 160003085ULL,
                       "Production engram_page4k_row_loc exact at 160,003,085 rows");
 
-        /* Production q4_reflex_format.h expected byte calculation */
-        const uint32_t rf_qt = (uint32_t)(step & 7u);
-        const uint32_t rf_r  = (gate_bytes & 127u) + 1u;
-        const uint32_t rf_c  = ((up_bytes & 63u) + 1u) * 32u;
-        const uint64_t rf_eb = q4_rf_tensor_expected_bytes(rf_qt, rf_r, rf_c);
-        if (rf_qt == (uint32_t)Q4_RF_QT_W4_G64 && (rf_c & 63u) != 0u) {
-            FORMAL_ASSERT(rf_eb == 0ULL, "Production q4_rf_tensor_expected_bytes rejects non-64-aligned W4_G64");
-        } else if (rf_qt <= (uint32_t)Q4_RF_QT_Q4_0) {
-            FORMAL_ASSERT(rf_eb > 0ULL, "Production q4_rf_tensor_expected_bytes > 0 for valid qtypes");
-        } else {
-            FORMAL_ASSERT(rf_eb == 0ULL, "Production q4_rf_tensor_expected_bytes rejects invalid qtypes");
-        }
     }
 
     /* A2: Q4RM directory bounds (mirroring fastrpc_bridge.c load_rm_metadata caps) */
@@ -599,7 +585,7 @@ static void proof_q4_img_ming_layers_step(uint32_t g_cnt,
                                           uint32_t dx_idx,
                                           uint32_t ch_idx) {
     /* B4: Ming-Image-0.2-Design-Layer g_cnt 1..8 2x2 patchify & token indexing
-     *     (mirrors src_img/q4_img_dit_ming.c:1524-1580) */
+     *     (bounded 2x2 patchify & token indexing arithmetic) */
     if (g_cnt >= 1u && g_cnt <= FORMAL_IMG_MING_MAX_LAYERS &&
         has_ref <= 1u &&
         h_lat >= 2u && h_lat <= 256u && (h_lat & 1u) == 0u &&
@@ -829,7 +815,7 @@ static void proof_q4_audio_xfade_step(uint32_t sample_rate,
                                       uint32_t new_cnt,
                                       uint32_t xfade_j) {
     /* C4: 50 Hz (20 ms) PCM16 chunker + 48-sample Hann crossfade seam bounds
-     *     (src_audio/q4_audio_dsp.c:788-791 + src_audio/q4_tts_audar.c:1832-1884) */
+     *     (src_audio/q4_audio_dsp.c:788-791) */
     if (sample_rate == 8000u || sample_rate == 16000u ||
         sample_rate == 24000u || sample_rate == 48000u) {
         const uint32_t chunk_samples = sample_rate / 50u;
@@ -2171,7 +2157,7 @@ static void proof_stage1_real_file_loaders(void) {
         ah.magic[0] = Q4_AUD_MAGIC_0; ah.magic[1] = Q4_AUD_MAGIC_1;
         ah.magic[2] = Q4_AUD_MAGIC_2; ah.magic[3] = Q4_AUD_MAGIC_3;
         ah.version          = Q4_AUD_FORMAT_VERSION;
-        ah.model_kind       = (uint32_t)Q4_AUD_MODEL_QWEN3_ASR_06B;
+        ah.model_kind       = (uint32_t)Q4_AUD_MODEL_COHERE_ASR2;
         ah.flags            = Q4_AUD_FLAG_HAS_SHA256 | Q4_AUD_FLAG_COMMERCIAL_OK;
         ah.n_tensors        = 1u;
         ah.tensor_table_off = Q4_AUD_HEADER_BYTES;

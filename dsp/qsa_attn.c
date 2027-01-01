@@ -3285,10 +3285,6 @@ static __attribute__((noinline)) int qsa_idx_prefill_q4_group(
             qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
         }
         uint32_t n_sel = qsa_idx_finalize_sel_512(heap_buf, hsz, n_bid, tail, width, sel_buf);
-        if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-            const int is_nomut = (layer_id_bk & (1u << 26)) ? 1 : 0;
-            q4_dfly2_record_qsa_sel(ctx, layer_id, t, (n_sel > 0u) ? sel_buf : NULL, n_sel, is_nomut);
-        }
         if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic1;
 
         uint64_t ac0 = q4_read_pcycles();
@@ -8244,10 +8240,6 @@ static __attribute__((noinline)) int qsa_prefill_union8_group(
             qsa_heap_push_or_replace(ws->tmp_heap, &hsz, k_cap, cand);
         }
         n_sel[q] = qsa_idx_finalize_sel_512(ws->tmp_heap, hsz, n_bid, tail, width, ws->sel_ids[q]);
-        if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-            const int is_nomut = (layer_id_bk & (1u << 26)) ? 1 : 0;
-            q4_dfly2_record_qsa_sel(ctx, layer_id, t0 + q, ws->sel_ids[q], n_sel[q], is_nomut);
-        }
     }
     uint32_t n_ublk = qsa_build_union8_blocks(ws, n_sel);
     if (kvp && ctx->qsa_evicted_pages[slot] > 0u) {
@@ -10053,7 +10045,6 @@ static __attribute__((noinline)) int qsa_prefill_tileweave64_group(
     const uint32_t batch_k   = (layer_id_bk >> 16) & 0xFFu;
     const uint32_t hmx_flags = ((layer_id_bk & (1u << 24)) ? Q4_STEP_FLAG_USE_HMX : 0u)
                              | ((layer_id_bk & (1u << 25)) ? Q4_STEP_FLAG_NOP_PERTURB : 0u);
-    const int      is_nomut  = (layer_id_bk & (1u << 26)) ? 1 : 0;
     const uint32_t t0        = t0_qcnt & 0xFFFFu;
     const uint32_t q_cnt     = (t0_qcnt >> 16) & 0xFFu;
     if (q_cnt == 0u || q_cnt > QSA_TW64_MAX_Q) return Q4_ERR_INVALID_ARG;
@@ -10142,12 +10133,6 @@ static __attribute__((noinline)) int qsa_prefill_tileweave64_group(
     if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
     if (rcp != Q4_OK) return rcp;
 
-    if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-        for (uint32_t q = 0u; q < q_cnt; q++) {
-            q4_dfly2_record_qsa_sel(ctx, layer_id, t0 + q, tw->sel_ids[q], tw->n_sel[q], is_nomut);
-        }
-    }
-
     uint64_t ac0 = q4_read_pcycles();
     int rca = qsa_tw64_exec_attn(ctx, ws, tw, &plan, slot, q_cnt,
                                  ctx->buf_tmp_b + (size_t)t0 * 4096u,
@@ -10196,7 +10181,6 @@ static __attribute__((noinline)) int qsa_decode_splitkv_t4_sparse(
     uint32_t t0_qcnt, const int32_t *pos_3d, q4_prof_t *prof) {
     const uint32_t layer_id = layer_id_bk & 0xFFFFu;
     const uint32_t batch_k  = (layer_id_bk >> 16) & 0xFFu;
-    const int      is_nomut = (layer_id_bk & (1u << 26)) ? 1 : 0;
     const uint32_t t0       = t0_qcnt & 0xFFFFu;
     const uint32_t q_cnt    = (t0_qcnt >> 16) & 0xFFu;
     if (q_cnt < 2u || q_cnt > 4u) return 1; /* Pre-mutation decline */
@@ -10363,11 +10347,6 @@ static __attribute__((noinline)) int qsa_decode_splitkv_t4_sparse(
     if (kvp && ctx->qsa_evicted_pages[slot] > 0u) {
         int rcf = qsa_kvp_prepare_ublks_cold(ctx, slot, ws->ublks, n_ublk);
         if (rcf != Q4_OK) return rcf;
-    }
-    if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-        for (uint32_t q = 0u; q < q_cnt; q++) {
-            q4_dfly2_record_qsa_sel(ctx, layer_id, t0 + q, ws->sel_ids[q], n_sel[q], is_nomut);
-        }
     }
     if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
 
@@ -10712,10 +10691,6 @@ static __attribute__((noinline)) int qsa_attn_tree_sparse_union8_run(
             }
         }
         n_sel[q] = out_n;
-        if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-            const int is_nomut = (layer_id_bk & (1u << 26)) ? 1 : 0;
-            q4_dfly2_record_qsa_sel(ctx, layer_id, q, ws->sel_ids[q], out_n, is_nomut);
-        }
     }
 
     uint32_t n_ublk = qsa_build_union8_blocks(ws, n_sel);
@@ -12275,10 +12250,6 @@ qsa_idx_done: ;
                 if (sel_owned) { free(heap_buf); free(sel_buf); }
                 return rcf;
             }
-        }
-
-        if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-            q4_dfly2_record_qsa_sel(ctx, layer_id, t, sel_ids, n_sel, nomut);
         }
 
         uint64_t ac0 = q4_read_pcycles();

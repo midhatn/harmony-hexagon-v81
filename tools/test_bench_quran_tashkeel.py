@@ -306,11 +306,17 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertEqual(m_sub["fp_marks"], 2)
         self.assertEqual(m_sub["der"], 1.0)
         self.assertEqual(m_sub["harakat_precision"], 0.0)
-        # 3. smart_resize_32 MUST honor max_pixels on extreme aspect ratios
-        rw, rh = bqt.smart_resize_32(50_000, 10, 786_432)
+        # 3. #442: smart_resize_32 MUST match q4_vis_smart_resize (reject aspect > 200; honor max_pixels up to 200:1)
+        with self.assertRaises(ValueError):
+            bqt.smart_resize_32(50_000, 10, 786_432)
+        rw, rh = bqt.smart_resize_32(6400, 32, 786_432)
         self.assertLessEqual(rw * rh, 786_432)
         self.assertEqual(rw % 32, 0)
         self.assertEqual(rh % 32, 0)
+        # min_pixels upscale that overshoots max_pixels uses C's step-down clamp loop (no second sqrt re-shrink)
+        rw2, rh2 = bqt.smart_resize_32(40, 40, 65_536, min_pixels=65_536)
+        self.assertLessEqual(rw2 * rh2, 65_536)
+        self.assertEqual((rw2, rh2), (256, 256))
         # 4. MushafStripTiler MUST handle tiny 1x1 images cleanly without IndexError
         res_tiny = bqt.MushafStripTiler().preprocess(Image.new("RGB", (1, 1), (255, 255, 255)))
         self.assertEqual(len(res_tiny.strips), 1)
