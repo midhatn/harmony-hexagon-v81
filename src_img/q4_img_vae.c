@@ -2762,14 +2762,21 @@ bool q4_img_flux2_vae_parse_enc_layout(const q4_img_file_t *vae_file,
         return false;
     }
 
-    const uint32_t C0 = dec.c_stage[0];
-    const uint32_t C1 = dec.c_stage[1];
-    const uint32_t C2 = dec.c_stage[2];
-    const uint32_t C3 = dec.c_stage[3];
-
     /* block_id == -1 right after decoder's 6 tensors [bn1_s+0..5]:
-     * encoder.conv_in.{b,w}, encoder.conv_norm_out.{b,w}, encoder.conv_out.{b,w} */
+     * encoder.conv_in.{b,w}, encoder.conv_norm_out.{b,w}, encoder.conv_out.{b,w}.
+     * Derive encoder channel widths independently from decoder widths so asymmetric
+     * FLUX.2-small-decoder VAEs (enc=[128,256,512,512], dec=[96,192,384,384]) parse cleanly! */
     if (bn1_s + 12u > bn1_e) return false;
+    if (dec.up_conv_w[1] + 2u >= b1_e || dec.up_conv_w[2] + 2u >= b2_e) return false;
+    const uint32_t C0 = vae_file->tensors[bn1_s + 7u].dims[0];
+    const uint32_t C1 = vae_file->tensors[dec.up_conv_w[1] + 1u].dims[0];
+    const uint32_t C2 = vae_file->tensors[dec.up_conv_w[2] + 1u].dims[0];
+    const uint32_t C3 = vae_file->tensors[bn1_s + 8u].dims[0];
+    if (C0 == 0u || C1 == 0u || C2 == 0u || C3 == 0u ||
+        C0 > 1024u || C1 > 1024u || C2 > 1024u || C3 > 1024u) {
+        return false;
+    }
+
     if (!flux2_td_is_1d(vae_file,   bn1_s + 6u,  C0) ||
         !flux2_td_is_conv(vae_file, bn1_s + 7u,  C0, 3u, 3u, 3u) ||
         !flux2_td_is_1d(vae_file,   bn1_s + 8u,  C3) ||

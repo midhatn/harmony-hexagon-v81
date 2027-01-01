@@ -59,18 +59,20 @@ extern "C" {
 
 typedef enum q4_audio_model_kind_e {
     Q4_AUD_MODEL_UNKNOWN            = 0,
-    /* Legacy kinds 1 (Qwen3-ASR), 2 (SILMA TTS), 4 (Audar TTS), 5 (Supertonic-3 OpenRAIL-M)
-     * were permanently removed in Harmony v5.0. */
+    /* Legacy kinds 1 (Qwen3-ASR), 2 (SILMA TTS), 4 (Audar TTS), 5 (Supertonic-3 OpenRAIL-M),
+     * and 8 (WIDER-FACE YuNet) were permanently removed in Harmony v5.0. */
     Q4_AUD_MODEL_COHERE_ASR2        = 3, /* CohereLabs/cohere-transcribe-2.0[-nano] (Apache-2.0) */
     Q4_AUD_MODEL_AV_CED_TINY        = 6, /* mispeech/ced-tiny AudioSet-527 ViT event tagger (Apache-2.0) */
     Q4_AUD_MODEL_AV_CAMPP           = 7, /* 3D-Speaker CAM++ speaker embedder (Apache-2.0) */
-    Q4_AUD_MODEL_AV_YUNET           = 8, /* Face detector slot (v5.0 swaps to Apache-2.0 FaceDetector) */
-    Q4_AUD_MODEL_AV_LRASD           = 9  /* LR-ASD audio-visual active speaker scorer (MIT) */
+    Q4_AUD_MODEL_AV_LRASD           = 9, /* LR-ASD audio-visual active speaker scorer (MIT) */
+    Q4_AUD_MODEL_AV_FACEDET         = 10,/* metrika-labs/FaceDetector-small (Apache-2.0, Open Images) */
+    Q4_AUD_MODEL_TINYASR            = 11 /* TelegramMessenger/TinyASR Zipformer2-TDT 12-dialect AR (Apache-2.0) */
 } q4_audio_model_kind_t;
 #define Q4_AUD_MODEL_AV_CED_TINY Q4_AUD_MODEL_AV_CED_TINY
 #define Q4_AUD_MODEL_AV_CAMPP    Q4_AUD_MODEL_AV_CAMPP
-#define Q4_AUD_MODEL_AV_YUNET    Q4_AUD_MODEL_AV_YUNET
 #define Q4_AUD_MODEL_AV_LRASD    Q4_AUD_MODEL_AV_LRASD
+#define Q4_AUD_MODEL_AV_FACEDET  Q4_AUD_MODEL_AV_FACEDET
+#define Q4_AUD_MODEL_TINYASR     Q4_AUD_MODEL_TINYASR
 
 typedef enum q4_audio_qtype_e {
     Q4_AUD_QT_F32      = 0, /* IEEE-754 float32 (4 B/elem) */
@@ -662,13 +664,20 @@ typedef enum q4_asr_stream_mode_e {
     Q4_ASR_STREAM_MODE_CHUNKED = 1
 } q4_asr_stream_mode_t;
 
+typedef void (*q4_asr_partial_cb_t)(const char *partial_text,
+                                    uint32_t audio_ms,
+                                    void *user);
+
 typedef struct q4_asr_stream_cfg_s {
-    uint32_t             sample_rate;   /* input PCM16 sample rate (0 => 16000 Hz) */
-    q4_asr_stream_mode_t mode;          /* CHUNKED (default) or EXACT */
-    uint32_t             chunk_ms;      /* CHUNKED core window in ms (default 1600 ms) */
-    uint32_t             left_ctx_ms;   /* CHUNKED left overlap context in ms (default 320 ms) */
-    uint32_t             right_ctx_ms;  /* CHUNKED right lookahead context in ms (default 160 ms) */
-    const char          *lang_hint_opt; /* optional language hint ("ar", "en", "auto", "auto:ar", ...) */
+    uint32_t             sample_rate;         /* input PCM16 sample rate (0 => 16000 Hz) */
+    q4_asr_stream_mode_t mode;                /* CHUNKED (default) or EXACT */
+    uint32_t             chunk_ms;            /* CHUNKED core window in ms (default 1600 ms) */
+    uint32_t             left_ctx_ms;         /* CHUNKED left overlap context in ms (default 320 ms) */
+    uint32_t             right_ctx_ms;        /* CHUNKED right lookahead context in ms (default 160 ms) */
+    const char          *lang_hint_opt;       /* optional language hint ("ar", "en", "auto", "auto:ar;hotwords=...") */
+    uint32_t             partial_interval_ms; /* #1623 opt-in streaming partial interval (0 = off; e.g. 500 ms) */
+    q4_asr_partial_cb_t  partial_cb;          /* optional callback invoked with non-mutating partial transcript */
+    void                *partial_user;        /* opaque user pointer passed to partial_cb */
 } q4_asr_stream_cfg_t;
 
 typedef struct q4_asr_stream_stats_s {
@@ -691,6 +700,12 @@ int  q4_asr_stream_begin(q4_asr_ctx_t *ctx,
 int  q4_asr_stream_feed_pcm16(q4_asr_stream_t *st,
                               const int16_t *pcm16,
                               size_t n_samples);
+int  q4_asr_set_hotwords(q4_asr_ctx_t *ctx,
+                         const char *hotwords_csv_opt,
+                         float boost_score);
+int  q4_asr_stream_peek_partial(q4_asr_stream_t *st,
+                                char *out_buf,
+                                size_t out_cap);
 int  q4_asr_stream_finish(q4_asr_stream_t *st,
                           q4_asr_result_t *out_res,
                           q4_asr_stream_stats_t *out_stats_opt);
@@ -701,6 +716,9 @@ int  q4_asr_cohere2_open_from_file(q4_audio_file_t *f, int n_threads,
                                    q4_asr_cohere2_ctx_t **out_ctx,
                                    char *err_buf, size_t err_cap);
 void q4_asr_cohere2_close(q4_asr_cohere2_ctx_t *ctx);
+int  q4_asr_cohere2_set_hotwords(q4_asr_cohere2_ctx_t *ctx,
+                                 const char *hotwords_csv_opt,
+                                 float boost_score);
 int  q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
                                    const float *pcm_16k,
                                    size_t n_samples,
@@ -713,6 +731,9 @@ int  q4_asr_cohere2_stream_begin(q4_asr_cohere2_ctx_t *ctx,
 int  q4_asr_cohere2_stream_feed_f32(q4_asr_cohere2_stream_t *st,
                                     const float *pcm_16k,
                                     size_t n_samples);
+int  q4_asr_cohere2_stream_peek_partial(q4_asr_cohere2_stream_t *st,
+                                        char *out_buf,
+                                        size_t out_cap);
 int  q4_asr_cohere2_stream_finish(q4_asr_cohere2_stream_t *st,
                                   q4_asr_result_t *out_res,
                                   q4_asr_stream_stats_t *out_stats_opt);

@@ -292,6 +292,31 @@ typedef struct coh2_spec_table_s {
     coh2_spec_slot_t slots[COH2_SPEC_SLOTS];
 } coh2_spec_table_t;
 
+/* Piece-level Aho-Corasick Hotword Automaton (#1833 / #1841 + CrispASR #659 <2-alnum guard).
+ * Bounded memory (< 32 KiB) and strictly zero overhead when no hotwords are configured. */
+#define COH2_AC_MAX_STATES     512u
+#define COH2_AC_MAX_EDGES     1024u
+#define COH2_AC_MAX_WORDS       64u
+#define COH2_AC_MAX_PIECES      16u
+#define COH2_AC_MAX_BOOST     10.0f
+
+typedef struct coh2_ac_edge_s {
+    uint32_t tok_id;
+    uint32_t next_state;
+    uint32_t next_edge;   /* linked list index in ac->edges[] (UINT32_MAX = end) */
+    bool     root_safe;   /* #659: true iff piece has >= 2 alnum/letter chars */
+} coh2_ac_edge_t;
+
+typedef struct coh2_ac_s {
+    uint32_t       first_edge[COH2_AC_MAX_STATES];
+    uint32_t       fail[COH2_AC_MAX_STATES];
+    uint8_t        is_terminal[COH2_AC_MAX_STATES];
+    coh2_ac_edge_t edges[COH2_AC_MAX_EDGES];
+    uint32_t       n_states;
+    uint32_t       n_edges;
+    float          boost;
+} coh2_ac_t;
+
 struct q4_asr_cohere2_ctx_s {
     q4_audio_file_t   *file;
     coh2_cfg_t         cfg;
@@ -309,6 +334,9 @@ struct q4_asr_cohere2_ctx_s {
     pthread_mutex_t    spec_mu;
     bool               spec_mu_init;
     coh2_spec_table_t  spec_tbl;
+    pthread_mutex_t    hotword_mu;
+    bool               hotword_mu_init;
+    coh2_ac_t         *hotword_ac;
 };
 
 /* =========================================================================
@@ -2164,22 +2192,364 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
 }
 
 /* =========================================================================
- * 5. Duration-Aware Prompt Selection, Single-Chunk Decode & >35s Auto-Chunking
+ * 5. Duration-Aware Prompt Selection, Aho-Corasick Hotwords (#1833/#1841),
+ *    Single-Chunk Decode & >35s Auto-Chunking
  * ========================================================================= */
+
+/* Count alphanumeric / non-ASCII letter codepoints in a SentencePiece piece
+ * (ignoring leading space / UTF-8 U+2581 '▁' and ASCII punctuation) for CrispASR #659. */
+static uint32_t coh2_piece_alnum_count(const char *piece) {
+    if (!piece) return 0u;
+    const uint8_t *p = (const uint8_t *)piece;
+    uint32_t cnt = 0u;
+    while (*p) {
+        if (p[0] < 0x80u) {
+            if (isalnum((int)p[0])) cnt++;
+            p++;
+        } else if (p[0] == 0xE2u && p[1] == 0x96u && p[2] == 0x81u) {
+            /* SentencePiece word-boundary marker U+2581 '▁' -> not alphanumeric */
+            p += 3;
+        } else {
+            /* Multibyte UTF-8 letter (e.g. Arabic/CJK/Latin-ext): decode & skip Arabic marks/punct */
+            uint32_t cp = 0u;
+            size_t step = 1u;
+            if ((p[0] & 0xE0u) == 0xC0u && p[1]) {
+                cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+                step = 2u;
+            } else if ((p[0] & 0xF0u) == 0xE0u && p[1] && p[2]) {
+                cp = ((uint32_t)(p[0] & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (uint32_t)(p[2] & 0x3Fu);
+                step = 3u;
+            } else if ((p[0] & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
+                cp = ((uint32_t)(p[0] & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                     ((uint32_t)(p[2] & 0x3Fu) << 6) | (uint32_t)(p[3] & 0x3Fu);
+                step = 4u;
+            }
+            const bool is_ar_diacritic = (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u;
+            const bool is_ar_punct     = (cp == 0x060Cu || cp == 0x061Bu || cp == 0x061Fu || cp == 0x0640u);
+            if (!is_ar_diacritic && !is_ar_punct && cp >= 0x00C0u) {
+                cnt++;
+            }
+            p += step;
+        }
+    }
+    return cnt;
+}
+
+static bool coh2_piece_matches_prefix(const char *piece, const char *str, size_t rem_len, size_t *out_len) {
+    if (!piece || !piece[0] || !str || rem_len == 0u) return false;
+    if (coh2_is_special_piece(piece)) return false;
+    const size_t plen = strlen(piece);
+    if (plen == 0u || plen > rem_len) return false;
+    for (size_t i = 0u; i < plen; i++) {
+        const unsigned char a = (unsigned char)piece[i];
+        const unsigned char b = (unsigned char)str[i];
+        if (a < 0x80u && b < 0x80u) {
+            if (tolower(a) != tolower(b)) return false;
+        } else if (a != b) {
+            return false;
+        }
+    }
+    *out_len = plen;
+    return true;
+}
+
+/* Greedy longest-match vocab piece tokenizer for hotwords (0 external deps). */
+static uint32_t coh2_tokenize_hotword(const coh2_vocab_t *vocab,
+                                      const char *phrase,
+                                      size_t phrase_len,
+                                      uint32_t out_ids[COH2_AC_MAX_PIECES]) {
+    if (!vocab || !vocab->pieces || vocab->count == 0u || !phrase || phrase_len == 0u) return 0u;
+    size_t pos = 0u;
+    uint32_t n = 0u;
+    while (pos < phrase_len && n < COH2_AC_MAX_PIECES) {
+        size_t best_len = 0u;
+        uint32_t best_id = UINT32_MAX;
+        const size_t rem = phrase_len - pos;
+        for (uint32_t id = 0u; id < vocab->count; id++) {
+            size_t mlen = 0u;
+            if (coh2_piece_matches_prefix(vocab->pieces[id], phrase + pos, rem, &mlen) && mlen > best_len) {
+                best_len = mlen;
+                best_id  = id;
+            }
+        }
+        if (best_id == UINT32_MAX || best_len == 0u) return 0u;
+        out_ids[n++] = best_id;
+        pos += best_len;
+    }
+    return (pos == phrase_len) ? n : 0u;
+}
+
+static uint32_t coh2_ac_find_edge(const coh2_ac_t *ac, uint32_t state, uint32_t tok_id) {
+    uint32_t ei = ac->first_edge[state];
+    while (ei != UINT32_MAX) {
+        if (ac->edges[ei].tok_id == tok_id) return ei;
+        ei = ac->edges[ei].next_edge;
+    }
+    return UINT32_MAX;
+}
+
+static void coh2_ac_insert_seq(coh2_ac_t *ac,
+                               const coh2_vocab_t *vocab,
+                               const uint32_t *ids,
+                               uint32_t n_ids) {
+    if (!ac || !ids || n_ids == 0u) return;
+    /* CrispASR #659: refuse single-token hotwords whose sole piece has < 2 alnum chars */
+    if (n_ids == 1u &&
+        (ids[0] >= vocab->count || coh2_piece_alnum_count(vocab->pieces[ids[0]]) < 2u)) {
+        return;
+    }
+    uint32_t cur = 0u;
+    for (uint32_t i = 0u; i < n_ids; i++) {
+        const uint32_t tid = ids[i];
+        uint32_t ei = coh2_ac_find_edge(ac, cur, tid);
+        if (ei != UINT32_MAX) {
+            cur = ac->edges[ei].next_state;
+        } else {
+            if (ac->n_states >= COH2_AC_MAX_STATES || ac->n_edges >= COH2_AC_MAX_EDGES) return;
+            const uint32_t ns = ac->n_states++;
+            const uint32_t ne = ac->n_edges++;
+            ac->first_edge[ns] = UINT32_MAX;
+            ac->fail[ns] = 0u;
+            ac->is_terminal[ns] = 0u;
+            ac->edges[ne].tok_id     = tid;
+            ac->edges[ne].next_state = ns;
+            ac->edges[ne].next_edge  = ac->first_edge[cur];
+            ac->edges[ne].root_safe  = (tid < vocab->count) &&
+                                       (coh2_piece_alnum_count(vocab->pieces[tid]) >= 2u);
+            ac->first_edge[cur] = ne;
+            cur = ns;
+        }
+    }
+    ac->is_terminal[cur] = 1u;
+}
+
+static void coh2_ac_insert_variants(coh2_ac_t *ac,
+                                    const coh2_vocab_t *vocab,
+                                    const char *ws,
+                                    size_t wlen) {
+    if (!ac || !vocab || !ws || wlen < 2u || wlen >= 120u) return;
+    char forms[3][120];
+    uint32_t n_forms = 0u;
+
+    /* 1. Exact form */
+    memcpy(forms[0], ws, wlen);
+    forms[0][wlen] = '\0';
+    n_forms = 1u;
+
+    /* 2. ASCII lowercase form */
+    char lo[120];
+    for (size_t i = 0u; i < wlen; i++) lo[i] = (char)tolower((unsigned char)ws[i]);
+    lo[wlen] = '\0';
+    if (strcmp(lo, forms[0]) != 0) {
+        memcpy(forms[n_forms++], lo, wlen + 1u);
+    }
+
+    /* 3. ASCII capitalized form */
+    char cap[120];
+    memcpy(cap, lo, wlen + 1u);
+    cap[0] = (char)toupper((unsigned char)cap[0]);
+    bool dup_cap = false;
+    for (uint32_t k = 0u; k < n_forms; k++) {
+        if (strcmp(cap, forms[k]) == 0) { dup_cap = true; break; }
+    }
+    if (!dup_cap) memcpy(forms[n_forms++], cap, wlen + 1u);
+
+    for (uint32_t f = 0u; f < n_forms; f++) {
+        uint32_t ids[COH2_AC_MAX_PIECES];
+        uint32_t n_ids = coh2_tokenize_hotword(vocab, forms[f], wlen, ids);
+        if (n_ids > 0u) coh2_ac_insert_seq(ac, vocab, ids, n_ids);
+
+        /* Also insert leading-space SentencePiece variant (" " + word) */
+        char spaced[128];
+        spaced[0] = ' ';
+        memcpy(spaced + 1, forms[f], wlen);
+        spaced[wlen + 1u] = '\0';
+        uint32_t sids[COH2_AC_MAX_PIECES];
+        uint32_t n_sids = coh2_tokenize_hotword(vocab, spaced, wlen + 1u, sids);
+        if (n_sids > 0u) coh2_ac_insert_seq(ac, vocab, sids, n_sids);
+    }
+}
+
+static int coh2_ac_build(const coh2_vocab_t *vocab,
+                         const char *hotwords_csv,
+                         float boost_score,
+                         coh2_ac_t **out_ac) {
+    if (!out_ac) return Q4_AUD_ERR_ARG;
+    *out_ac = NULL;
+    if (!hotwords_csv || !hotwords_csv[0]) return Q4_AUD_OK;
+    if (!isfinite(boost_score) || boost_score <= 0.0f) return Q4_AUD_ERR_ARG;
+    if (boost_score > COH2_AC_MAX_BOOST) boost_score = COH2_AC_MAX_BOOST;
+
+    coh2_ac_t *ac = (coh2_ac_t *)calloc(1u, sizeof(*ac));
+    if (!ac) return Q4_AUD_ERR_OOM;
+    ac->first_edge[0] = UINT32_MAX;
+    ac->n_states = 1u;
+    ac->n_edges  = 0u;
+    ac->boost    = boost_score;
+
+    const char *p = hotwords_csv;
+    uint32_t n_words = 0u;
+    while (*p && n_words < COH2_AC_MAX_WORDS) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '|' || *p == '\n' || *p == '\r') p++;
+        if (!*p || *p == ';') break;
+        const char *ws = p;
+        while (*p && *p != ',' && *p != '|' && *p != '\n' && *p != '\r' && *p != ';') p++;
+        const char *we = p;
+        while (we > ws && (we[-1] == ' ' || we[-1] == '\t')) we--;
+        const size_t wlen = (size_t)(we - ws);
+        if (wlen >= 2u && wlen < 120u) {
+            coh2_ac_insert_variants(ac, vocab, ws, wlen);
+            n_words++;
+        }
+    }
+
+    if (ac->n_states <= 1u) {
+        free(ac);
+        return Q4_AUD_OK;
+    }
+
+    /* BFS failure link construction */
+    uint32_t queue[COH2_AC_MAX_STATES];
+    uint32_t qh = 0u, qt = 0u;
+    for (uint32_t ei = ac->first_edge[0]; ei != UINT32_MAX; ei = ac->edges[ei].next_edge) {
+        const uint32_t ns = ac->edges[ei].next_state;
+        ac->fail[ns] = 0u;
+        if (qt < COH2_AC_MAX_STATES) queue[qt++] = ns;
+    }
+    while (qh < qt) {
+        const uint32_t u = queue[qh++];
+        for (uint32_t ei = ac->first_edge[u]; ei != UINT32_MAX; ei = ac->edges[ei].next_edge) {
+            const uint32_t v   = ac->edges[ei].next_state;
+            const uint32_t tid = ac->edges[ei].tok_id;
+            uint32_t f = ac->fail[u];
+            while (f != 0u && coh2_ac_find_edge(ac, f, tid) == UINT32_MAX) {
+                f = ac->fail[f];
+            }
+            const uint32_t fe = coh2_ac_find_edge(ac, f, tid);
+            ac->fail[v] = (fe != UINT32_MAX && ac->edges[fe].next_state != v)
+                        ? ac->edges[fe].next_state
+                        : 0u;
+            if (qt < COH2_AC_MAX_STATES) queue[qt++] = v;
+        }
+    }
+
+    *out_ac = ac;
+    return Q4_AUD_OK;
+}
+
+static uint32_t coh2_ac_step(const coh2_ac_t *ac, uint32_t state, uint32_t tok_id) {
+    if (!ac || ac->n_states <= 1u) return 0u;
+    uint32_t s = state;
+    uint32_t guard = 0u;
+    while (s != 0u && coh2_ac_find_edge(ac, s, tok_id) == UINT32_MAX && guard++ < COH2_AC_MAX_STATES) {
+        const uint32_t f = ac->fail[s];
+        if (f == s) { s = 0u; break; }
+        s = f;
+    }
+    const uint32_t ei = coh2_ac_find_edge(ac, s, tok_id);
+    if (ei == UINT32_MAX) return 0u;
+    const uint32_t ns = ac->edges[ei].next_state;
+    /* Suffix-overlap loop guard: if we completed a terminal leaf with no deeper extensions,
+     * reset to root state 0 so suffix-overlapping tokens cannot loop indefinitely. */
+    if (ac->is_terminal[ns] && ac->first_edge[ns] == UINT32_MAX) return 0u;
+    return ns;
+}
+
+static void coh2_ac_apply_logits(const coh2_ac_t *ac, uint32_t state, float *logits, uint32_t V) {
+    if (!ac || ac->n_states <= 1u || !logits) return;
+    /* Track best bonus per token along the failure chain (start = +score, continuation = +2*score)
+     * with explicit visited-state bitset & suffix-overlap loop guard (#1833 / #1841 / #659). */
+    uint32_t seen_tok[128];
+    float    seen_val[128];
+    uint32_t n_seen = 0u;
+    uint64_t visited[(COH2_AC_MAX_STATES + 63u) / 64u];
+    memset(visited, 0, sizeof(visited));
+
+    uint32_t s = state;
+    for (uint32_t hops = 0u; hops < COH2_AC_MAX_STATES; hops++) {
+        if (s >= ac->n_states) break;
+        if ((visited[s >> 6] & (1ULL << (s & 63u))) != 0ULL) break;
+        visited[s >> 6] |= (1ULL << (s & 63u));
+
+        /* Continuation states (s > 0) receive +2x boost; root starts (s == 0) receive +1x boost */
+        const float bonus = (s == 0u) ? ac->boost : (2.0f * ac->boost);
+        for (uint32_t ei = ac->first_edge[s]; ei != UINT32_MAX; ei = ac->edges[ei].next_edge) {
+            const coh2_ac_edge_t *e = &ac->edges[ei];
+            /* CrispASR #659: never boost <2-alnum first pieces from root state 0 */
+            if (s == 0u && !e->root_safe) continue;
+            /* Suffix-overlap self-loop guard on terminal state */
+            if (ac->is_terminal[state] && e->next_state == state) continue;
+            if (e->tok_id >= V) continue;
+
+            uint32_t slot = UINT32_MAX;
+            for (uint32_t k = 0u; k < n_seen; k++) {
+                if (seen_tok[k] == e->tok_id) { slot = k; break; }
+            }
+            if (slot != UINT32_MAX) {
+                if (bonus > seen_val[slot]) seen_val[slot] = bonus;
+            } else if (n_seen < 128u) {
+                seen_tok[n_seen] = e->tok_id;
+                seen_val[n_seen] = bonus;
+                n_seen++;
+            }
+        }
+        if (s == 0u) break;
+        const uint32_t next_s = ac->fail[s];
+        if (next_s == s) break;
+        s = next_s;
+    }
+
+    for (uint32_t k = 0u; k < n_seen; k++) {
+        logits[seen_tok[k]] += seen_val[k];
+    }
+}
+
+/* Parse optional ";hotwords=w1|w2;hw_score=2.5" from lang_hint_opt cleanly without JNI ABI change. */
+static bool coh2_extract_hint_hotwords(const char *lang_hint_opt,
+                                       char *out_hw,
+                                       size_t hw_cap,
+                                       float *out_score) {
+    if (out_hw && hw_cap > 0u) out_hw[0] = '\0';
+    if (out_score) *out_score = 2.0f;
+    if (!lang_hint_opt || !out_hw || hw_cap == 0u) return false;
+    const char *hw = strstr(lang_hint_opt, ";hotwords=");
+    if (!hw) return false;
+    hw += 10;
+    const char *end = strchr(hw, ';');
+    size_t len = end ? (size_t)(end - hw) : strlen(hw);
+    if (len == 0u) return false;
+    if (len >= hw_cap) len = hw_cap - 1u;
+    memcpy(out_hw, hw, len);
+    out_hw[len] = '\0';
+
+    const char *sc = strstr(lang_hint_opt, ";hw_score=");
+    if (sc && out_score) {
+        char *ep = NULL;
+        float v = strtof(sc + 10, &ep);
+        if (ep != sc + 10 && isfinite(v) && v > 0.0f) {
+            if (v > COH2_AC_MAX_BOOST) v = COH2_AC_MAX_BOOST;
+            *out_score = v;
+        }
+    }
+    return true;
+}
 
 static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
                                       const char *lang_hint_opt,
                                       double chunk_sec,
                                       uint32_t out_prompt[6],
                                       char out_prompt_lang_opt[16]) {
-    /* Parse optional ",verbatim" / ",clean" suffix and base language hint */
+    /* Parse optional ",verbatim" / ",clean" suffix and base language hint (ignoring ";hotwords=...") */
     char base[32] = {0};
     bool use_verbatim = false;
     const char *resolved_lang = "auto";
 
     if (lang_hint_opt && lang_hint_opt[0]) {
+        const char *semi  = strchr(lang_hint_opt, ';');
         const char *comma = strchr(lang_hint_opt, ',');
-        size_t blen = comma ? (size_t)(comma - lang_hint_opt) : strlen(lang_hint_opt);
+        if (semi && comma && comma > semi) comma = NULL;
+        const char *stop = comma ? comma : semi;
+        size_t blen = stop ? (size_t)(stop - lang_hint_opt) : strlen(lang_hint_opt);
         if (blen >= sizeof(base)) blen = sizeof(base) - 1u;
         for (size_t i = 0u; i < blen; i++) {
             base[i] = (char)tolower((unsigned char)lang_hint_opt[i]);
@@ -2257,11 +2627,11 @@ static void coh2_find_aux_ctc(const q4_audio_file_t *f,
                               const q4_audio_tensor_entry_t **out_w,
                               const q4_audio_tensor_entry_t **out_b) {
     static const char *const k_w_names[] = {
-        "aux_ctc.proj.w", "aux_ctc.w", "aux_ctc.weight",
+        "align.ctc.L8.w", "aux_ctc.proj.w", "aux_ctc.w", "aux_ctc.weight",
         "aux_ctc.decoder.w", "enc.aux_ctc.w", "aux_ctc.linear.w"
     };
     static const char *const k_b_names[] = {
-        "aux_ctc.proj.b", "aux_ctc.b", "aux_ctc.bias",
+        "align.ctc.L8.b", "aux_ctc.proj.b", "aux_ctc.b", "aux_ctc.bias",
         "aux_ctc.decoder.b", "enc.aux_ctc.b", "aux_ctc.linear.b"
     };
     if (out_w) *out_w = NULL;
@@ -2290,6 +2660,209 @@ typedef struct coh2_ctc_run_s {
     float    prob_sum;
     uint32_t n_frames;
 } coh2_ctc_run_t;
+
+typedef struct coh2_ctc_lsm_ctx_s {
+    const float    *logits;
+    float          *comp_lp;    /* [T_enc, n_cols] when compacted, else NULL */
+    float          *full_lp;    /* in-place [T_enc, V] when full, else NULL */
+    const uint32_t *col_ids;    /* [n_cols]: col 0 = blank, 1..U = unique transcript tokens */
+    uint32_t        T_enc;
+    uint32_t        V;
+    uint32_t        n_cols;
+} coh2_ctc_lsm_ctx_t;
+
+static void coh2_ctc_lsm_worker(void *arg, int tid, int n_threads) {
+    coh2_ctc_lsm_ctx_t *p = (coh2_ctc_lsm_ctx_t *)arg;
+    const uint32_t T = p->T_enc;
+    const uint32_t V = p->V;
+    const uint32_t chunk = (T + (uint32_t)n_threads - 1u) / (uint32_t)n_threads;
+    const uint32_t t0 = (uint32_t)tid * chunk;
+    uint32_t t1 = t0 + chunk;
+    if (t1 > T) t1 = T;
+    for (uint32_t t = t0; t < t1; t++) {
+        const float *row = p->logits + (size_t)t * V;
+        float mx = row[0];
+        for (uint32_t v = 1u; v < V; v++) {
+            if (row[v] > mx) mx = row[v];
+        }
+        double s = 0.0;
+        for (uint32_t v = 0u; v < V; v++) s += exp((double)(row[v] - mx));
+        const float lse = mx + (float)log(s > 1e-30 ? s : 1e-30);
+        if (p->comp_lp && p->col_ids) {
+            float *dst = p->comp_lp + (size_t)t * p->n_cols;
+            for (uint32_t c = 0u; c < p->n_cols; c++) {
+                dst[c] = row[p->col_ids[c]] - lse;
+            }
+        } else if (p->full_lp) {
+            float *dst = p->full_lp + (size_t)t * V;
+            for (uint32_t v = 0u; v < V; v++) dst[v] = row[v] - lse;
+        }
+    }
+}
+
+/* #1594 10 ms Acoustic Boundary Refinement DP:
+ * Refines coarse word start/end anchors onto an exact 10 ms (160-sample @ 16 kHz) frame grid
+ * maximizing monotonic log-sigmoid onset/offset acoustic contrast with proximity penalty.
+ * Zero extra weights required (+0 B on Nano pack), strictly monotonic, and O(W * window). */
+static void coh2_refine_word_boundaries_10ms(const float *pcm_16k,
+                                             size_t n_samples,
+                                             uint32_t sample_rate,
+                                             uint32_t chunk_dur_ms,
+                                             uint32_t offset_ms,
+                                             q4_asr_segment_t *segs,
+                                             uint32_t n_segs) {
+    if (!pcm_16k || n_samples == 0u || sample_rate < 1000u || !segs || n_segs == 0u) return;
+    const uint32_t hop = sample_rate / 100u; /* exact 10 ms hop (160 samples @ 16 kHz) */
+    if (hop == 0u || n_samples < hop) return;
+    const uint32_t F = (uint32_t)(n_samples / (size_t)hop);
+    if (F < 2u || F > 60000u) return;
+
+    float *log_e = (float *)malloc((size_t)F * sizeof(float));
+    float *bnd_logits = (float *)malloc((size_t)F * 2u * sizeof(float));
+    if (!log_e || !bnd_logits) {
+        free(log_e);
+        free(bnd_logits);
+        return;
+    }
+
+    float min_e = 1e30f, max_e = -1e30f;
+    for (uint32_t f = 0u; f < F; f++) {
+        const float *fp = pcm_16k + (size_t)f * hop;
+        double sum_sq = 0.0;
+        for (uint32_t j = 0u; j < hop; j++) {
+            const float s = fp[j];
+            if (isfinite(s)) sum_sq += (double)s * (double)s;
+        }
+        const float e = logf((float)(sum_sq / (double)hop) + 1e-10f);
+        log_e[f] = e;
+        if (e < min_e) min_e = e;
+        if (e > max_e) max_e = e;
+    }
+
+    /* Compute 10 ms start (ch 0) and end (ch 1) acoustic boundary logits */
+    const float span = (max_e - min_e > 1e-3f) ? (max_e - min_e) : 1.0f;
+    const float mid  = min_e + 0.30f * span;
+    for (uint32_t f = 0u; f < F; f++) {
+        const float e_prev = (f > 0u) ? log_e[f - 1u] : min_e;
+        const float e_cur  = log_e[f];
+        const float e_next = (f + 1u < F) ? log_e[f + 1u] : min_e;
+        /* Word onset: energy rises from f-1 -> f and frame f sits above noise floor */
+        const float start_logit = 1.5f * ((e_cur - e_prev) / span) + 1.0f * ((e_cur - mid) / span);
+        /* Word offset: energy falls from f-1 -> f (or f -> f+1) */
+        const float end_logit   = 1.5f * ((e_prev - e_next) / span) + 0.5f * ((e_prev - mid) / span);
+        bnd_logits[(size_t)f * 2u + 0u] = start_logit;
+        bnd_logits[(size_t)f * 2u + 1u] = end_logit;
+    }
+    free(log_e);
+
+    const int window       = 12;    /* +/- 120 ms search radius around CTC/VAD anchor */
+    const int min_duration = 1;     /* >= 10 ms per word */
+    const double penalty   = 0.08;  /* quadratic/linear anchor deviation penalty per 10 ms */
+    const uint32_t B       = n_segs * 2u;
+    const int stride       = 2 * window + 1;
+
+    double *prev_dp = (double *)malloc((size_t)stride * sizeof(double));
+    double *cur_dp  = (double *)malloc((size_t)stride * sizeof(double));
+    double *run_max = (double *)malloc((size_t)stride * sizeof(double));
+    int    *run_idx = (int *)malloc((size_t)stride * sizeof(int));
+    int    *starts  = (int *)malloc((size_t)B * sizeof(int));
+    int    *lens    = (int *)malloc((size_t)B * sizeof(int));
+    int    *back    = (int *)malloc((size_t)B * (size_t)stride * sizeof(int));
+    if (!prev_dp || !cur_dp || !run_max || !run_idx || !starts || !lens || !back) {
+        free(bnd_logits); free(prev_dp); free(cur_dp); free(run_max);
+        free(run_idx); free(starts); free(lens); free(back);
+        return;
+    }
+
+    int prev_low = 0, prev_len = 0;
+    bool feasible = true;
+    for (uint32_t b = 0u; b < B; b++) {
+        const q4_asr_segment_t *sg = &segs[b >> 1];
+        const uint32_t rel_ms = ((b & 1u) ? sg->end_ms : sg->start_ms) >= offset_ms
+                              ? (((b & 1u) ? sg->end_ms : sg->start_ms) - offset_ms)
+                              : 0u;
+        int anchor = (int)((rel_ms + 5u) / 10u);
+        if (anchor < 0) anchor = 0;
+        if (anchor > (int)F) anchor = (int)F;
+        int low  = anchor - window; if (low < 0) low = 0;
+        int high = anchor + window; if (high > (int)F) high = (int)F;
+        const int len = high - low + 1;
+        if (len <= 0 || len > stride) { feasible = false; break; }
+
+        if (b > 0u) {
+            for (int i = 0; i < prev_len; i++) {
+                if (i == 0 || prev_dp[i] >= run_max[i - 1]) {
+                    run_max[i] = prev_dp[i];
+                    run_idx[i] = i;
+                } else {
+                    run_max[i] = run_max[i - 1];
+                    run_idx[i] = run_idx[i - 1];
+                }
+            }
+        }
+
+        double best_row = -1e18;
+        int *brow = back + (size_t)b * (size_t)stride;
+        for (int idx = 0; idx < len; idx++) {
+            const int pos = low + idx;
+            const int fidx = (pos < (int)F) ? pos : ((int)F - 1);
+            const float v = bnd_logits[(size_t)fidx * 2u + (b & 1u)];
+            const float log_sig = -((v < 0.0f) ? -v : 0.0f) - log1pf(expf(-fabsf(v)));
+            const double sc = (double)log_sig - penalty * (double)abs(pos - anchor);
+            if (b == 0u) {
+                cur_dp[idx] = sc;
+                brow[idx]   = pos;
+            } else {
+                int latest = pos - ((b & 1u) ? min_duration : 0) - prev_low;
+                if (latest >= prev_len) latest = prev_len - 1;
+                if (latest >= 0 && run_max[latest] > -5e17) {
+                    cur_dp[idx] = sc + run_max[latest];
+                    brow[idx]   = prev_low + run_idx[latest];
+                } else {
+                    cur_dp[idx] = -1e18;
+                    brow[idx]   = prev_low;
+                }
+            }
+            if (cur_dp[idx] > best_row) best_row = cur_dp[idx];
+        }
+        if (best_row < -5e17) { feasible = false; break; }
+        starts[b] = low;
+        lens[b]   = len;
+        memcpy(prev_dp, cur_dp, (size_t)len * sizeof(double));
+        prev_low = low;
+        prev_len = len;
+    }
+
+    if (feasible && prev_len > 0) {
+        int best_i = 0;
+        for (int i = 1; i < prev_len; i++) {
+            if (prev_dp[i] > prev_dp[best_i]) best_i = i;
+        }
+        int pos = prev_low + best_i;
+        for (uint32_t b = B; b-- > 0u;) {
+            uint32_t ms = (uint32_t)pos * 10u;
+            if (ms > chunk_dur_ms) ms = chunk_dur_ms;
+            if (b & 1u) segs[b >> 1].end_ms   = offset_ms + ms;
+            else        segs[b >> 1].start_ms = offset_ms + ms;
+            if (b > 0u) {
+                const int idx = pos - starts[b];
+                if (idx >= 0 && idx < lens[b]) {
+                    pos = back[(size_t)b * (size_t)stride + (size_t)idx];
+                }
+            }
+        }
+        /* Final monotonicity safety clamp */
+        uint32_t prev_end = offset_ms;
+        for (uint32_t i = 0u; i < n_segs; i++) {
+            if (segs[i].start_ms < prev_end) segs[i].start_ms = prev_end;
+            if (segs[i].end_ms < segs[i].start_ms) segs[i].end_ms = segs[i].start_ms;
+            prev_end = segs[i].end_ms;
+        }
+    }
+
+    free(bnd_logits); free(prev_dp); free(cur_dp); free(run_max);
+    free(run_idx); free(starts); free(lens); free(back);
+}
 
 static int coh2_align_aux_ctc(const q4_asr_cohere2_ctx_t *ctx,
                               const float *enc_out,
@@ -2329,19 +2902,6 @@ static int coh2_align_aux_ctc(const q4_asr_cohere2_ctx_t *ctx,
     int rc = q4_aud_linear_tensor(f, ctc_w, ctc_b, enc_out, lp, T_enc, ctx->n_threads);
     if (rc != Q4_AUD_OK) { free(lp); return rc; }
 
-    /* Numerically stable per-frame log-softmax in-place */
-    for (uint32_t t = 0u; t < T_enc; t++) {
-        float *row = lp + (size_t)t * V;
-        float mx = row[0];
-        for (uint32_t v = 1u; v < V; v++) {
-            if (row[v] > mx) mx = row[v];
-        }
-        double s = 0.0;
-        for (uint32_t v = 0u; v < V; v++) s += exp((double)(row[v] - mx));
-        const float lse = mx + (float)log(s > 1e-30 ? s : 1e-30);
-        for (uint32_t v = 0u; v < V; v++) row[v] -= lse;
-    }
-
     /* Filter non-special decoded tokens for CTC Forced Viterbi Alignment */
     uint32_t *toks = (n_gen > 0u) ? (uint32_t *)malloc((size_t)n_gen * sizeof(uint32_t)) : NULL;
     uint32_t M = 0u;
@@ -2368,76 +2928,113 @@ static int coh2_align_aux_ctc(const q4_asr_cohere2_ctx_t *ctx,
     uint32_t n_runs = 0u;
     if (!runs) { free(lp); free(toks); return Q4_AUD_ERR_OOM; }
 
+    /* #1654 Optimization: when Viterbi is feasible, compact log-softmax to ONLY (U+1) columns
+     * {blank_id} U {unique transcript token IDs} on ctx->n_threads instead of scanning all V! */
     if (viterbi_ok) {
-        /* Exact CTC Forced Viterbi Alignment on extended state sequence [b, t0, b, t1, ..., t_{M-1}, b] */
-        const uint32_t L = 2u * M + 1u;
-        uint32_t *S = (uint32_t *)malloc((size_t)L * sizeof(uint32_t));
-        float *dp_prev = (float *)malloc((size_t)L * sizeof(float));
-        float *dp_cur  = (float *)malloc((size_t)L * sizeof(float));
-        uint32_t *bp   = (uint32_t *)malloc((size_t)T_enc * L * sizeof(uint32_t));
-        uint32_t *path = (uint32_t *)malloc((size_t)T_enc * sizeof(uint32_t));
-        if (S && dp_prev && dp_cur && bp && path) {
-            for (uint32_t s = 0u; s < L; s++) {
-                S[s] = ((s & 1u) == 0u) ? blank_id : toks[s >> 1];
-                dp_prev[s] = -1e30f;
-            }
-            dp_prev[0] = lp[S[0]];
-            if (L > 1u) dp_prev[1] = lp[S[1]];
-            for (uint32_t s = 0u; s < L; s++) bp[s] = s;
-
-            for (uint32_t t = 1u; t < T_enc; t++) {
-                const float *lrow = lp + (size_t)t * V;
-                uint32_t *bprow   = bp + (size_t)t * L;
-                for (uint32_t s = 0u; s < L; s++) {
-                    float best_v = dp_prev[s];
-                    uint32_t best_p = s;
-                    if (s >= 1u && dp_prev[s - 1u] > best_v) {
-                        best_v = dp_prev[s - 1u];
-                        best_p = s - 1u;
-                    }
-                    if (s >= 2u && (s & 1u) != 0u && S[s] != S[s - 2u] && dp_prev[s - 2u] > best_v) {
-                        best_v = dp_prev[s - 2u];
-                        best_p = s - 2u;
-                    }
-                    dp_cur[s] = (best_v > -1e29f) ? (best_v + lrow[S[s]]) : -1e30f;
-                    bprow[s]  = best_p;
-                }
-                memcpy(dp_prev, dp_cur, (size_t)L * sizeof(float));
-            }
-
-            uint32_t cur_s = (L >= 2u && dp_prev[L - 2u] > dp_prev[L - 1u]) ? (L - 2u) : (L - 1u);
-            for (uint32_t t = T_enc; t > 0u; t--) {
-                path[t - 1u] = cur_s;
-                cur_s = bp[(size_t)(t - 1u) * L + cur_s];
-            }
-
+        uint32_t *col_ids = (uint32_t *)malloc((size_t)(M + 1u) * sizeof(uint32_t));
+        uint32_t *tok_col = (uint32_t *)malloc((size_t)M * sizeof(uint32_t));
+        uint32_t n_cols = 0u;
+        if (col_ids && tok_col) {
+            col_ids[n_cols++] = blank_id;
             for (uint32_t k = 0u; k < M; k++) {
-                const uint32_t target_s = 2u * k + 1u;
-                uint32_t f0 = T_enc, f1 = 0u, nf = 0u;
-                float psum = 0.0f;
-                for (uint32_t t = 0u; t < T_enc; t++) {
-                    if (path[t] == target_s) {
-                        if (f0 == T_enc) f0 = t;
-                        f1 = t + 1u;
-                        psum += expf(lp[(size_t)t * V + toks[k]]);
-                        nf++;
-                    }
+                uint32_t found = UINT32_MAX;
+                for (uint32_t cidx = 1u; cidx < n_cols; cidx++) {
+                    if (col_ids[cidx] == toks[k]) { found = cidx; break; }
                 }
-                if (nf > 0u) {
-                    runs[n_runs].token_id = toks[k];
-                    runs[n_runs].start_f  = f0;
-                    runs[n_runs].end_f    = f1;
-                    runs[n_runs].prob_sum = psum;
-                    runs[n_runs].n_frames = nf;
-                    n_runs++;
+                if (found == UINT32_MAX) {
+                    found = n_cols;
+                    col_ids[n_cols++] = toks[k];
                 }
+                tok_col[k] = found;
             }
         }
-        free(S); free(dp_prev); free(dp_cur); free(bp); free(path);
+        float *comp_lp = (col_ids && tok_col)
+                       ? (float *)malloc((size_t)T_enc * n_cols * sizeof(float))
+                       : NULL;
+        if (comp_lp) {
+            coh2_ctc_lsm_ctx_t lctx = { lp, comp_lp, NULL, col_ids, T_enc, V, n_cols };
+            const int nt = (ctx->n_threads > 1 && T_enc >= 32u) ? ctx->n_threads : 1;
+            if (nt > 1) q4_aud_parallel_for(coh2_ctc_lsm_worker, &lctx, nt);
+            else        coh2_ctc_lsm_worker(&lctx, 0, 1);
+
+            /* Exact CTC Forced Viterbi Alignment on compacted [0=blank, 1..U] columns */
+            const uint32_t L = 2u * M + 1u;
+            uint32_t *S       = (uint32_t *)malloc((size_t)L * sizeof(uint32_t));
+            float    *dp_prev = (float *)malloc((size_t)L * sizeof(float));
+            float    *dp_cur  = (float *)malloc((size_t)L * sizeof(float));
+            uint32_t *bp      = (uint32_t *)malloc((size_t)T_enc * L * sizeof(uint32_t));
+            uint32_t *path    = (uint32_t *)malloc((size_t)T_enc * sizeof(uint32_t));
+            if (S && dp_prev && dp_cur && bp && path) {
+                for (uint32_t s = 0u; s < L; s++) {
+                    S[s] = ((s & 1u) == 0u) ? 0u : tok_col[s >> 1];
+                    dp_prev[s] = -1e30f;
+                }
+                dp_prev[0] = comp_lp[S[0]];
+                if (L > 1u) dp_prev[1] = comp_lp[S[1]];
+                for (uint32_t s = 0u; s < L; s++) bp[s] = s;
+
+                for (uint32_t t = 1u; t < T_enc; t++) {
+                    const float *lrow = comp_lp + (size_t)t * n_cols;
+                    uint32_t *bprow   = bp + (size_t)t * L;
+                    for (uint32_t s = 0u; s < L; s++) {
+                        float best_v = dp_prev[s];
+                        uint32_t best_p = s;
+                        if (s >= 1u && dp_prev[s - 1u] > best_v) {
+                            best_v = dp_prev[s - 1u];
+                            best_p = s - 1u;
+                        }
+                        if (s >= 2u && (s & 1u) != 0u && S[s] != S[s - 2u] && dp_prev[s - 2u] > best_v) {
+                            best_v = dp_prev[s - 2u];
+                            best_p = s - 2u;
+                        }
+                        dp_cur[s] = (best_v > -1e29f) ? (best_v + lrow[S[s]]) : -1e30f;
+                        bprow[s]  = best_p;
+                    }
+                    memcpy(dp_prev, dp_cur, (size_t)L * sizeof(float));
+                }
+
+                uint32_t cur_s = (L >= 2u && dp_prev[L - 2u] > dp_prev[L - 1u]) ? (L - 2u) : (L - 1u);
+                for (uint32_t t = T_enc; t > 0u; t--) {
+                    path[t - 1u] = cur_s;
+                    cur_s = bp[(size_t)(t - 1u) * L + cur_s];
+                }
+
+                for (uint32_t k = 0u; k < M; k++) {
+                    const uint32_t target_s = 2u * k + 1u;
+                    const uint32_t cidx = tok_col[k];
+                    uint32_t f0 = T_enc, f1 = 0u, nf = 0u;
+                    float psum = 0.0f;
+                    for (uint32_t t = 0u; t < T_enc; t++) {
+                        if (path[t] == target_s) {
+                            if (f0 == T_enc) f0 = t;
+                            f1 = t + 1u;
+                            psum += expf(comp_lp[(size_t)t * n_cols + cidx]);
+                            nf++;
+                        }
+                    }
+                    if (nf > 0u) {
+                        runs[n_runs].token_id = toks[k];
+                        runs[n_runs].start_f  = f0;
+                        runs[n_runs].end_f    = f1;
+                        runs[n_runs].prob_sum = psum;
+                        runs[n_runs].n_frames = nf;
+                        n_runs++;
+                    }
+                }
+            }
+            free(S); free(dp_prev); free(dp_cur); free(bp); free(path);
+        }
+        free(comp_lp);
+        free(col_ids);
+        free(tok_col);
     }
 
     if (n_runs == 0u) {
-        /* Fallback: CTC greedy frame collapse */
+        /* Fallback: threaded full log-softmax + CTC greedy frame collapse */
+        coh2_ctc_lsm_ctx_t lctx = { lp, NULL, lp, NULL, T_enc, V, V };
+        const int nt = (ctx->n_threads > 1 && T_enc >= 32u) ? ctx->n_threads : 1;
+        if (nt > 1) q4_aud_parallel_for(coh2_ctc_lsm_worker, &lctx, nt);
+        else        coh2_ctc_lsm_worker(&lctx, 0, 1);
         uint32_t prev_id = blank_id;
         for (uint32_t t = 0u; t < T_enc; t++) {
             const float *lrow = lp + (size_t)t * V;
@@ -2692,6 +3289,7 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
                                   size_t n_samples,
                                   uint32_t chunk_offset_ms,
                                   const char *lang_hint_opt,
+                                  bool commit_spec,
                                   char out_prompt_lang_opt[16],
                                   char **out_text,
                                   uint32_t *out_n_tokens,
@@ -2793,6 +3391,43 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
         memcpy(h_cur, h_batch + (size_t)5u * D, (size_t)D * sizeof(float));
     }
 
+    /* Snapshot optional Aho-Corasick hotword automaton (0 overhead when NULL!) */
+    coh2_ac_t *hint_ac = NULL;
+    coh2_ac_t  ctx_ac_copy;
+    const coh2_ac_t *active_ac = NULL;
+    {
+        char hw_buf[384];
+        float hw_score = 3.0f;
+        if (coh2_extract_hint_hotwords(lang_hint_opt, hw_buf, sizeof(hw_buf), &hw_score)) {
+            if (coh2_ac_build(&ctx->vocab, hw_buf, hw_score, &hint_ac) == Q4_AUD_OK && hint_ac) {
+                active_ac = hint_ac;
+            }
+        } else if (ctx->hotword_mu_init) {
+            (void)pthread_mutex_lock(&ctx->hotword_mu);
+            if (ctx->hotword_ac && ctx->hotword_ac->n_states > 1u) {
+                ctx_ac_copy = *ctx->hotword_ac;
+                active_ac = &ctx_ac_copy;
+            }
+            (void)pthread_mutex_unlock(&ctx->hotword_mu);
+        }
+        if (!active_ac) {
+            const char *env_hw = getenv("HARMONY_ASR_HOTWORDS");
+            if (env_hw && env_hw[0]) {
+                float env_sc = 3.0f;
+                const char *env_s = getenv("HARMONY_ASR_HOTWORDS_SCORE");
+                if (env_s && env_s[0]) {
+                    char *ep = NULL;
+                    float sv = strtof(env_s, &ep);
+                    if (ep != env_s && isfinite(sv) && sv > 0.0f) env_sc = sv;
+                }
+                if (coh2_ac_build(&ctx->vocab, env_hw, env_sc, &hint_ac) == Q4_AUD_OK && hint_ac) {
+                    active_ac = hint_ac;
+                }
+            }
+        }
+    }
+    uint32_t ac_state = 0u;
+
     uint32_t n_gen = 0u;
     bool hit_nospeech = false;
     bool done = false;
@@ -2806,6 +3441,7 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
             q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
                         NULL, h_norm, logits, ctx->n_threads);
         }
+        if (active_ac) coh2_ac_apply_logits(active_ac, ac_state, logits, V);
         const uint32_t first_tok = coh2_argmax_f32(logits, V);
         if (first_tok == c->nospeech_id) {
             hit_nospeech = true;
@@ -2814,11 +3450,12 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
             done = true;
         } else {
             gids[n_gen++] = first_tok;
+            if (active_ac) ac_state = coh2_ac_step(active_ac, ac_state, first_tok);
         }
     }
 
     /* Decode loop: zero-overhead 1-token GEMV on miss, lossless batched verify on Token-Map hit */
-    const bool allow_spec = !q4_aud_npu_dispatch_available();
+    const bool allow_spec = !q4_aud_npu_dispatch_available() && (active_ac == NULL);
     while (!done && n_gen < max_new && rc == Q4_AUD_OK) {
         const uint32_t cur_tok = gids[n_gen - 1u];
         const uint32_t prev2   = (n_gen >= 2u) ? gids[n_gen - 2u] : prompt[5];
@@ -2884,6 +3521,7 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
                 q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
                             NULL, h_norm, logits, ctx->n_threads);
             }
+            if (active_ac) coh2_ac_apply_logits(active_ac, ac_state, logits, V);
             const uint32_t best = coh2_argmax_f32(logits, V);
             if (best == c->nospeech_id) {
                 hit_nospeech = true;
@@ -2891,6 +3529,7 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
             }
             if (best == c->eos_id) break;
             gids[n_gen++] = best;
+            if (active_ac) ac_state = coh2_ac_step(active_ac, ac_state, best);
             if (n_gen >= 3u) {
                 const uint32_t start = (n_gen >= 6u) ? (n_gen - 6u) : 0u;
                 for (uint32_t idx = start; idx + 2u < n_gen; idx++) {
@@ -2900,9 +3539,11 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
             }
         }
     }
+    free(hint_ac);
 
-    /* Persist learned n-grams into session table for multi-turn / multi-chunk reuse */
-    if (rc == Q4_AUD_OK && n_gen >= 3u && ctx->spec_mu_init) {
+    /* Persist learned n-grams into session table for multi-turn / multi-chunk reuse
+     * (skipped on non-mutating streaming partial peeks!). */
+    if (commit_spec && rc == Q4_AUD_OK && n_gen >= 3u && ctx->spec_mu_init) {
         (void)pthread_mutex_lock(&ctx->spec_mu);
         for (uint32_t idx = 0u; idx + 2u < n_gen; idx++) {
             const uint32_t avail = n_gen - (idx + 2u);
@@ -2961,18 +3602,32 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
     if (s0 > 0u) memmove(raw_txt, raw_txt + s0, flen);
     raw_txt[flen] = '\0';
 
-    /* Monotonic Timestamp Alignment: optional aux_ctc Viterbi/Greedy -> VAD-energy fallback */
+    /* Monotonic 10 ms Word Timestamp Alignment:
+     *   1. Compacted-column threaded aux_ctc Forced Viterbi (#1654) when aux_ctc/align.ctc present
+     *   2. VAD-energy word alignment fallback (+0 B on Nano pack)
+     *   3. 10 ms acoustic boundary refinement DP (#1594): always applied on +0 B VAD fallback,
+     *      and on aux_ctc when ";timestamps=1" / ";ts_10ms=1" is requested (preserving exact
+     *      encoder-stride grid for legacy aux_ctc callers without explicit 10 ms refinement). */
     if (out_segs && out_n_segs && flen > 0u) {
         const uint32_t chunk_dur_ms = (uint32_t)llround(chunk_sec * 1000.0);
         q4_asr_segment_t *csegs = NULL;
         uint32_t cn = 0u;
+        bool used_aux_ctc = false;
         if (enc_out_opt && c->has_aux_ctc) {
             (void)coh2_align_aux_ctc(ctx, enc_out_opt, T_enc, gids, n_gen,
                                      chunk_dur_ms, chunk_offset_ms, &csegs, &cn);
+            used_aux_ctc = (cn > 0u);
         }
         if (cn == 0u && pcm_opt && n_samples > 0u) {
             (void)q4_asr_build_vad_segments(pcm_opt, n_samples, c->sample_rate,
                                             chunk_offset_ms, raw_txt, &csegs, &cn);
+        }
+        const bool want_10ms_refine = !used_aux_ctc ||
+            (lang_hint_opt && (strstr(lang_hint_opt, ";timestamps=1") != NULL ||
+                               strstr(lang_hint_opt, ";ts_10ms=1") != NULL));
+        if (cn > 0u && want_10ms_refine && pcm_opt && n_samples > 0u) {
+            coh2_refine_word_boundaries_10ms(pcm_opt, n_samples, c->sample_rate,
+                                             chunk_dur_ms, chunk_offset_ms, csegs, cn);
         }
         *out_segs   = csegs;
         *out_n_segs = cn;
@@ -3085,7 +3740,7 @@ static int coh2_transcribe_chunk(q4_asr_cohere2_ctx_t *ctx,
 
     /* 4. Shared 4L/8L Decoder + Detokenizer + Alignment */
     rc = coh2_decode_from_ca_kv(ctx, ca_k, ca_v, T_enc, enc_out, pcm_use, n_samples,
-                                chunk_offset_ms, lang_hint_opt, out_prompt_lang_opt,
+                                chunk_offset_ms, lang_hint_opt, true, out_prompt_lang_opt,
                                 out_text, out_n_tokens, out_segs, out_n_segs);
     free(clean_owned);
     free(enc_out);
@@ -3659,8 +4314,26 @@ int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
     if (pthread_mutex_init(&ctx->enc_scratch_mu, NULL) == 0) ctx->enc_scratch_mu_init = true;
     if (pthread_mutex_init(&ctx->dec_arena_mu, NULL) == 0)   ctx->dec_arena_mu_init   = true;
     if (pthread_mutex_init(&ctx->spec_mu, NULL) == 0)        ctx->spec_mu_init        = true;
+    if (pthread_mutex_init(&ctx->hotword_mu, NULL) == 0)     ctx->hotword_mu_init     = true;
 
     *out_ctx = ctx;
+    return Q4_AUD_OK;
+}
+
+int q4_asr_cohere2_set_hotwords(q4_asr_cohere2_ctx_t *ctx,
+                                const char *hotwords_csv_opt,
+                                float boost_score) {
+    if (!ctx) return Q4_AUD_ERR_ARG;
+    coh2_ac_t *new_ac = NULL;
+    if (hotwords_csv_opt && hotwords_csv_opt[0]) {
+        int rc = coh2_ac_build(&ctx->vocab, hotwords_csv_opt, boost_score, &new_ac);
+        if (rc != Q4_AUD_OK) return rc;
+    }
+    if (ctx->hotword_mu_init) (void)pthread_mutex_lock(&ctx->hotword_mu);
+    coh2_ac_t *old_ac = ctx->hotword_ac;
+    ctx->hotword_ac = new_ac;
+    if (ctx->hotword_mu_init) (void)pthread_mutex_unlock(&ctx->hotword_mu);
+    free(old_ac);
     return Q4_AUD_OK;
 }
 
@@ -3668,9 +4341,12 @@ void q4_asr_cohere2_close(q4_asr_cohere2_ctx_t *ctx) {
     if (!ctx) return;
     coh2_enc_scratch_free(&ctx->enc_scratch);
     coh2_dec_arena_free(&ctx->dec_arena);
+    free(ctx->hotword_ac);
+    ctx->hotword_ac = NULL;
     if (ctx->enc_scratch_mu_init) (void)pthread_mutex_destroy(&ctx->enc_scratch_mu);
     if (ctx->dec_arena_mu_init)   (void)pthread_mutex_destroy(&ctx->dec_arena_mu);
     if (ctx->spec_mu_init)        (void)pthread_mutex_destroy(&ctx->spec_mu);
+    if (ctx->hotword_mu_init)     (void)pthread_mutex_destroy(&ctx->hotword_mu);
     coh2_cache_free(ctx);
     free(ctx->fb);
     free(ctx->window);
@@ -4211,12 +4887,18 @@ struct q4_asr_cohere2_stream_s {
     q4_asr_cohere2_ctx_t        *ctx;
     q4_aud_mel_cohere_stream_t  *mel;
     q4_asr_stream_mode_t         mode;
-    char                         lang_hint[64];
+    char                         lang_hint[512];
     bool                         has_lang_hint;
     uint32_t                     chunk_enc;
     uint32_t                     left_enc;
     uint32_t                     right_enc;
     size_t                       max_clip_samples;
+
+    /* #1623 opt-in non-mutating streaming partial cadence (0 = disabled -> 0 overhead) */
+    uint32_t                     partial_interval_ms;
+    uint32_t                     last_partial_ms;
+    q4_asr_partial_cb_t          partial_cb;
+    void                        *partial_user;
 
     /* Buffered sanitized 16 kHz PCM for VAD timestamps & >35s auto-chunk fallback */
     float                       *pcm_buf;
@@ -4363,15 +5045,21 @@ int q4_asr_cohere2_stream_begin(q4_asr_cohere2_ctx_t *ctx,
         if (cfg_opt->chunk_ms > 0u)     cfg.chunk_ms     = cfg_opt->chunk_ms;
         if (cfg_opt->left_ctx_ms > 0u)  cfg.left_ctx_ms  = cfg_opt->left_ctx_ms;
         if (cfg_opt->right_ctx_ms > 0u) cfg.right_ctx_ms = cfg_opt->right_ctx_ms;
-        cfg.lang_hint_opt = cfg_opt->lang_hint_opt;
+        cfg.lang_hint_opt       = cfg_opt->lang_hint_opt;
+        cfg.partial_interval_ms = cfg_opt->partial_interval_ms;
+        cfg.partial_cb          = cfg_opt->partial_cb;
+        cfg.partial_user        = cfg_opt->partial_user;
     }
 
     const coh2_cfg_t *c = &ctx->cfg;
     q4_asr_cohere2_stream_t *st = (q4_asr_cohere2_stream_t *)calloc(1u, sizeof(*st));
     if (!st) return Q4_AUD_ERR_OOM;
 
-    st->ctx  = ctx;
-    st->mode = cfg.mode;
+    st->ctx                 = ctx;
+    st->mode                = cfg.mode;
+    st->partial_interval_ms = cfg.partial_interval_ms;
+    st->partial_cb          = cfg.partial_cb;
+    st->partial_user        = cfg.partial_user;
     if (cfg.lang_hint_opt && cfg.lang_hint_opt[0]) {
         snprintf(st->lang_hint, sizeof(st->lang_hint), "%s", cfg.lang_hint_opt);
         st->has_lang_hint = true;
@@ -4467,7 +5155,158 @@ int q4_asr_cohere2_stream_feed_f32(q4_asr_cohere2_stream_t *st,
         }
     }
 
+    if (st->partial_interval_ms > 0u && st->partial_cb != NULL && !st->exceeded_clip_cap) {
+        const uint32_t sr = (st->ctx->cfg.sample_rate > 0u) ? st->ctx->cfg.sample_rate : 16000u;
+        const uint64_t audio_ms64 = ((uint64_t)st->pcm_len * 1000ULL) / (uint64_t)sr;
+        const uint32_t audio_ms = (audio_ms64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)audio_ms64;
+        if (audio_ms >= 240u && audio_ms >= st->last_partial_ms &&
+            (audio_ms - st->last_partial_ms) >= st->partial_interval_ms) {
+            char pbuf[1024];
+            pbuf[0] = '\0';
+            if (q4_asr_cohere2_stream_peek_partial(st, pbuf, sizeof(pbuf)) == Q4_AUD_OK) {
+                st->last_partial_ms = audio_ms;
+                st->partial_cb(pbuf, audio_ms, st->partial_user);
+            }
+        }
+    }
+
     st->stats.feed_compute_ms += (double)(q4_aud_now_ns() - t0) * 1e-6;
+    return Q4_AUD_OK;
+}
+
+/* #1623 Non-mutating streaming partial peek: snapshots current audio/encoder state
+ * without mutating st->enc_emitted, st->mel, st->stats, or ctx->spec_tbl. */
+int q4_asr_cohere2_stream_peek_partial(q4_asr_cohere2_stream_t *st,
+                                       char *out_buf,
+                                       size_t out_cap) {
+    if (out_buf && out_cap > 0u) out_buf[0] = '\0';
+    if (!st || !out_buf || out_cap == 0u || st->finished) return Q4_AUD_ERR_ARG;
+
+    const coh2_cfg_t *c = &st->ctx->cfg;
+    uint32_t mel_total = 0u, n_mels = 0u;
+    (void)q4_aud_mel_cohere_stream_raw_mel(st->mel, &mel_total, &n_mels);
+    if (mel_total == 0u || st->pcm_len == 0u || st->peak_abs < 1e-4f) {
+        return Q4_AUD_OK;
+    }
+
+    const uint32_t S = (c->subsampling_factor > 0u) ? c->subsampling_factor : 8u;
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+    const char *lhint = st->has_lang_hint ? st->lang_hint : NULL;
+
+    float *ca_k_flat = NULL;
+    float *ca_v_flat = NULL;
+    uint32_t T_enc = 0u;
+    int rc = Q4_AUD_OK;
+
+    if (st->mode == Q4_ASR_STREAM_MODE_CHUNKED && !st->exceeded_clip_cap) {
+        /* Combine already-emitted CHUNKED CA K/V + temporary non-mutating tail window */
+        const uint32_t base_T = st->enc_emitted;
+        uint32_t tail_T = 0u;
+        float *tail_k = NULL;
+        float *tail_v = NULL;
+        const uint32_t win_e0    = (base_T >= st->left_enc) ? (base_T - st->left_enc) : 0u;
+        const uint32_t drop_left = base_T - win_e0;
+        const uint32_t win_mel0  = win_e0 * S;
+        if (mel_total > win_mel0) {
+            const uint32_t win_mel_len = mel_total - win_mel0;
+            float *norm_slice = (float *)malloc((size_t)win_mel_len * c->n_mel_bins * sizeof(float));
+            if (!norm_slice) return Q4_AUD_ERR_OOM;
+            rc = q4_aud_mel_cohere_stream_copy_norm_slice(st->mel, win_mel0, win_mel_len, norm_slice);
+            float *win_enc = NULL;
+            uint32_t win_T = 0u;
+            if (rc == Q4_AUD_OK) {
+                rc = coh2_run_encoder_ex(st->ctx, norm_slice, win_mel_len, win_e0, &win_enc, &win_T);
+            }
+            free(norm_slice);
+            if (rc == Q4_AUD_OK && win_T > drop_left) {
+                tail_T = win_T - drop_left;
+                tail_k = (float *)malloc((size_t)c->dec_layers * tail_T * ca_kv_d * sizeof(float));
+                tail_v = (float *)malloc((size_t)c->dec_layers * tail_T * ca_kv_d * sizeof(float));
+                if (!tail_k || !tail_v) {
+                    rc = Q4_AUD_ERR_OOM;
+                } else {
+                    rc = coh2_compute_ca_kv_slice(st->ctx,
+                                                  win_enc + (size_t)drop_left * c->enc_dim,
+                                                  tail_T, tail_k, tail_v);
+                }
+            }
+            free(win_enc);
+        }
+        if (rc != Q4_AUD_OK) {
+            free(tail_k); free(tail_v);
+            return rc;
+        }
+        T_enc = base_T + tail_T;
+        if (T_enc == 0u) {
+            free(tail_k); free(tail_v);
+            return Q4_AUD_OK;
+        }
+        ca_k_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        ca_v_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        if (!ca_k_flat || !ca_v_flat) {
+            free(tail_k); free(tail_v); free(ca_k_flat); free(ca_v_flat);
+            return Q4_AUD_ERR_OOM;
+        }
+        for (uint32_t l = 0u; l < c->dec_layers; l++) {
+            float *dk = ca_k_flat + (size_t)l * T_enc * ca_kv_d;
+            float *dv = ca_v_flat + (size_t)l * T_enc * ca_kv_d;
+            if (base_T > 0u) {
+                memcpy(dk, st->ca_k_layers[l], (size_t)base_T * ca_kv_d * sizeof(float));
+                memcpy(dv, st->ca_v_layers[l], (size_t)base_T * ca_kv_d * sizeof(float));
+            }
+            if (tail_T > 0u && tail_k && tail_v) {
+                memcpy(dk + (size_t)base_T * ca_kv_d,
+                       tail_k + (size_t)l * tail_T * ca_kv_d,
+                       (size_t)tail_T * ca_kv_d * sizeof(float));
+                memcpy(dv + (size_t)base_T * ca_kv_d,
+                       tail_v + (size_t)l * tail_T * ca_kv_d,
+                       (size_t)tail_T * ca_kv_d * sizeof(float));
+            }
+        }
+        free(tail_k);
+        free(tail_v);
+    } else {
+        float *mel_norm = (float *)malloc((size_t)mel_total * c->n_mel_bins * sizeof(float));
+        if (!mel_norm) return Q4_AUD_ERR_OOM;
+        rc = q4_aud_mel_cohere_stream_copy_norm_slice(st->mel, 0u, mel_total, mel_norm);
+        float *enc_tmp = NULL;
+        if (rc == Q4_AUD_OK) {
+            rc = coh2_run_encoder_ex(st->ctx, mel_norm, mel_total, 0u, &enc_tmp, &T_enc);
+        }
+        free(mel_norm);
+        if (rc != Q4_AUD_OK || T_enc == 0u) {
+            free(enc_tmp);
+            return rc;
+        }
+        ca_k_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        ca_v_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        if (!ca_k_flat || !ca_v_flat) {
+            free(enc_tmp); free(ca_k_flat); free(ca_v_flat);
+            return Q4_AUD_ERR_OOM;
+        }
+        rc = coh2_compute_ca_kv_slice(st->ctx, enc_tmp, T_enc, ca_k_flat, ca_v_flat);
+        free(enc_tmp);
+        if (rc != Q4_AUD_OK) {
+            free(ca_k_flat); free(ca_v_flat);
+            return rc;
+        }
+    }
+
+    char *text = NULL;
+    uint32_t n_tokens = 0u;
+    rc = coh2_decode_from_ca_kv(st->ctx, ca_k_flat, ca_v_flat, T_enc, NULL,
+                                st->pcm_buf, st->pcm_len, 0u, lhint, false, NULL,
+                                &text, &n_tokens, NULL, NULL);
+    free(ca_k_flat);
+    free(ca_v_flat);
+    if (rc != Q4_AUD_OK) {
+        free(text);
+        return rc;
+    }
+    if (text) {
+        snprintf(out_buf, out_cap, "%s", text);
+        free(text);
+    }
     return Q4_AUD_OK;
 }
 
@@ -4569,7 +5408,7 @@ int q4_asr_cohere2_stream_finish(q4_asr_cohere2_stream_t *st,
     char prompt_lang[16] = {0};
 
     rc = coh2_decode_from_ca_kv(st->ctx, ca_k_flat, ca_v_flat, T_enc, enc_for_ctc,
-                                st->pcm_buf, st->pcm_len, 0u, lhint, prompt_lang,
+                                st->pcm_buf, st->pcm_len, 0u, lhint, true, prompt_lang,
                                 &text, &n_tokens, &segs, &n_segs);
     free(ca_k_flat);
     free(ca_v_flat);

@@ -52,7 +52,9 @@ typedef enum q4_img_arch_e {
     Q4_IMG_ARCH_VAE_FLUX2       = 20, /* Apache-2.0: AutoencoderKLFlux2 32->128ch + BN */
     Q4_IMG_ARCH_VAE_FLUX1       = 21, /* Apache-2.0: FLUX.1 16ch AutoencoderKL */
     Q4_IMG_ARCH_VAE_QWEN21_RGBA = 22, /* BYOM-NC:    337.7M RGBA VAE (BF16/FP32 only) */
-    Q4_IMG_ARCH_VAE_QWEN_WAN    = 23  /* Apache-2.0: AutoencoderKLQwenImage (shared Ming/FireRed/Qwen2512) */
+    Q4_IMG_ARCH_VAE_QWEN_WAN    = 23, /* Apache-2.0: AutoencoderKLQwenImage (shared Ming/FireRed/Qwen2512) */
+    Q4_IMG_ARCH_VAE_TAEF2       = 24, /* MIT:        madebyollin/taef2 32-ch FLUX.2 tiny step-preview decoder */
+    Q4_IMG_ARCH_SR_QUICKSRNET_L = 30  /* BSD-3-Clause: Qualcomm AI Hub QuickSRNetLarge 4x upscaler (DIV2K) */
 } q4_img_arch_t;
 
 /* Additive image quantization type alias (reuses q4_format.h Q4_QT_HVX_FP8_E4M3 = 48).
@@ -64,10 +66,11 @@ typedef enum q4_img_arch_e {
 #define Q4_IMG_QT_FP8_E4M3          Q4_QT_HVX_FP8_E4M3
 
 typedef enum q4_img_component_e {
-    Q4_IMG_COMP_DIT    = 1,
-    Q4_IMG_COMP_TE     = 2,
-    Q4_IMG_COMP_VAE    = 3,
-    Q4_IMG_COMP_BUNDLE = 4
+    Q4_IMG_COMP_DIT      = 1,
+    Q4_IMG_COMP_TE       = 2,
+    Q4_IMG_COMP_VAE      = 3,
+    Q4_IMG_COMP_BUNDLE   = 4,
+    Q4_IMG_COMP_UPSCALER = 5
 } q4_img_component_t;
 
 /* Header flags (q4_img_header_t.flags) */
@@ -151,10 +154,11 @@ typedef enum q4_img_role_e {
     Q4_IMG_ROLE_TE_VISION          = 77, /* Optional Ming edit vision tower */
     Q4_IMG_ROLE_TE_GATE_UP         = 78, /* v4.1: fused ET_N/2=32 interleaved W_gate|W_up [2*mlp_dim, H] */
 
-    /* VAE tensors */
+    /* VAE & Upscaler tensors */
     Q4_IMG_ROLE_VAE_GENERIC        = 80,
     Q4_IMG_ROLE_VAE_BN_MEAN        = 81,
-    Q4_IMG_ROLE_VAE_BN_VAR         = 82
+    Q4_IMG_ROLE_VAE_BN_VAR         = 82,
+    Q4_IMG_ROLE_SR_GENERIC         = 85
 } q4_img_role_t;
 
 /* =========================================================================

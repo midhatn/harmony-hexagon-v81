@@ -428,6 +428,12 @@ static void test_synthetic_ced(void) {
             CHECK(q4_av_ced_infer_window(ced, pcm, 32000u, logits, probs) == Q4_AUD_OK, "CED infer_window OK");
             CHECK(isfinite(logits[0]) && probs[0] > 0.7f && probs[1] > 0.7f, "CED logits/probs match expected bias");
 
+            /* CED #25 short-clip guard: < 160 ms (e.g. 640 samples = 40 ms) auto zero-pads cleanly! */
+            float s_logits[4] = {0}, s_probs[4] = {0};
+            CHECK(q4_av_ced_infer_window(ced, pcm, 640u, s_logits, s_probs) == Q4_AUD_OK &&
+                  isfinite(s_logits[0]) && s_probs[0] > 0.7f,
+                  "CED #25 short-clip (<160 ms) zero-pads cleanly without error/NaN");
+
             q4_av_ced_scan_result_t scan;
             CHECK(q4_av_ced_scan_audio(ced, pcm, 32000u, 2000u, 1000u, &scan) == Q4_AUD_OK, "CED scan_audio OK");
             /* Laughter (id=1) allowed, Radio (id=3) must NOT be emitted even with higher logit! */
@@ -538,17 +544,17 @@ static bool add_yn_sep(ut_pack_t *p, const char *prefix, uint32_t co, uint32_t c
 }
 
 static void test_synthetic_yunet_lrasd(void) {
-    printf("[test] 6. Synthetic Q4AU v1 YuNet (kind=8) + LR-ASD (kind=9) + Fail-Closed Burst...\n");
-    const char *yn_path  = "ut_v41_av_yunet_micro.q4aud";
+    printf("[test] 6. Synthetic Q4AU v1 FaceDet (kind=10) + LR-ASD (kind=9) + Fail-Closed Burst...\n");
+    const char *yn_path  = "ut_v50_av_facedet_micro.q4aud";
     const char *asd_path = "ut_v41_av_lrasd_micro.q4aud";
 
-    /* Build tiny YuNet (default 64x64 so fast in unit test; cls/obj positive on stride 32 => face det) */
+    /* Build tiny metrika-labs/FaceDetector-small (kind=10, sh.0..2, use_kps=0, default 0.65/0.45) */
     ut_pack_t py;
     memset(&py, 0, sizeof(py));
-    py.model_kind = Q4_AUD_MODEL_AV_YUNET;
-    py.meta_json  = "{\"schema\":\"harmony_av_yunet_v1\",\"default_width\":64,\"default_height\":64,"
-                    "\"pad_multiple\":32,\"score_threshold\":0.60,\"nms_threshold\":0.30,"
-                    "\"stride0\":8,\"stride1\":16,\"stride2\":32}";
+    py.model_kind = Q4_AUD_MODEL_AV_FACEDET;
+    py.meta_json  = "{\"schema\":\"harmony_av_facedet_v1\",\"license\":\"Apache-2.0\","
+                    "\"use_kps\":0,\"default_width\":64,\"default_height\":64,"
+                    "\"pad_multiple\":32,\"stride0\":8,\"stride1\":16,\"stride2\":32}";
     bool ok = ut_pack_add_const(&py, "m0.c0.w", 16u, 27u, 0.0f, Q4_AUD_QT_F16) &&
               ut_pack_add_const(&py, "m0.c0.b", 16u, 0u, 0.0f, Q4_AUD_QT_F32) &&
               add_yn_sep(&py, "m0.c2", 16u, 16u, 0.0f) &&
@@ -568,13 +574,30 @@ static void test_synthetic_yunet_lrasd(void) {
     for (int s = 0; s < 3 && ok; s++) {
         char nm[32];
         float logit = (s == 2) ? 2.0f : -5.0f; /* stride 32 fires clean high-conf detections */
+        snprintf(nm, sizeof(nm), "sh.%d", s);   ok = ok && add_yn_sep(&py, nm, 64u, 64u, 0.0f);
         snprintf(nm, sizeof(nm), "cls.%d", s);  ok = ok && add_yn_sep(&py, nm, 1u, 64u, logit);
         snprintf(nm, sizeof(nm), "obj.%d", s);  ok = ok && add_yn_sep(&py, nm, 1u, 64u, logit);
         snprintf(nm, sizeof(nm), "bbox.%d", s); ok = ok && add_yn_sep(&py, nm, 4u, 64u, 0.0f);
-        snprintf(nm, sizeof(nm), "kps.%d", s);  ok = ok && add_yn_sep(&py, nm, 10u, 64u, 0.0f);
     }
-    CHECK(ok && ut_pack_write(&py, yn_path), "Write synthetic YuNet Q4AU");
+    CHECK(ok && ut_pack_write(&py, yn_path), "Write synthetic FaceDet (kind=10, sh.0..2, use_kps=0) Q4AU");
     ut_pack_free(&py);
+
+    /* Verify retired WIDER-FACE YuNet (model_kind=8) is rejected fail-closed */
+    const char *ret_path = "ut_v50_retired_yunet_k8.q4aud";
+    {
+        ut_pack_t pr;
+        memset(&pr, 0, sizeof(pr));
+        pr.model_kind = 8u;
+        pr.meta_json  = "{\"schema\":\"harmony_av_yunet_v1\"}";
+        ut_pack_add_const(&pr, "m0.c0.w", 16u, 27u, 0.0f, Q4_AUD_QT_F16);
+        CHECK(ut_pack_write(&pr, ret_path), "Write retired kind=8 probe");
+        ut_pack_free(&pr);
+        q4_av_facedet_ctx_t *ret_ctx = NULL;
+        char rerr[128] = {0};
+        CHECK(q4_av_facedet_open(ret_path, true, 1, &ret_ctx, rerr, sizeof(rerr)) == Q4_AUD_ERR_FORMAT && ret_ctx == NULL,
+              "v5.0 q4_av_facedet_open rejects retired WIDER-FACE kind=8 fail-closed");
+        unlink(ret_path);
+    }
 
     /* Build micro LR-ASD with negative FC bias => must fail-closed abstain! */
     ut_pack_t pa;
@@ -690,14 +713,14 @@ static void test_round2_adversarial_hardening(void) {
     printf("[test] 7. Round-2 Adversarial Hardening (Q4AU bounds, overflow, NaN PCM)...\n");
     char err[128] = {0};
 
-    /* [P1-1a] Malformed SHA-256-valid YuNet with m1.c1.co = 96 (> 64 buffer cap) MUST fail open() */
-    const char *bad_yn_path = "ut_v41_av_yunet_bad_co96.q4aud";
+    /* [P1-1a] Malformed SHA-256-valid FaceDet with m1.c1.co = 96 (> 64 buffer cap) MUST fail open() */
+    const char *bad_yn_path = "ut_v50_av_facedet_bad_co96.q4aud";
     {
         ut_pack_t py;
         memset(&py, 0, sizeof(py));
-        py.model_kind = Q4_AUD_MODEL_AV_YUNET;
-        py.meta_json  = "{\"schema\":\"harmony_av_yunet_v1\",\"default_width\":64,\"default_height\":64,"
-                        "\"pad_multiple\":32,\"score_threshold\":0.60,\"nms_threshold\":0.30,"
+        py.model_kind = Q4_AUD_MODEL_AV_FACEDET;
+        py.meta_json  = "{\"schema\":\"harmony_av_facedet_v1\",\"use_kps\":0,\"default_width\":64,\"default_height\":64,"
+                        "\"pad_multiple\":32,\"score_threshold\":0.65,\"nms_threshold\":0.45,"
                         "\"stride0\":8,\"stride1\":16,\"stride2\":32}";
         bool ok = ut_pack_add_const(&py, "m0.c0.w", 16u, 27u, 0.0f, Q4_AUD_QT_F16) &&
                   ut_pack_add_const(&py, "m0.c0.b", 16u, 0u, 0.0f, Q4_AUD_QT_F32) &&
@@ -717,16 +740,16 @@ static void test_round2_adversarial_hardening(void) {
                   add_yn_sep(&py, "n0", 64u, 64u, 0.0f);
         for (int s = 0; s < 3 && ok; s++) {
             char nm[32];
+            snprintf(nm, sizeof(nm), "sh.%d", s);   ok = ok && add_yn_sep(&py, nm, 64u, 64u, 0.0f);
             snprintf(nm, sizeof(nm), "cls.%d", s);  ok = ok && add_yn_sep(&py, nm, 1u, 64u, 0.0f);
             snprintf(nm, sizeof(nm), "obj.%d", s);  ok = ok && add_yn_sep(&py, nm, 1u, 64u, 0.0f);
             snprintf(nm, sizeof(nm), "bbox.%d", s); ok = ok && add_yn_sep(&py, nm, 4u, 64u, 0.0f);
-            snprintf(nm, sizeof(nm), "kps.%d", s);  ok = ok && add_yn_sep(&py, nm, 10u, 64u, 0.0f);
         }
-        CHECK(ok && ut_pack_write(&py, bad_yn_path), "[P1-1] Write malformed YuNet (m1.c1.co=96)");
+        CHECK(ok && ut_pack_write(&py, bad_yn_path), "[P1-1] Write malformed FaceDet (m1.c1.co=96)");
         ut_pack_free(&py);
-        q4_av_yunet_ctx_t *yn_bad = NULL;
-        CHECK(q4_av_yunet_open(bad_yn_path, true, 1, &yn_bad, err, sizeof(err)) == Q4_AUD_ERR_FORMAT && yn_bad == NULL,
-              "[P1-1] q4_av_yunet_open rejects m1.c1.co=96 (> 64)");
+        q4_av_facedet_ctx_t *yn_bad = NULL;
+        CHECK(q4_av_facedet_open(bad_yn_path, true, 1, &yn_bad, err, sizeof(err)) == Q4_AUD_ERR_FORMAT && yn_bad == NULL,
+              "[P1-1] q4_av_facedet_open rejects m1.c1.co=96 (> 64)");
         unlink(bad_yn_path);
     }
 

@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
 #include "q4_audio_pipeline.h"
+#include "q4_asr_tinyasr.h"
 #include "q4_eager_duplex.h"
 
 #include <dirent.h>
@@ -4667,6 +4668,203 @@ static void test_v50_removed_legacy_and_hardening(void) {
     unlink(p_bad);
 }
 
+typedef struct v50_partial_cap_s {
+    uint32_t count;
+    uint32_t last_ms;
+    char     last_text[128];
+} v50_partial_cap_t;
+
+static void v50_partial_cb(const char *partial_utf8, uint32_t audio_ms, void *user) {
+    v50_partial_cap_t *cap = (v50_partial_cap_t *)user;
+    if (!cap) return;
+    cap->count++;
+    cap->last_ms = audio_ms;
+    snprintf(cap->last_text, sizeof(cap->last_text), "%s", partial_utf8 ? partial_utf8 : "");
+}
+
+static void test_v50_multimodal_voice_hotwords_partials_timestamps(void) {
+    printf("[test] 19. v5.0 Cohere2 Hotwords (#1833/#1841/#659), 500ms Partials (#1623), 10ms CTC/DP (#1594/#1654), SmartTurn #12 & Model Kinds...\n");
+
+    char p_asr[256], p_ctc[256];
+    snprintf(p_asr, sizeof(p_asr), "/tmp/q4aud_v50_hw_%ld.q4aud", (long)getpid());
+    snprintf(p_ctc, sizeof(p_ctc), "/tmp/q4aud_v50_ctc_%ld.q4aud", (long)getpid());
+    CHECK(build_mini_cohere2_q4aud(p_asr), "Build mini Cohere2 pack for v5.0 hotwords/partials");
+    CHECK(build_mini_cohere2_q4aud_ex(p_ctc, 4u, true), "Build mini Cohere2+aux_ctc pack for #1654/#1594");
+
+    /* 1. Q4AU v1 header accepts Q4_AUD_MODEL_AV_FACEDET (10) & Q4_AUD_MODEL_TINYASR (11), rejects retired YuNet (8) */
+    {
+        char err[128] = {0};
+        q4_audio_header_t h;
+        memset(&h, 0, sizeof(h));
+        h.magic[0] = Q4_AUD_MAGIC_0; h.magic[1] = Q4_AUD_MAGIC_1;
+        h.magic[2] = Q4_AUD_MAGIC_2; h.magic[3] = Q4_AUD_MAGIC_3;
+        h.version          = Q4_AUD_FORMAT_VERSION;
+        h.n_tensors        = 1u;
+        h.sample_rate      = 16000u;
+        h.n_mel_bins       = 80u;
+        h.n_fft            = 512u;
+        h.hop_length       = 160u;
+        h.tensor_table_off = Q4_AUD_HEADER_BYTES;
+        const size_t fsz   = Q4_AUD_HEADER_BYTES + Q4_AUD_TENSOR_ENTRY_SIZE;
+        h.model_kind = Q4_AUD_MODEL_AV_FACEDET;
+        const int r10 = q4_aud_validate_header(&h, fsz, err, sizeof(err));
+        h.model_kind = Q4_AUD_MODEL_TINYASR;
+        const int r11 = q4_aud_validate_header(&h, fsz, err, sizeof(err));
+        h.model_kind = 8u; /* retired WIDER-FACE YuNet */
+        const int r8  = q4_aud_validate_header(&h, fsz, err, sizeof(err));
+        CHECK(r10 == Q4_AUD_OK && r11 == Q4_AUD_OK && r8 == Q4_AUD_ERR_FORMAT,
+              "v5.0 q4_aud_validate_header accepts FaceDet(10) & TinyASR(11) and rejects retired YuNet(8)");
+    }
+
+    /* 2. Cohere2 Aho-Corasick Hotwords (#1833/#1841/#659): set_hotwords, inline ;hotwords=, and env fallback */
+    {
+        q4_asr_ctx_t *asr = NULL;
+        char err[256] = {0};
+        CHECK(q4_asr_open(p_asr, true, 2, &asr, err, sizeof(err)) == Q4_AUD_OK && asr != NULL,
+              "Open mini Cohere2 for v5.0 hotword/partial tests");
+        if (asr) {
+            const size_t ns = 16000u * 2u; /* 2.0 s synthetic tone */
+            int16_t *pcm16 = (int16_t *)calloc(ns, sizeof(int16_t));
+            if (pcm16) {
+                for (size_t i = 0u; i < ns; i++) {
+                    pcm16[i] = (int16_t)(8192.0f * sinf(2.0f * (float)M_PI * 440.0f * (float)i / 16000.0f));
+                }
+
+                /* 2a. Explicit hotword boost + inline ;hotwords= + <2-char root guard ("a" skipped) */
+                CHECK(q4_asr_set_hotwords(asr, "a,Harmony!", 4.0f) == Q4_AUD_OK,
+                      "q4_asr_set_hotwords accepts valid CSV and skips <2-alnum single-char tokens");
+                CHECK(q4_asr_set_hotwords(asr, "Harmony!", -1.0f) == Q4_AUD_ERR_ARG,
+                      "q4_asr_set_hotwords rejects non-positive boost score fail-closed");
+
+                q4_asr_result_t r_hw;
+                memset(&r_hw, 0, sizeof(r_hw));
+                int rc_hw = q4_asr_transcribe_pcm16(asr, pcm16, ns, 16000u, "en;hotwords=Harmony!;hw_score=6.0", &r_hw);
+                bool ts_10ms_ok = true;
+                for (uint32_t s = 0u; s < r_hw.n_segments; s++) {
+                    if (r_hw.segments[s].end_ms < r_hw.segments[s].start_ms) ts_10ms_ok = false;
+                    if (s > 0u && r_hw.segments[s].start_ms < r_hw.segments[s - 1u].end_ms) ts_10ms_ok = false;
+                    if ((r_hw.segments[s].start_ms % 10u) != 0u || (r_hw.segments[s].end_ms % 10u) != 0u) ts_10ms_ok = false;
+                }
+                CHECK(rc_hw == Q4_AUD_OK && r_hw.text != NULL && ts_10ms_ok,
+                      "v5.0 Cohere2 inline ;hotwords= + 10ms acoustic boundary DP produces monotonic 10ms segments");
+                q4_asr_result_free(&r_hw);
+
+                /* Clear hotwords cleanly */
+                CHECK(q4_asr_set_hotwords(asr, NULL, 0.0f) == Q4_AUD_OK, "q4_asr_set_hotwords(NULL) clears automaton");
+
+                /* 2b. #1623 Opt-in 500 ms streaming partials + non-mutating peek_partial parity */
+                q4_asr_stream_cfg_t scfg_base, scfg_part;
+                q4_asr_stream_cfg_default(&scfg_base);
+                q4_asr_stream_cfg_default(&scfg_part);
+                v50_partial_cap_t pcap;
+                memset(&pcap, 0, sizeof(pcap));
+                scfg_part.partial_interval_ms = 500u;
+                scfg_part.partial_cb          = v50_partial_cb;
+                scfg_part.partial_user        = &pcap;
+
+                q4_asr_stream_t *st_base = NULL, *st_part = NULL;
+                int ro1 = q4_asr_stream_begin(asr, &scfg_base, &st_base);
+                int ro2 = q4_asr_stream_begin(asr, &scfg_part, &st_part);
+                CHECK(ro1 == Q4_AUD_OK && ro2 == Q4_AUD_OK && st_base && st_part,
+                      "Open baseline and 500ms-partial Cohere2 streams");
+                if (st_base && st_part) {
+                    const size_t chunk = 4800u; /* 300 ms chunks */
+                    bool feed_ok = true;
+                    for (size_t off = 0u; off < ns; off += chunk) {
+                        size_t tk = (ns - off < chunk) ? (ns - off) : chunk;
+                        if (q4_asr_stream_feed_pcm16(st_base, pcm16 + off, tk) != Q4_AUD_OK) feed_ok = false;
+                        if (q4_asr_stream_feed_pcm16(st_part, pcm16 + off, tk) != Q4_AUD_OK) feed_ok = false;
+                    }
+                    char peek_buf[128] = {0};
+                    int pk_rc = q4_asr_stream_peek_partial(st_part, peek_buf, sizeof(peek_buf));
+                    q4_asr_result_t r_base, r_part;
+                    memset(&r_base, 0, sizeof(r_base));
+                    memset(&r_part, 0, sizeof(r_part));
+                    int rf1 = q4_asr_stream_finish(st_base, &r_base, NULL);
+                    int rf2 = q4_asr_stream_finish(st_part, &r_part, NULL);
+                    const bool exact_parity = (rf1 == Q4_AUD_OK && rf2 == Q4_AUD_OK &&
+                                               r_base.text && r_part.text &&
+                                               strcmp(r_base.text, r_part.text) == 0);
+                    CHECK(feed_ok && pk_rc == Q4_AUD_OK && pcap.count >= 2u && exact_parity,
+                          "#1623 500ms streaming partials fire >=2x on 2s clip and leave final transcript byte-identical");
+                    q4_asr_result_free(&r_base);
+                    q4_asr_result_free(&r_part);
+                    q4_asr_stream_destroy(st_base);
+                    q4_asr_stream_destroy(st_part);
+                }
+                free(pcm16);
+            }
+            q4_asr_close(asr);
+        }
+    }
+
+    /* 3. #1654 Compacted-column threaded CTC Forced Viterbi + #1594 10ms boundary refinement */
+    {
+        q4_asr_ctx_t *asr_ctc = NULL;
+        char err[256] = {0};
+        CHECK(q4_asr_open(p_ctc, true, 4, &asr_ctc, err, sizeof(err)) == Q4_AUD_OK && asr_ctc != NULL,
+              "Open mini Cohere2+aux_ctc for #1654/#1594 alignment test");
+        if (asr_ctc) {
+            const size_t ns = 16000u * 2u;
+            int16_t *pcm16 = (int16_t *)calloc(ns, sizeof(int16_t));
+            if (pcm16) {
+                for (size_t i = 0u; i < ns; i++) {
+                    pcm16[i] = (int16_t)(8192.0f * sinf(2.0f * (float)M_PI * 330.0f * (float)i / 16000.0f));
+                }
+                q4_asr_result_t r_ctc;
+                memset(&r_ctc, 0, sizeof(r_ctc));
+                int rc = q4_asr_transcribe_pcm16(asr_ctc, pcm16, ns, 16000u, "ar;timestamps=1", &r_ctc);
+                bool mono_10ms = true;
+                for (uint32_t s = 0u; s < r_ctc.n_segments; s++) {
+                    if (r_ctc.segments[s].end_ms < r_ctc.segments[s].start_ms) mono_10ms = false;
+                    if (s > 0u && r_ctc.segments[s].start_ms < r_ctc.segments[s - 1u].end_ms) mono_10ms = false;
+                    if ((r_ctc.segments[s].start_ms % 10u) != 0u || (r_ctc.segments[s].end_ms % 10u) != 0u) mono_10ms = false;
+                }
+                CHECK(rc == Q4_AUD_OK && mono_10ms,
+                      "#1654/#1594 compacted-column threaded CTC Viterbi + 10ms DP produces monotonic 10ms timestamps");
+                q4_asr_result_free(&r_ctc);
+                free(pcm16);
+            }
+            q4_asr_close(asr_ctc);
+        }
+    }
+
+    /* 4. Smart Turn #12 trailing silence trimmer (>3s silence trimmed to <=500ms tail) */
+    {
+        const size_t n_total = 16000u * 6u; /* 1.5 s speech + 4.5 s silence */
+        float *buf = (float *)calloc(n_total, sizeof(float));
+        if (buf) {
+            for (size_t i = 0u; i < 24000u; i++) buf[i] = 0.25f * sinf(0.1f * (float)i);
+            const size_t trimmed = q4_smart_turn_trim_trailing_silence_f32(buf, n_total, 500u, 0.008f);
+            CHECK(trimmed >= 31680u && trimmed <= 32320u,
+                  "Smart Turn #12 trims 4.5s trailing silence after 1.5s speech to ~2.0s (500ms tail)");
+            memset(buf, 0, n_total * sizeof(float));
+            const size_t pure_sil = q4_smart_turn_trim_trailing_silence_f32(buf, n_total, 500u, 0.008f);
+            CHECK(pure_sil == 8000u, "Smart Turn #12 trims pure silence clip cleanly to 500ms (8000 samples)");
+            free(buf);
+        }
+    }
+
+    /* 5. TinyASR (model_kind=11) fail-closed NULL/invalid-argument & non-existent path guards */
+    {
+        q4_asr_tinyasr_ctx_t *tctx = NULL;
+        q4_asr_result_t tres;
+        memset(&tres, 0, sizeof(tres));
+        char terr[128] = {0};
+        const int r_open_null = q4_asr_tinyasr_open(NULL, true, 2, &tctx, terr, sizeof(terr));
+        const int r_open_miss = q4_asr_tinyasr_open("/tmp/nonexistent_tinyasr_v50.q4aud", true, 2, &tctx, terr, sizeof(terr));
+        const int r_hw_null   = q4_asr_tinyasr_set_hotwords(NULL, "Harmony", 2.0f);
+        const int r_tr_null   = q4_asr_tinyasr_transcribe_pcm16(NULL, NULL, 160u, 16000u, "ar", &tres);
+        q4_asr_tinyasr_close(NULL);
+        CHECK(r_open_null == Q4_AUD_ERR_ARG && r_open_miss != Q4_AUD_OK && tctx == NULL &&
+              r_hw_null == Q4_AUD_ERR_ARG && r_tr_null == Q4_AUD_ERR_ARG,
+              "v5.0 TinyASR (kind=11) public API fails closed on NULL/missing args without crash");
+    }
+
+    unlink(p_asr);
+    unlink(p_ctc);
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -4686,6 +4884,7 @@ int main(void) {
     test_v42_issue_301_audio_regressions();
     test_v421_wave_v1_fft_packed_rope_and_spec();
     test_v422_e6_audio_hardening();
+    test_v50_multimodal_voice_hotwords_partials_timestamps();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

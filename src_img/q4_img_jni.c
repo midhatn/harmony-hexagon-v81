@@ -12,6 +12,7 @@
 
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
+#include "q4_img_upscaler.h"
 
 #include <jni.h>
 #include <pthread.h>
@@ -317,31 +318,39 @@ static jint jni_image_generate_impl(JNIEnv  *env,
     q4_img_gen_req_apply_env_overrides(&req);
 
     /* Defensively snapshot env-backed path pointers locally before releasing into C engine */
-    char *canvas_dup = NULL;
-    char *mask_dup   = NULL;
+    char *canvas_dup  = NULL;
+    char *mask_dup    = NULL;
+    char *taef2_dup   = NULL;
+    char *upscale_dup = NULL;
+    bool dup_oom = false;
     if (req.canvas_image_path && req.canvas_image_path[0]) {
         canvas_dup = strdup(req.canvas_image_path);
-        if (!canvas_dup) {
-            free(prompt); free(ref_path); free(out_path);
-            pthread_mutex_lock(&g_img_mu);
-            g_img_generating = false;
-            pthread_cond_broadcast(&g_img_cv);
-            pthread_mutex_unlock(&g_img_mu);
-            return (jint)Q4_IMG_ERR_OOM;
-        }
-        req.canvas_image_path = canvas_dup;
+        if (!canvas_dup) dup_oom = true;
+        else req.canvas_image_path = canvas_dup;
     }
-    if (req.mask_image_path && req.mask_image_path[0]) {
+    if (!dup_oom && req.mask_image_path && req.mask_image_path[0]) {
         mask_dup = strdup(req.mask_image_path);
-        if (!mask_dup) {
-            free(canvas_dup); free(prompt); free(ref_path); free(out_path);
-            pthread_mutex_lock(&g_img_mu);
-            g_img_generating = false;
-            pthread_cond_broadcast(&g_img_cv);
-            pthread_mutex_unlock(&g_img_mu);
-            return (jint)Q4_IMG_ERR_OOM;
-        }
-        req.mask_image_path = mask_dup;
+        if (!mask_dup) dup_oom = true;
+        else req.mask_image_path = mask_dup;
+    }
+    if (!dup_oom && req.taef2_path && req.taef2_path[0]) {
+        taef2_dup = strdup(req.taef2_path);
+        if (!taef2_dup) dup_oom = true;
+        else req.taef2_path = taef2_dup;
+    }
+    if (!dup_oom && req.upscale_path && req.upscale_path[0]) {
+        upscale_dup = strdup(req.upscale_path);
+        if (!upscale_dup) dup_oom = true;
+        else req.upscale_path = upscale_dup;
+    }
+    if (dup_oom) {
+        free(canvas_dup); free(mask_dup); free(taef2_dup); free(upscale_dup);
+        free(prompt); free(ref_path); free(out_path);
+        pthread_mutex_lock(&g_img_mu);
+        g_img_generating = false;
+        pthread_cond_broadcast(&g_img_cv);
+        pthread_mutex_unlock(&g_img_mu);
+        return (jint)Q4_IMG_ERR_OOM;
     }
 
     q4_img_gen_stats_t stats;
@@ -349,6 +358,8 @@ static jint jni_image_generate_impl(JNIEnv  *env,
 
     free(canvas_dup);
     free(mask_dup);
+    free(taef2_dup);
+    free(upscale_dup);
     free(prompt);
     free(ref_path);
     free(out_path);
@@ -408,6 +419,45 @@ Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerateLayered(
     (void)clazz;
     return jni_image_generate_impl(env, jPrompt, jRefImagePath, width, height, steps, seed,
                                    layerCount, outputRgba, jOutPngPath, jCallback);
+}
+
+/* Additive v5.0 optional JNI entry for standalone 4x super-resolution upscaling
+ * (Qualcomm AI Hub QuickSRNetLarge 4x, BSD-3-Clause Q4IM, scratch DIV2K). */
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageUpscale(
+    JNIEnv *env,
+    jclass  clazz,
+    jstring jModelPath,
+    jstring jInPngPath,
+    jstring jOutPngPath,
+    jint    scaleFactor) {
+    (void)clazz;
+    if (scaleFactor < 0 || scaleFactor > 8) {
+        return (jint)Q4_IMG_ERR_ARG;
+    }
+    char *model_path = dup_jstr_opt(env, jModelPath);
+    char *in_path    = dup_jstr_opt(env, jInPngPath);
+    char *out_path   = dup_jstr_opt(env, jOutPngPath);
+    if (!model_path || !in_path || !out_path) {
+        free(model_path);
+        free(in_path);
+        free(out_path);
+        IMG_LOGE("nativeImageUpscale: missing modelPath/inPngPath/outPngPath");
+        return (jint)Q4_IMG_ERR_ARG;
+    }
+    char err[256] = {0};
+    int rc = q4_img_upscale_png_file(model_path, in_path, out_path,
+                                     (uint32_t)scaleFactor, err, sizeof(err));
+    if (rc != Q4_IMG_OK) {
+        IMG_LOGE("nativeImageUpscale failed (rc=%d): %s", rc, err);
+    } else {
+        IMG_LOGI("nativeImageUpscale OK (scale=%d): %s -> %s",
+                 (int)scaleFactor, in_path, out_path);
+    }
+    free(model_path);
+    free(in_path);
+    free(out_path);
+    return (jint)rc;
 }
 
 JNIEXPORT void JNICALL

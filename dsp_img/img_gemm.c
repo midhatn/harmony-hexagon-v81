@@ -4443,6 +4443,12 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
     const float epi_mul  = (prescale16 ? 16.0f : 1.0f) * extra_epilogue_mul;
     const float *bias_p  = (p->w.bias_va64 != 0ULL) ? (const float *)(uintptr_t)p->w.bias_va64 : NULL;
 #ifdef __hexagon__
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+    /* Hard-ban SM8750/v79 HVX FP8 (hexagon-sdk#1 all-zeros HW bug): fail closed on v79! */
+    if (p->w.qtype == Q4_IMG_QT_FP8_E4M3 && !use_ref) {
+        return Q4_ERR_INVALID_ARG;
+    }
+#endif
     const int is_q8_row  = (p->w.qtype == Q4_QT_HVX_Q8_G64 &&
                             p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
                             p->w.scale_group == 0u) ? 1 : 0;
@@ -4470,13 +4476,19 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
     int l1_fwht64     = 0;
     int w8a8_eligible = 0;
 #ifdef __hexagon__
+    const int allow_hvx_fp8 =
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+        0;
+#else
+        1;
+#endif
     if (!use_ref && !has_svd && N >= 64u && (N & 63u) == 0u && q4_img_session_hmx_available(sess)) {
         const int no_fp32_req = ((p->w.flags & Q4_IMG_TFLAG_FP32_ACCUM_REQ) == 0u) ? 1 : 0;
         if (no_fp32_req) {
             if (is_q8_row && (K & 127u) == 0u) {
                 w8a8_eligible = 1;
             } else if (M >= 32u &&
-                       ((p->w.qtype == Q4_IMG_QT_FP8_E4M3 &&
+                       ((allow_hvx_fp8 && p->w.qtype == Q4_IMG_QT_FP8_E4M3 &&
                          p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
                          p->w.scale_group == 0u && (K & 127u) == 0u) ||
                         ((p->w.qtype == Q4_QT_HVX_Q8_G64 || p->w.qtype == Q4_QT_HVX_W4_G64) &&
@@ -4489,7 +4501,7 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
                 l1_prescale16 = 1;
             } else if (!use_fwht && p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
                        ((p->w.qtype == Q4_QT_BF16 && (K & 31u) == 0u) ||
-                        (p->w.qtype == Q4_IMG_QT_FP8_E4M3 && (K & 63u) == 0u))) {
+                        (allow_hvx_fp8 && p->w.qtype == Q4_IMG_QT_FP8_E4M3 && (K & 63u) == 0u))) {
                 l1_prescale16 = 1;
             }
         }
@@ -4597,7 +4609,7 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
         /* When X was NOT pre-divided by 16 (l1_prescale16 == 1), W8A8 operates on unscaled X! */
         const float w8a8_epi = need_ddr_prescale ? epi_mul : extra_epilogue_mul;
 
-        if ((is_q8_row || (p->w.qtype == Q4_IMG_QT_FP8_E4M3 &&
+        if ((is_q8_row || (allow_hvx_fp8 && p->w.qtype == Q4_IMG_QT_FP8_E4M3 &&
                            p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
                            p->w.scale_group == 0u && M >= 32u)) &&
             (K & 127u) == 0u && allow_w8a8) {
@@ -4664,7 +4676,7 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
             }
         } else if (p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
                    ((p->w.qtype == Q4_QT_BF16 && (K & 31u) == 0u) ||
-                    (p->w.qtype == Q4_IMG_QT_FP8_E4M3 && (K & 63u) == 0u))) {
+                    (allow_hvx_fp8 && p->w.qtype == Q4_IMG_QT_FP8_E4M3 && (K & 63u) == 0u))) {
             rc = img_gemm_bf16_hmx(sess, &p->w, X, Y, y_split, y_split_stride,
                                    M, y_stride, accum, epi_mul, l1_prescale16,
                                    swiglu_inplace, do_gelu, bias_p, override_scales_va64);

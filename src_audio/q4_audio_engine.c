@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
 #include "q4_audio_pipeline.h"
+#include "q4_asr_tinyasr.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -34,13 +35,14 @@
 #endif
 
 /* =========================================================================
- * 1. ASR Context Wrapper (Cohere Transcribe 2.0 / 2.0 Nano ONLY)
+ * 1. ASR Context Wrapper (Cohere Transcribe 2.0 / 2.0 Nano & TinyASR Arabic)
  * ========================================================================= */
 
 struct q4_asr_ctx_s {
     uint32_t              model_kind;
     q4_audio_file_t      *file;
     q4_asr_cohere2_ctx_t *cohere2;
+    q4_asr_tinyasr_ctx_t *tinyasr;
     uint32_t              sample_rate;
     int                   n_threads;
 };
@@ -53,10 +55,12 @@ int q4_asr_open(const char *q4aud_path, bool verify_sha256, int n_threads,
     q4_audio_file_t *f = NULL;
     int rc = q4_aud_file_open(q4aud_path, verify_sha256, &f, err_buf, err_cap);
     if (rc != Q4_AUD_OK) return rc;
-    if (f->hdr.model_kind != (uint32_t)Q4_AUD_MODEL_COHERE_ASR2) {
+    if (f->hdr.model_kind != (uint32_t)Q4_AUD_MODEL_COHERE_ASR2 &&
+        f->hdr.model_kind != (uint32_t)Q4_AUD_MODEL_TINYASR) {
         q4_aud_file_close(f);
         if (err_buf && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "q4_asr_open: expected Cohere Transcribe 2.0 ASR (model_kind=3)");
+            snprintf(err_buf, err_cap,
+                     "q4_asr_open: expected Cohere Transcribe 2.0 (model_kind=3) or TinyASR (model_kind=11)");
         }
         return Q4_AUD_ERR_FORMAT;
     }
@@ -67,10 +71,23 @@ int q4_asr_open(const char *q4aud_path, bool verify_sha256, int n_threads,
         return Q4_AUD_ERR_OOM;
     }
     ctx->model_kind  = f->hdr.model_kind;
-    ctx->file        = f;
     ctx->sample_rate = f->hdr.sample_rate ? f->hdr.sample_rate : 16000u;
     ctx->n_threads   = (n_threads > 0) ? n_threads : 4;
 
+    if (ctx->model_kind == (uint32_t)Q4_AUD_MODEL_TINYASR) {
+        /* Header & payload SHA-256 already verified by q4_aud_file_open above. */
+        q4_aud_file_close(f);
+        f = NULL;
+        rc = q4_asr_tinyasr_open(q4aud_path, false, ctx->n_threads, &ctx->tinyasr, err_buf, err_cap);
+        if (rc != Q4_AUD_OK) {
+            free(ctx);
+            return rc;
+        }
+        *out_ctx = ctx;
+        return Q4_AUD_OK;
+    }
+
+    ctx->file = f;
     rc = q4_asr_cohere2_open_from_file(f, ctx->n_threads, &ctx->cohere2, err_buf, err_cap);
     if (rc != Q4_AUD_OK) {
         ctx->file = NULL;
@@ -88,6 +105,10 @@ void q4_asr_close(q4_asr_ctx_t *ctx) {
         q4_asr_cohere2_close(ctx->cohere2);
         ctx->cohere2 = NULL;
         ctx->file    = NULL; /* closed by cohere2_close */
+    } else if (ctx->tinyasr) {
+        q4_asr_tinyasr_close(ctx->tinyasr);
+        ctx->tinyasr = NULL;
+        ctx->file    = NULL;
     } else if (ctx->file) {
         q4_aud_file_close(ctx->file);
         ctx->file = NULL;
@@ -96,13 +117,24 @@ void q4_asr_close(q4_asr_ctx_t *ctx) {
 }
 
 const char *q4_asr_model_name(const q4_asr_ctx_t *ctx) {
-    if (!ctx || !ctx->cohere2) return "Cohere-Transcribe-2.0-Nano";
-    return q4_asr_cohere2_model_name(ctx->cohere2);
+    if (!ctx) return "Cohere-Transcribe-2.0-Nano";
+    if (ctx->tinyasr) return "TelegramMessenger-TinyASR-Arabic";
+    if (ctx->cohere2) return q4_asr_cohere2_model_name(ctx->cohere2);
+    return "Cohere-Transcribe-2.0-Nano";
 }
 
 bool q4_asr_get_cohere2_geom(const q4_asr_ctx_t *ctx, q4_asr_cohere2_geom_t *out_geom) {
     if (!ctx || !ctx->cohere2 || !out_geom) return false;
     return q4_asr_cohere2_get_geom(ctx->cohere2, out_geom);
+}
+
+int q4_asr_set_hotwords(q4_asr_ctx_t *ctx,
+                        const char *hotwords_csv_opt,
+                        float boost_score) {
+    if (!ctx) return Q4_AUD_ERR_ARG;
+    if (ctx->tinyasr) return q4_asr_tinyasr_set_hotwords(ctx->tinyasr, hotwords_csv_opt, boost_score);
+    if (ctx->cohere2) return q4_asr_cohere2_set_hotwords(ctx->cohere2, hotwords_csv_opt, boost_score);
+    return Q4_AUD_ERR_ARG;
 }
 
 void q4_asr_result_free(q4_asr_result_t *res) {
@@ -328,7 +360,7 @@ static int asr_transcribe_f32_core(q4_asr_ctx_t *ctx,
                                    const char *lang_hint_opt,
                                    uint64_t t0,
                                    q4_asr_result_t *out_res) {
-    if (!ctx || !ctx->cohere2) {
+    if (!ctx || (!ctx->cohere2 && !ctx->tinyasr)) {
         free(pcm_in_owned);
         return Q4_AUD_ERR_ARG;
     }
@@ -347,7 +379,10 @@ static int asr_transcribe_f32_core(q4_asr_ctx_t *ctx,
         pcm16k = rs;
         n16k   = rn;
     }
-    int rc = q4_asr_cohere2_transcribe_f32(ctx->cohere2, pcm16k, n16k, lang_hint_opt, t0, out_res);
+    int rc = ctx->tinyasr
+           ? q4_asr_tinyasr_transcribe_f32(ctx->tinyasr, pcm16k, n16k, ctx->sample_rate,
+                                           lang_hint_opt, out_res)
+           : q4_asr_cohere2_transcribe_f32(ctx->cohere2, pcm16k, n16k, lang_hint_opt, t0, out_res);
     free(pcm16k);
     return rc;
 }
@@ -393,12 +428,13 @@ struct q4_asr_stream_s {
     q4_asr_ctx_t            *ctx;
     q4_asr_cohere2_stream_t *coh2_stream;
     q4_asr_stream_cfg_t      cfg;
-    char                     lang_hint_buf[64];
+    char                     lang_hint_buf[512];
     bool                     has_lang_hint;
     int16_t                 *pcm16_buf;
     size_t                   pcm16_len;
     size_t                   pcm16_cap;
     size_t                   samples_fed;
+    size_t                   last_partial_samples;
     bool                     finished;
 };
 
@@ -433,7 +469,10 @@ int q4_asr_stream_begin(q4_asr_ctx_t *ctx,
         if (cfg_opt->chunk_ms > 0u)     cfg.chunk_ms     = cfg_opt->chunk_ms;
         if (cfg_opt->left_ctx_ms > 0u)  cfg.left_ctx_ms  = cfg_opt->left_ctx_ms;
         if (cfg_opt->right_ctx_ms > 0u) cfg.right_ctx_ms = cfg_opt->right_ctx_ms;
-        cfg.lang_hint_opt = cfg_opt->lang_hint_opt;
+        cfg.lang_hint_opt       = cfg_opt->lang_hint_opt;
+        cfg.partial_interval_ms = cfg_opt->partial_interval_ms;
+        cfg.partial_cb          = cfg_opt->partial_cb;
+        cfg.partial_user        = cfg_opt->partial_user;
     }
 
     q4_asr_stream_t *st = (q4_asr_stream_t *)calloc(1u, sizeof(*st));
@@ -509,6 +548,49 @@ int q4_asr_stream_feed_pcm16(q4_asr_stream_t *st,
     memcpy(st->pcm16_buf + st->pcm16_len, pcm16, n_samples * sizeof(int16_t));
     st->pcm16_len += n_samples;
     st->samples_fed += (uint64_t)n_samples;
+
+    if (st->ctx && st->ctx->tinyasr && st->cfg.partial_cb && st->cfg.partial_interval_ms > 0u) {
+        const size_t step_samp = (size_t)(((uint64_t)st->cfg.partial_interval_ms *
+                                           (uint64_t)st->cfg.sample_rate) / 1000ULL);
+        if (step_samp > 0u && st->pcm16_len >= st->last_partial_samples + step_samp) {
+            st->last_partial_samples = st->pcm16_len;
+            q4_asr_result_t pres;
+            memset(&pres, 0, sizeof(pres));
+            if (q4_asr_tinyasr_transcribe_pcm16(st->ctx->tinyasr, st->pcm16_buf, st->pcm16_len,
+                                                st->cfg.sample_rate,
+                                                st->has_lang_hint ? st->lang_hint_buf : NULL,
+                                                &pres) == Q4_AUD_OK) {
+                const uint32_t audio_ms = (uint32_t)(((uint64_t)st->pcm16_len * 1000ULL) /
+                                                     (uint64_t)st->cfg.sample_rate);
+                st->cfg.partial_cb(pres.text ? pres.text : "", audio_ms, st->cfg.partial_user);
+                q4_asr_result_free(&pres);
+            }
+        }
+    }
+    return Q4_AUD_OK;
+}
+
+int q4_asr_stream_peek_partial(q4_asr_stream_t *st,
+                               char *out_buf,
+                               size_t out_cap) {
+    if (out_buf && out_cap > 0u) out_buf[0] = '\0';
+    if (!st || !out_buf || out_cap == 0u || st->finished) return Q4_AUD_ERR_ARG;
+    if (st->coh2_stream) {
+        return q4_asr_cohere2_stream_peek_partial(st->coh2_stream, out_buf, out_cap);
+    }
+    if (st->ctx && st->ctx->tinyasr && st->pcm16_len > 0u) {
+        q4_asr_result_t pres;
+        memset(&pres, 0, sizeof(pres));
+        int rc = q4_asr_tinyasr_transcribe_pcm16(st->ctx->tinyasr, st->pcm16_buf, st->pcm16_len,
+                                                 st->cfg.sample_rate,
+                                                 st->has_lang_hint ? st->lang_hint_buf : NULL,
+                                                 &pres);
+        if (rc == Q4_AUD_OK) {
+            snprintf(out_buf, out_cap, "%s", pres.text ? pres.text : "");
+            q4_asr_result_free(&pres);
+        }
+        return rc;
+    }
     return Q4_AUD_OK;
 }
 

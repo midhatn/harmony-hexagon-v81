@@ -7,6 +7,8 @@
 #include "q4_img_runtime.h"
 #include "q4_img_flux2k_v8.h"
 #include "q4_img_tokcache.h"
+#include "q4_img_taef2.h"
+#include "q4_img_upscaler.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -5849,6 +5851,79 @@ static void test_v422_e5_math_and_stream_hardening(void) {
     }
 }
 
+/* =========================================================================
+ * 21. v5.0 Multimodal Image Guards (SM8750/v79 FP8 Hard Ban + BSD-3-Clause Guard)
+ * ========================================================================= */
+static void test_v50_multimodal_image_guards(void) {
+    printf("[test] 21. v5.0 SM8750/v79 HVX FP8 hard ban (hexagon-sdk#1) & BSD-3-Clause Q4IM guard...\n");
+
+    /* 21a. hexagon-sdk#1: SM8750/v79 HVX FP8 MUST be hard-banned; v81/v85 allowed */
+    CHECK(!q4_img_dsp_arch_allows_fp8_hvx(0x79u) &&
+          !q4_img_dsp_arch_allows_fp8_hvx(79u) &&
+          !q4_img_dsp_arch_allows_fp8_hvx(0x00u) &&
+          q4_img_dsp_arch_allows_fp8_hvx(0x81u) &&
+          q4_img_dsp_arch_allows_fp8_hvx(81u) &&
+          q4_img_dsp_arch_allows_fp8_hvx(0x85u),
+          "[v50-21a] hexagon-sdk#1 hard-bans HVX FP8 on SM8750/v79 and unknown arch, allows v81/v85");
+
+    /* 21b. Commercial license guard accepts Apache-2.0, MIT, BSD-3-Clause; blocks GPL/NC */
+    {
+        q4_img_header_t h;
+        memset(&h, 0, sizeof(h));
+        h.arch_id = Q4_IMG_ARCH_SR_QUICKSRNET_L;
+        h.flags   = Q4_IMG_FLAG_COMMERCIAL_OK;
+        snprintf(h.license_spdx, sizeof(h.license_spdx), "%s", "BSD-3-Clause");
+        const bool bsd_ok = q4_img_license_is_commercial(&h);
+        h.arch_id = Q4_IMG_ARCH_VAE_TAEF2;
+        snprintf(h.license_spdx, sizeof(h.license_spdx), "%s", "MIT");
+        const bool mit_ok = q4_img_license_is_commercial(&h);
+        snprintf(h.license_spdx, sizeof(h.license_spdx), "%s", "GPL-3.0");
+        const bool gpl_ok = q4_img_license_is_commercial(&h);
+        CHECK(bsd_ok && mit_ok && !gpl_ok,
+              "[v50-21b] Q4IM commercial license guard accepts BSD-3-Clause & MIT and rejects GPL-3.0");
+    }
+
+    /* 21c. TAEF2 & Upscaler fail-closed NULL/invalid-argument guards */
+    {
+        char err[128] = {0};
+        uint8_t *rgb_out = NULL;
+        uint32_t ow = 0u, oh = 0u;
+        const bool v_taef2_null = q4_img_taef2_file_valid(NULL);
+        const bool v_sr_null    = q4_img_upscaler_file_valid(NULL);
+        const int rc_taef2 = q4_img_taef2_decode_flux2_latent_rgb_u8(
+            NULL, NULL, NULL, 4u, 4u, true, 256u, &rgb_out, &ow, &oh);
+        const int rc_sr_png = q4_img_upscale_png_file(NULL, NULL, NULL, 4u, err, sizeof(err));
+        const int rc_sr_buf = q4_img_upscale_rgb_u8(NULL, NULL, 0u, 0u, 4u, 0u, 0u, NULL);
+        CHECK(!v_taef2_null && !v_sr_null &&
+              rc_taef2 == Q4_IMG_ERR_ARG && rgb_out == NULL &&
+              rc_sr_png == Q4_IMG_ERR_ARG && rc_sr_buf == Q4_IMG_ERR_ARG,
+              "[v50-21c] TAEF2 & upscaler fail closed on NULL/invalid inputs");
+    }
+
+    /* 21d. HARMONY_IMG_TAEF2_PATH & HARMONY_IMG_UPSCALE_PATH env override wiring */
+    {
+        const char *prev_t = getenv("HARMONY_IMG_TAEF2_PATH");
+        const char *prev_u = getenv("HARMONY_IMG_UPSCALE_PATH");
+        char *save_t = prev_t ? strdup(prev_t) : NULL;
+        char *save_u = prev_u ? strdup(prev_u) : NULL;
+        setenv("HARMONY_IMG_TAEF2_PATH", "/tmp/taef2_test.q4img", 1);
+        setenv("HARMONY_IMG_UPSCALE_PATH", "/tmp/upscale_test.q4img", 1);
+        q4_img_gen_req_t req;
+        memset(&req, 0, sizeof(req));
+        q4_img_gen_req_apply_env_overrides(&req);
+        const bool env_ok = (req.taef2_path != NULL &&
+                             strcmp(req.taef2_path, "/tmp/taef2_test.q4img") == 0 &&
+                             req.upscale_path != NULL &&
+                             strcmp(req.upscale_path, "/tmp/upscale_test.q4img") == 0);
+        if (save_t) { setenv("HARMONY_IMG_TAEF2_PATH", save_t, 1); free(save_t); }
+        else        { unsetenv("HARMONY_IMG_TAEF2_PATH"); }
+        if (save_u) { setenv("HARMONY_IMG_UPSCALE_PATH", save_u, 1); free(save_u); }
+        else        { unsetenv("HARMONY_IMG_UPSCALE_PATH"); }
+        CHECK(env_ok,
+              "[v50-21d] HARMONY_IMG_TAEF2_PATH & HARMONY_IMG_UPSCALE_PATH env overrides wired cleanly");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -5871,6 +5946,7 @@ int main(void) {
     test_v42_issue_302_regressions();
     test_v421_d1b_host_dma_and_ocl_vae();
     test_v422_e5_math_and_stream_hardening();
+    test_v50_multimodal_image_guards();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

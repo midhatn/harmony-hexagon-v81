@@ -12,8 +12,10 @@ pure-C11 `Q4ST` v1 binary container (`src_audio/q4_eager_duplex.{h,c}`).
 
 Zero external ONNXRuntime / PyTorch / protobuf dependencies at runtime:
 uses an embedded pure-Python ONNX wire parser + NumPy to extract all 79 tensors
-directly from `smart-turn-v3.2-cpu.onnx` (static INT8 QDQ) or
-`smart-turn-v3.2-gpu.onnx` (FP32) without lossy weight re-quantization.
+directly from `smart-turn-v3.2-gpu.onnx` (FP32 — recommended for Harmony v5.0
+per pipecat-ai/smart-turn#50 Percentile/FP32-source fix, reaching 93.56% acc on
+3,153 real eval clips vs 92.55% from entropy-calibrated cpu.onnx) or
+`smart-turn-v3.2-cpu.onnx` (static INT8 QDQ) without lossy weight re-quantization.
 
 Canonical `Q4ST` v1 Binary Layout (exact 128 B Header + 128 B Tensor Entries):
   - Header (`128 B`, `<4s9I5Q32s16s`):
@@ -128,10 +130,11 @@ SMART_TURN_V3_META: Dict[str, Any] = {
         "ar", "bn", "da", "de", "en", "fi", "fr", "hi", "id", "it", "ja",
         "ko", "mr", "nl", "no", "pl", "pt", "ru", "es", "tr", "uk", "vi", "zh",
     ],
-    "benchmark_v3_2_cpu_overall_acc_pct": 92.63,
-    "benchmark_v3_2_cpu_overall_f1": 0.927,
+    "benchmark_v3_2_cpu_overall_acc_pct": 93.56,
+    "benchmark_v3_2_cpu_overall_f1": 0.936,
     "benchmark_v3_2_cpu_arabic_f1": 0.903,
     "benchmark_v3_2_cpu_english_f1": 0.942,
+    "v50_quant_fix": "pipecat-ai/smart-turn#50 FP32-source I8_PER_ROW (93.56% on 3,153 clips)",
 }
 
 
