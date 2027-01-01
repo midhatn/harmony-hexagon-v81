@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * q4_av_visual_asd.h — Pure-C11 YuNet 5-Landmark Face Detector,
+ * q4_av_visual_asd.h — Pure-C11 metrika-labs/FaceDetector-small (Apache-2.0),
  *                      L1>28 Shot-Cut Guard & Cluster-Anchored Micro-Burst LR-ASD
  *
  * 100% pure C11 + Base ARMv8.0-A NEON (runtime I8MM/SDOT via q4_aud_gemm).
- * Zero ONNX Runtime, zero OpenCV, zero hardcodes.
+ * Zero ONNX Runtime, zero OpenCV, zero WIDER FACE, zero hardcodes.
  */
 
 #ifndef Q4_AV_VISUAL_ASD_H
@@ -22,6 +22,7 @@ extern "C" {
 #endif
 
 typedef struct q4_av_yunet_ctx_s q4_av_yunet_ctx_t;
+typedef q4_av_yunet_ctx_t        q4_av_facedet_ctx_t;
 typedef struct q4_av_lrasd_ctx_s q4_av_lrasd_ctx_t;
 
 typedef struct q4_av_face_det_s {
@@ -57,7 +58,7 @@ typedef struct q4_av_burst_result_s {
     int32_t            x_pct;            /* -1 if abstained */
 } q4_av_burst_result_t;
 
-/* ---- YuNet Face Detector (MIT, Q4AU v1 kind=8) ---- */
+/* ---- metrika-labs/FaceDetector-small (Apache-2.0, Open Images, Q4AU v1 kind=10) ---- */
 int  q4_av_yunet_open(const char *q4aud_path,
                       bool verify_sha256,
                       int n_threads,
@@ -68,7 +69,7 @@ void q4_av_yunet_close(q4_av_yunet_ctx_t *ctx);
 
 /* Detect faces on an interleaved 8-bit BGR or RGB image [height, width, 3].
  * Automatically resizes to the model's default resolution (320x180) and scales
- * returned bounding boxes & 5 landmarks back to [width, height] coordinates. */
+ * returned bounding boxes back to [width, height] coordinates. */
 int  q4_av_yunet_detect(const q4_av_yunet_ctx_t *ctx,
                         const uint8_t *img_hwc3,
                         uint32_t width,
@@ -79,6 +80,11 @@ int  q4_av_yunet_detect(const q4_av_yunet_ctx_t *ctx,
                         q4_av_face_det_t *out_dets,
                         uint32_t max_dets,
                         uint32_t *out_n_dets);
+
+/* Canonical v5.0 aliases for metrika-labs/FaceDetector-small (model_kind=10) */
+#define q4_av_facedet_open   q4_av_yunet_open
+#define q4_av_facedet_close  q4_av_yunet_close
+#define q4_av_facedet_detect q4_av_yunet_detect
 
 /* ---- LR-ASD Active Speaker Scorer (MIT, Q4AU v1 kind=9) ---- */
 int  q4_av_lrasd_open(const char *q4aud_path,

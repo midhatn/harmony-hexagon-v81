@@ -863,6 +863,8 @@ typedef struct q4_img_dsp_caps {
 
 bool              q4_img_fastrpc_dl_available(void);
 const char       *q4_img_dsp_arch_backend_name(uint32_t arch_rev);
+/* Hard ban SM8750/v79 HVX FP8 (hexagon-sdk#1 all-zeros HW bug): requires arch >= v81 (0x81). */
+bool              q4_img_dsp_arch_allows_fp8_hvx(uint32_t arch_rev);
 q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t *out_caps);
 void              q4_img_fastrpc_close(q4_img_fastrpc_t *rpc);
 void              q4_img_fastrpc_get_caps(const q4_img_fastrpc_t *rpc, q4_img_dsp_caps_t *out_caps);
@@ -1203,6 +1205,9 @@ typedef struct q4_img_gen_req {
     bool                    tiled_vae_blend_per_batch; /* --vae-tiled-bpb: streaming row-strip tiled VAE decode */
     uint32_t                vae_tile_px;               /* --vae-tile-px <N>: 0 => auto (512 @ >=768px) */
     bool                    disable_snapback_lock;     /* HARMONY_IMG_SNAPBACK_LOCK=0: disable zero-mask pixel lock (default false = ON) */
+    /* Additive v5.0 TAEF2 live step preview & 4x Upscaler paths (all optional, NULL = off) */
+    const char             *taef2_path;                /* HARMONY_IMG_TAEF2_PATH: madebyollin/taef2 Q4IM decoder */
+    const char             *upscale_path;              /* HARMONY_IMG_UPSCALE_PATH: post-gen 4x Q4IM upscaler */
 } q4_img_gen_req_t;
 
 typedef struct q4_img_gen_stats {

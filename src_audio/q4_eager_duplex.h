@@ -276,6 +276,14 @@ int  q4_smart_turn_score_pcm16(q4_smart_turn_ctx_t *ctx,
                                float threshold,
                                q4_smart_turn_result_t *out_res);
 
+/* Smart Turn #12 trailing silence trimmer (16 kHz FP32): returns trimmed sample count
+ * preserving all preceding speech + at most keep_tail_ms (default 500 ms) of trailing silence
+ * so >3 s silence never degrades EOT accuracy. */
+size_t q4_smart_turn_trim_trailing_silence_f32(const float *pcm_16k,
+                                               size_t n_samples,
+                                               uint32_t keep_tail_ms,
+                                               float rms_thr);
+
 /* =========================================================================
  * 5. Component 3: Deterministic Eager Full-Duplex Speculative State Machine
  * ========================================================================= */

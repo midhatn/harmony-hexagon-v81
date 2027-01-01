@@ -34,6 +34,8 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_img_scheduler.c"
     "${SCRIPT_DIR}/q4_img_vae.c"
     "${SCRIPT_DIR}/q4_img_vae_ocl.c"
+    "${SCRIPT_DIR}/q4_img_taef2.c"
+    "${SCRIPT_DIR}/q4_img_upscaler.c"
     "${SCRIPT_DIR}/q4_img_tokcache.c"
     "${SCRIPT_DIR}/q4_img_overlap_stream.c"
     "${SCRIPT_DIR}/q4_img_inpaint_snapback.c"

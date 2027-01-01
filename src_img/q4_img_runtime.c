@@ -19,6 +19,8 @@
 #include "q4_img_overlap_stream.h"
 #include "q4_img_inpaint_snapback.h"
 #include "q4_img_te_prefix_cache.h"
+#include "q4_img_taef2.h"
+#include "q4_img_upscaler.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -207,6 +209,18 @@ void q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req) {
         } else {
             req->vae_tile_px = UINT32_MAX; /* Fail-closed in q4_img_engine_generate() */
         }
+    }
+
+    /* v5.0 optional live TAEF2 step-preview decoder & 4x post-generation upscaler paths */
+    const char *taef2_env = getenv("HARMONY_IMG_TAEF2_PATH");
+    if (taef2_env && taef2_env[0] != '\0' &&
+        (!req->taef2_path || !req->taef2_path[0])) {
+        req->taef2_path = taef2_env;
+    }
+    const char *up_env = getenv("HARMONY_IMG_UPSCALE_PATH");
+    if (up_env && up_env[0] != '\0' &&
+        (!req->upscale_path || !req->upscale_path[0])) {
+        req->upscale_path = up_env;
     }
 }
 
@@ -1483,6 +1497,15 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         }
     }
 
+    q4_img_file_t *taef2_file = NULL;
+    if (rc == Q4_IMG_OK && req->progress_cb && req->taef2_path && req->taef2_path[0]) {
+        if (q4_img_file_open(req->taef2_path, true, false, &taef2_file, NULL, 0u) != Q4_IMG_OK ||
+            !q4_img_taef2_file_valid(taef2_file)) {
+            q4_img_file_close(taef2_file);
+            taef2_file = NULL;
+        }
+    }
+
     const uint32_t total_active_steps = (sched.active_steps > start_step_idx)
                                       ? (sched.active_steps - start_step_idx)
                                       : (sched.cfg.num_steps - start_step_idx);
@@ -1535,20 +1558,36 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         steps_done++;
 
         if (req->progress_cb) {
-            const size_t sp = (size_t)n_img_tok;
-            for (size_t pos = 0u; pos < sp; pos++) {
-                float *dst = x0_hwc + pos * c_lat;
-                for (uint32_t c = 0u; c < c_lat; c++) dst[c] = x0_hat_chw[(size_t)c * sp + pos];
-            }
             uint32_t pw = 0u, ph = 0u;
             const uint8_t *pptr = NULL;
-            if (q4_img_preview_x0_to_rgb(x0_hwc, w_lat, h_lat, c_lat,
-                                         eng->dit->preview_proj, eng->dit->preview_proj_floats,
-                                         prev_rgb, &pw, &ph) == Q4_IMG_OK) {
-                pptr = prev_rgb;
-                prev_emitted++;
+            uint8_t *taef2_rgb = NULL;
+            if (taef2_file) {
+                /* DiffusersTAEF2Wrapper uses identity BN on FLUX.2 DiT latents -> NULL BN. */
+                if (q4_img_taef2_decode_flux2_latent_rgb_u8(taef2_file, NULL, x0_hat_chw,
+                                                            h_lat, w_lat, true, 256u,
+                                                            &taef2_rgb, &pw, &ph) == Q4_IMG_OK &&
+                    taef2_rgb && pw > 0u && ph > 0u) {
+                    pptr = taef2_rgb;
+                    prev_emitted++;
+                }
             }
-            if (!req->progress_cb(steps_done, total_active_steps, pptr, pw, ph, req->progress_user)) {
+            if (!pptr) {
+                const size_t sp = (size_t)n_img_tok;
+                for (size_t pos = 0u; pos < sp; pos++) {
+                    float *dst = x0_hwc + pos * c_lat;
+                    for (uint32_t c = 0u; c < c_lat; c++) dst[c] = x0_hat_chw[(size_t)c * sp + pos];
+                }
+                if (q4_img_preview_x0_to_rgb(x0_hwc, w_lat, h_lat, c_lat,
+                                             eng->dit->preview_proj, eng->dit->preview_proj_floats,
+                                             prev_rgb, &pw, &ph) == Q4_IMG_OK) {
+                    pptr = prev_rgb;
+                    prev_emitted++;
+                }
+            }
+            const bool keep_going = req->progress_cb(steps_done, total_active_steps,
+                                                     pptr, pw, ph, req->progress_user);
+            free(taef2_rgb);
+            if (!keep_going) {
                 atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
                 cancelled = true;
                 break;
@@ -1573,6 +1612,9 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
             break;
         }
     }
+
+    q4_img_file_close(taef2_file);
+    taef2_file = NULL;
 
     q4_img_stream_stats_t dit_st;
     q4_img_flux2_dit_get_stream_stats(fdit, &dit_st);
@@ -1819,6 +1861,29 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         rc = q4_img_write_png_rgb(req->out_png_path, final_rgb, dec_w, dec_h, lbl);
     }
     free(final_rgb);
+    if (rc == Q4_IMG_OK && req->upscale_path && req->upscale_path[0]) {
+        const size_t out_len = strlen(req->out_png_path);
+        char *tmp_up = (char *)malloc(out_len + 16u);
+        if (!tmp_up) {
+            rc = Q4_IMG_ERR_OOM;
+        } else {
+            snprintf(tmp_up, out_len + 16u, "%s.up.tmp", req->out_png_path);
+            char up_err[256] = {0};
+            int urc = q4_img_upscale_png_file(req->upscale_path, req->out_png_path, tmp_up,
+                                              0u, up_err, sizeof(up_err));
+            if (urc == Q4_IMG_OK) {
+                if (rename(tmp_up, req->out_png_path) != 0) {
+                    unlink(tmp_up);
+                    rc = Q4_IMG_ERR_IO;
+                }
+            } else {
+                unlink(tmp_up);
+                if (up_err[0]) eng_set_err(eng, up_err);
+                rc = urc;
+            }
+            free(tmp_up);
+        }
+    }
     q4_img_fastrpc_release_scratch(eng->rpc);
     purge_host_allocator();
     const double stage3_ms = (double)(q4_img_now_ns() - t_s3_0) * 1e-6;

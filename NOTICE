@@ -153,11 +153,25 @@ upstream licenses listed below.
                CC BY 3.0; verbatim Hafs 'an 'Asim Uthmani HQUR v1 verifier DB;
                canonical Quran text preserved 100% verbatim without modification)
 
-20. Harmony v4.1.0 Pure-C11 Audio-Visual Video Engine (`libharmony_av_video_engine.so`)
+20. Harmony v5.0 Pure-C11 Audio-Visual Video Engine (`libharmony_av_video_engine.so`)
     - CED-Tiny:       mispeech/ced-tiny (Heinrich Dinkel / RicherMans — Apache-2.0)
     - 3D-Speaker CAM++: ModelScope 3D-Speaker (speech_campplus_sv_en_voxceleb_16k — Apache-2.0)
-    - OpenCV YuNet:   OpenCV Zoo (face_detection_yunet_2023mar.onnx — MIT)
+    - FaceDetector:   metrika-labs/FaceDetector-small (Google Open Images 160K, zero WIDER FACE — Apache-2.0)
     - LR-ASD:         Junhua-Liao/LR-ASD (pretrain_AVA.model — MIT)
+
+21. TelegramMessenger/TinyASR & dkaraush/tinyasr (Ultra-Light 12-Dialect Arabic ASR)
+    - Source:  https://huggingface.co/TelegramMessenger/TinyASR
+               https://github.com/dkaraush/tinyasr
+    - License: Apache License, Version 2.0
+    - Notes:   Clean-room pure-C11 Zipformer2-TDT implementation in src_audio/
+               (Q4AU v1 model_kind=11, ZERO Rust/ONNX Runtime at runtime).
+
+22. madebyollin/taef2 & Qualcomm AI Hub Super-Resolution Models (Image Studio)
+    - TAEF2:           madebyollin/taesd / madebyollin/taef2 (Ollin Boer Bohan — MIT License)
+    - QuickSRNetLarge: qualcomm/ai-hub-models / quic/aimet-model-zoo (Qualcomm Technologies, Inc. — BSD-3-Clause)
+    - FLUX.2-small-decoder: black-forest-labs/FLUX.2-small-decoder (Apache-2.0)
+    - Notes:   Clean-room pure-C11 implementations in src_img/ (Q4IM v1 containers,
+               ZERO ONNX Runtime / sd.cpp).
 
 Algorithmic & Technical References (100% clean-room Apache-2.0 re-implementations;
 zero copied third-party code, zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code):
@@ -204,6 +218,11 @@ zero copied third-party code, zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code):
   (normalize_uthmani=false default preserving 100% verbatim Sacred Quran text)
 - Diamond v1-v3 bitplane layout, FP16 magic-bias unpacking, and subnormal
   exponent-bias auditing (https://github.com/midhatn/voltasm)
+- NDGuard (Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal,
+  Aryama V Murthy, Priyesh Shukla, arXiv:2612.40881, 2026,
+  https://github.com/Shub-amG-upta/ndguard, MIT) — clean-room single-owner
+  Hexagon NPU lease guard (NdGuardNpuLease.kt) & thermal/contention isolation
+  inspiration (zero vendored code)
 - Snapdragon 8 Elite Gen 5 (SM8850) Hexagon v81 HVX / Deep-HMX public SDK
   interfaces (Hexagon SDK 6.7.0.0)
 

@@ -436,6 +436,12 @@ python3 .agents/skills/inference-optimisation/scripts/ceiling.py \
 
 ---
 
+## Research & References
+
+- **NDGuard:** Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal, Aryama V Murthy, Priyesh Shukla. *NDGuard: Detecting and Fixing LLM Inference Nondeterminism on Edge NPUs.* `arXiv:2612.40881` (2026). [`https://github.com/Shub-amG-upta/ndguard`](https://github.com/Shub-amG-upta/ndguard) (`MIT`) — cited for Harmony's clean-room single-owner Hexagon NPU lease guard (`NdGuardNpuLease.kt`) and thermal/contention isolation.
+
+---
+
 ## Community Acknowledgments
 
 Harmony thanks [**Hashem Alamoudi (`@abualhesh`)**](https://github.com/abualhesh), Harmony's founding community security, concurrency, DSP, JNI, and quantization auditor, whose deep audits across **61 closed community audit issues** (**32** in `harmony-hexagon-v81`, including the P0 Tier-2 FITQ fix `#205`, Gate-Zero audits `#294`–`#305`, and Round-2 audits `#325`–`#328`, plus **29** in `harmony-android`, including Gate-Zero audits `#198`–`#211` and Round-2 audits `#223`, `#225`, and `#226`) dramatically strengthened the safety, correctness, and real-device reliability of the entire Harmony ecosystem. See [**`CONTRIBUTORS.md`**](CONTRIBUTORS.md) for the full contributor roll and issue ledger.
@@ -446,5 +452,5 @@ Harmony thanks [**Hashem Alamoudi (`@abualhesh`)**](https://github.com/abualhesh
 
 - **Harmony Engine, Quantization Scripts, Probes, Specs & Research:** [Apache License 2.0](LICENSE) — see [NOTICE](NOTICE) for full attributions and clean-room boundaries.
 - **`.agents/skills/inference-optimisation/`:** Patched derivative of [`sybil-solutions/inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill) under the **MIT License** (verbatim license preserved inside that directory and attributed in [`NOTICE`](NOTICE)).
-- **Upstream Model Weights (not stored in this repo):** `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen3-4B`, `RadixArk/Qwen4-35B-A3B-Dflash2`, `OceanZ/Qwen4-35B-A3B-DFlash2`, `CohereLabs/cohere-transcribe-2.0-nano`, `CohereLabs/cohere-transcribe-2.0`, `ieasybooks/waraqa`, `Manny8777/waraqa-turath-h96`, `black-forest-labs/FLUX.2-klein-4B`, `mispeech/ced-tiny`, and `ModelScope 3D-Speaker CAM++` remain subject to **Apache-2.0**; `pipecat-ai/smart-turn-v3` remains subject to **BSD-2-Clause**; `Tanzil` canonical Hafs Quran text remains subject to **CC BY 3.0** (100% verbatim); `Junhua-Liao/LR-ASD` remains subject to the **MIT License**; and `Morrowmake/fitq` code is **Apache-2.0** (`FORMAT.md` `CC-BY-4.0`). See [`NOTICE`](NOTICE) for full attributions.
+- **Upstream Model Weights (not stored in this repo):** `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen3-4B`, `RadixArk/Qwen4-35B-A3B-Dflash2`, `OceanZ/Qwen4-35B-A3B-DFlash2`, `CohereLabs/cohere-transcribe-2.0-nano`, `CohereLabs/cohere-transcribe-2.0`, `TelegramMessenger/TinyASR` (`dkaraush/tinyasr`), `ieasybooks/waraqa`, `Manny8777/waraqa-turath-h96`, `black-forest-labs/FLUX.2-klein-4B`, `black-forest-labs/FLUX.2-small-decoder`, `mispeech/ced-tiny`, `ModelScope 3D-Speaker CAM++`, and `metrika-labs/FaceDetector-small` remain subject to **Apache-2.0**; `pipecat-ai/smart-turn-v3` remains subject to **BSD-2-Clause**; `Qualcomm AI Hub QuickSRNetLarge` (`quic/aimet-model-zoo`, DIV2K) remains subject to **BSD-3-Clause**; `Tanzil` canonical Hafs Quran text remains subject to **CC BY 3.0** (100% verbatim); `madebyollin/taef2` and `Junhua-Liao/LR-ASD` remain subject to the **MIT License**; and `Morrowmake/fitq` code is **Apache-2.0** (`FORMAT.md` `CC-BY-4.0`). See [`NOTICE`](NOTICE) for full attributions.
 - All code in this repository is strictly free of GPL/AGPL/LGPL, BUSL-1.1, OOML v1.0, CC-BY-NC, and proprietary third-party code (see license blocklist in [`CONTRIBUTING.md`](CONTRIBUTING.md) §6).

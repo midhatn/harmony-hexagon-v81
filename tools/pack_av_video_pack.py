@@ -5,19 +5,20 @@
 tools/pack_av_video_pack.py
 ===========================
 
-100% Clean-Room Apache-2.0 / MIT Packer for Harmony v4.1's Pure-C11
+100% Clean-Room Apache-2.0 / MIT Packer for Harmony v5.0's Pure-C11
 Audio-Visual Video Understanding Pack (~14.60 MiB Q4AU v1 Q8_0_g32):
 
-  1. ced_tiny_q8.q4aud       (Apache-2.0, ~5.8 MiB) — mispeech/ced-tiny
+  1. ced_tiny_q8.q4aud             (Apache-2.0, ~5.8 MiB) — mispeech/ced-tiny
        AudioSet-527 ViT (16 kHz, 64-Mel, 16x16 non-overlapping patch GEMM,
        12L d=192 3H), pack-time folded init_bn, curated human-useful event
        allowlist & alert metadata, full 527 class labels in vocab blob.
-  2. campp_voxceleb_q8.q4aud (Apache-2.0, ~7.8 MiB) — 3D-Speaker CAM++
+  2. campp_voxceleb_q8.q4aud       (Apache-2.0, ~7.8 MiB) — 3D-Speaker CAM++
        en_voxceleb speaker embedder (16 kHz, 80-Mel Kaldi fbank, FCM +
        TDNN + 3 Dense-TDNN CAM++ blocks + stats pool + BN-folded dense).
-  3. yunet_q8.q4aud          (MIT,        ~0.1 MiB) — OpenCV Zoo YuNet
-       5-landmark face detector (320x180 default input, BN already folded).
-  4. lrasd_q8.q4aud          (MIT,        ~0.9 MiB) — Junhua-Liao/LR-ASD
+  3. facedet_metrika_small_q8.q4aud (Apache-2.0, ~0.1 MiB) — metrika-labs/FaceDetector-small
+       Open-Images 160K face detector (320x180 default input, shared head
+       convs sh.0..2, use_kps=0, ZERO WIDER FACE data, BN already folded).
+  4. lrasd_q8.q4aud                (MIT,        ~0.9 MiB) — Junhua-Liao/LR-ASD
        Audio-Visual active speaker scorer (112x112 luma lip crop + 13-MFCC
        @ 25 fps, strictly traced-edge BN folding with eps=1e-3).
 
@@ -51,8 +52,8 @@ from hw_quant.audio.q4aud_io import (  # noqa: E402
     FLAG_HAS_SHA256,
     MODEL_KIND_AV_CAMPP,
     MODEL_KIND_AV_CED_TINY,
+    MODEL_KIND_AV_FACEDET,
     MODEL_KIND_AV_LRASD,
-    MODEL_KIND_AV_YUNET,
     QT_F16,
     QT_F32,
     QT_Q8_0_G32,
@@ -766,16 +767,16 @@ def pack_campp(campp_onnx: Path, out_path: Path) -> Dict[str, Any]:
 
 
 # =============================================================================
-# 5. Model 3: YuNet Face Detector Packer (MIT, face_detection_yunet_2023mar)
+# 5. Model 3: metrika-labs/FaceDetector-small Packer (Apache-2.0, Open Images)
 # =============================================================================
 
-def pack_yunet(yunet_onnx: Path, out_path: Path) -> Dict[str, Any]:
-    nodes, inits = load_onnx_graph(yunet_onnx)
+def pack_facedet_metrika(facedet_onnx: Path, out_path: Path) -> Dict[str, Any]:
+    nodes, inits = load_onnx_graph(facedet_onnx)
     conv_nodes = [n for n in nodes if n["op"] == "Conv"]
     if len(conv_nodes) != 53:
-        raise ValueError(f"Expected 53 Conv nodes in YuNet ONNX, got {len(conv_nodes)}")
+        raise ValueError(f"Expected 53 Conv nodes in metrika-labs/FaceDetector-small ONNX, got {len(conv_nodes)}")
 
-    # Exact canonical YuNet topology in topological order (matching face_detection_yunet_2023mar.onnx):
+    # Exact canonical topology for metrika-labs/FaceDetector-small (shared head sh.0..2, use_kps=0):
     #   [0]      m0.c0 (3x3 s2)
     #   [1..2]   m0.c2 (pw, dw)
     #   [3..6]   m1 (c1 pw/dw, c2 pw/dw)
@@ -786,10 +787,10 @@ def pack_yunet(yunet_onnx: Path, out_path: Path) -> Dict[str, Any]:
     #   [23..24] n2 (lateral2 pw/dw on C5)
     #   [25..26] n1 (lateral1 pw/dw on C4 + up(n2))
     #   [27..28] n0 (lateral0 pw/dw on C3 + up(n1))
-    #   [29..34] cls.{0,1,2}.{pw,dw}
-    #   [35..40] bbox.{0,1,2}.{pw,dw}
-    #   [41..46] obj.{0,1,2}.{pw,dw}
-    #   [47..52] kps.{0,1,2}.{pw,dw}
+    #   [29..34] sh.{0,1,2}.{pw,dw} (shared head convs)
+    #   [35..40] cls.{0,1,2}.{pw,dw}
+    #   [41..46] bbox.{0,1,2}.{pw,dw}
+    #   [47..52] obj.{0,1,2}.{pw,dw}
     canonical_names: List[str] = [
         "m0.c0", "m0.c2.pw", "m0.c2.dw",
         "m1.c1.pw", "m1.c1.dw", "m1.c2.pw", "m1.c2.dw",
@@ -798,10 +799,10 @@ def pack_yunet(yunet_onnx: Path, out_path: Path) -> Dict[str, Any]:
         "m4.c1.pw", "m4.c1.dw", "m4.c2.pw", "m4.c2.dw",
         "m5.c1.pw", "m5.c1.dw", "m5.c2.pw", "m5.c2.dw",
         "n2.pw", "n2.dw", "n1.pw", "n1.dw", "n0.pw", "n0.dw",
+        "sh.0.pw", "sh.0.dw", "sh.1.pw", "sh.1.dw", "sh.2.pw", "sh.2.dw",
         "cls.0.pw", "cls.0.dw", "cls.1.pw", "cls.1.dw", "cls.2.pw", "cls.2.dw",
         "bbox.0.pw", "bbox.0.dw", "bbox.1.pw", "bbox.1.dw", "bbox.2.pw", "bbox.2.dw",
         "obj.0.pw", "obj.0.dw", "obj.1.pw", "obj.1.dw", "obj.2.pw", "obj.2.dw",
-        "kps.0.pw", "kps.0.dw", "kps.1.pw", "kps.1.dw", "kps.2.pw", "kps.2.dw",
     ]
     assert len(canonical_names) == 53
 
@@ -810,8 +811,6 @@ def pack_yunet(yunet_onnx: Path, out_path: Path) -> Dict[str, Any]:
         w = inits[cn["in"][1]].astype(np.float32)
         b = inits[cn["in"][2]].astype(np.float32)
         co, ci, kh, kw = w.shape
-        # Pointwise 1x1 convs with K >= 16 use Q8_0_g32; compact 3x3 depthwise/stem (K=9/27) use F16
-        # (smaller than 32-padded Q8_0 AND higher precision on 9-element spatial kernels!).
         if kh == 1 and kw == 1:
             w_store = np.ascontiguousarray(w.reshape(co, ci))
             qt = QT_Q8_0_G32 if ci >= 32 else QT_F16
@@ -822,14 +821,17 @@ def pack_yunet(yunet_onnx: Path, out_path: Path) -> Dict[str, Any]:
         tensors.append((f"{cname}.b", b, QT_F32))
 
     meta = {
-        "schema": "harmony_av_yunet_v1",
-        "license": "MIT",
-        "source": "opencv/opencv_zoo/face_detection_yunet_2023mar",
+        "schema": "harmony_av_facedet_v1",
+        "architecture": "facedet_metrika_shared_head",
+        "license": "Apache-2.0",
+        "source": "metrika-labs/FaceDetector-small",
+        "dataset": "Google Open Images (160K, zero WIDER FACE)",
+        "use_kps": 0,
         "default_width": 320,
         "default_height": 180,
         "pad_multiple": 32,
-        "score_threshold": 0.60,
-        "nms_threshold": 0.30,
+        "score_threshold": 0.65,
+        "nms_threshold": 0.45,
         "n_strides": 3,
         "stride0": 8,
         "stride1": 16,
@@ -838,7 +840,7 @@ def pack_yunet(yunet_onnx: Path, out_path: Path) -> Dict[str, Any]:
     }
     return write_q4aud(
         out_path,
-        model_kind=MODEL_KIND_AV_YUNET,
+        model_kind=MODEL_KIND_AV_FACEDET,
         sample_rate=0,
         n_mel_bins=0,
         n_fft=0,
@@ -980,10 +982,10 @@ All models and runtime code in this pack are 100% Apache-2.0 or MIT licensed
    - License: Apache License 2.0 (Apache-2.0)
    - Runtime: Clean-room pure-C11 FCM + Dense-TDNN CAM++ implementation.
 
-3. yunet_q8.q4aud
-   - Upstream weights: OpenCV Zoo YuNet (face_detection_yunet_2023mar.onnx)
-   - License: MIT License
-   - Runtime: Clean-room pure-C11 ShuffleNet/FPN face & 5-landmark detector.
+3. facedet_metrika_small_q8.q4aud
+   - Upstream weights: metrika-labs/FaceDetector-small (Apache-2.0, Open Images 160K)
+   - License: Apache License 2.0 (Apache-2.0)
+   - Runtime: Clean-room pure-C11 FPN shared-head face detector (ZERO WIDER FACE data).
 
 4. lrasd_q8.q4aud
    - Upstream weights: Junhua-Liao/LR-ASD (pretrain_AVA.model)
@@ -1035,7 +1037,7 @@ def run_selftest() -> int:
         for fname, kind in [
             ("ced_tiny_q8.q4aud", MODEL_KIND_AV_CED_TINY),
             ("campp_voxceleb_q8.q4aud", MODEL_KIND_AV_CAMPP),
-            ("yunet_q8.q4aud", MODEL_KIND_AV_YUNET),
+            ("facedet_metrika_small_q8.q4aud", MODEL_KIND_AV_FACEDET),
             ("lrasd_q8.q4aud", MODEL_KIND_AV_LRASD),
         ]:
             p = tdir / fname
@@ -1044,10 +1046,10 @@ def run_selftest() -> int:
             write_q4aud(
                 p,
                 model_kind=kind,
-                sample_rate=16000 if kind != MODEL_KIND_AV_YUNET else 0,
+                sample_rate=16000 if kind != MODEL_KIND_AV_FACEDET else 0,
                 n_mel_bins=64 if kind == MODEL_KIND_AV_CED_TINY else 0,
-                n_fft=512 if kind != MODEL_KIND_AV_YUNET else 0,
-                hop_length=160 if kind != MODEL_KIND_AV_YUNET else 0,
+                n_fft=512 if kind != MODEL_KIND_AV_FACEDET else 0,
+                hop_length=160 if kind != MODEL_KIND_AV_FACEDET else 0,
                 tensors=[("w", arr_q8, QT_Q8_0_G32), ("b", arr_f32, QT_F32)],
                 meta_dict={"schema": f"selftest_kind_{kind}", "license": "Apache-2.0"},
                 vocab_bytes=b"Speech\nMusic\n" if kind == MODEL_KIND_AV_CED_TINY else b"",
@@ -1061,16 +1063,16 @@ def run_selftest() -> int:
             packed.append(p)
         write_stage_metadata(tdir, packed)
         assert (tdir / "SHA256SUMS.txt").is_file() and (tdir / "NOTICE").is_file()
-    print("[pack_av_video_pack] selftest PASS (filterbanks, BN folding, Q4AU kinds 6..9, SHA256SUMS+NOTICE)")
+    print("[pack_av_video_pack] selftest PASS (filterbanks, BN folding, Q4AU kinds 6/7/9/10, SHA256SUMS+NOTICE)")
     return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Clean-room Harmony v4.1 AV Video Pack Q4AU v1 packer")
+    ap = argparse.ArgumentParser(description="Clean-room Harmony v5.0 AV Video Pack Q4AU v1 packer")
     ap.add_argument("--selftest", action="store_true", help="Run self-contained packer & Q4AU roundtrip test")
     ap.add_argument("--ced-dir", type=Path, help="Directory with mispeech/ced-tiny config.json & model.safetensors")
     ap.add_argument("--campp-onnx", type=Path, help="Path to 3D-Speaker CAM++ ONNX (en_voxceleb)")
-    ap.add_argument("--yunet-onnx", type=Path, help="Path to OpenCV Zoo YuNet ONNX (face_detection_yunet_2023mar.onnx)")
+    ap.add_argument("--facedet-onnx", type=Path, help="Path to metrika-labs/FaceDetector-small ONNX (Apache-2.0, Open Images)")
     ap.add_argument("--lrasd-ckpt", type=Path, help="Path to LR-ASD checkpoint (pretrain_AVA.model)")
     ap.add_argument("--out-dir", type=Path, help="Output staging directory for packed .q4aud + SHA256SUMS + NOTICE")
     args = ap.parse_args(argv)
@@ -1099,12 +1101,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         packed_files.append(out_p)
         print(f"[pack] campp_voxceleb_q8.q4aud: {manifests['campp']['total_mib']:.3f} MiB ({manifests['campp']['n_tensors']} tensors)")
 
-    if args.yunet_onnx:
-        out_p = args.out_dir / "yunet_q8.q4aud"
-        manifests["yunet"] = pack_yunet(args.yunet_onnx, out_p)
+    if args.facedet_onnx:
+        out_p = args.out_dir / "facedet_metrika_small_q8.q4aud"
+        manifests["facedet"] = pack_facedet_metrika(args.facedet_onnx, out_p)
         read_and_verify_q4aud(out_p, verify_sha256=True)
         packed_files.append(out_p)
-        print(f"[pack] yunet_q8.q4aud: {manifests['yunet']['total_mib']:.3f} MiB ({manifests['yunet']['n_tensors']} tensors)")
+        print(f"[pack] facedet_metrika_small_q8.q4aud: {manifests['facedet']['total_mib']:.3f} MiB ({manifests['facedet']['n_tensors']} tensors)")
 
     if args.lrasd_ckpt:
         out_p = args.out_dir / "lrasd_q8.q4aud"
@@ -1114,7 +1116,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[pack] lrasd_q8.q4aud: {manifests['lrasd']['total_mib']:.3f} MiB ({manifests['lrasd']['n_tensors']} tensors)")
 
     if not packed_files:
-        ap.error("Specify at least one model input (--ced-dir, --campp-onnx, --yunet-onnx, --lrasd-ckpt)")
+        ap.error("Specify at least one model input (--ced-dir, --campp-onnx, --facedet-onnx, --lrasd-ckpt)")
 
     write_stage_metadata(args.out_dir, packed_files)
     total_bytes = sum(p.stat().st_size for p in packed_files)

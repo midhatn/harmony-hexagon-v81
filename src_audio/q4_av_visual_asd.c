@@ -136,10 +136,13 @@ struct q4_av_yunet_ctx_s {
     yunet_sep_t m0_c2;
     yunet_sep_t m[5][2]; /* m1..m5, each c1 + c2 */
     yunet_sep_t n[3];    /* n0, n1, n2 */
+    yunet_sep_t sh[3];   /* metrika-labs/FaceDetector-small shared head convs (sh.0..sh.2) */
     yunet_sep_t cls[3];
     yunet_sep_t bbox[3];
     yunet_sep_t obj[3];
     yunet_sep_t kps[3];
+    bool        has_sh;
+    bool        has_kps;
 };
 
 static bool yn_load_sep(const q4_audio_file_t *f, const char *prefix, yunet_sep_t *out_s) {
@@ -182,6 +185,7 @@ void q4_av_yunet_close(q4_av_yunet_ctx_t *ctx) {
     }
     for (int i = 0; i < 3; i++) {
         yn_free_sep(&ctx->n[i]);
+        yn_free_sep(&ctx->sh[i]);
         yn_free_sep(&ctx->cls[i]);
         yn_free_sep(&ctx->bbox[i]);
         yn_free_sep(&ctx->obj[i]);
@@ -207,16 +211,16 @@ int q4_av_yunet_open(const char *q4aud_path,
     q4_audio_file_t *f = NULL;
     int rc = q4_aud_file_open(q4aud_path, verify_sha256, &f, err_buf, err_cap);
     if (rc != Q4_AUD_OK) return rc;
-    if (f->hdr.model_kind != (uint32_t)Q4_AUD_MODEL_AV_YUNET) {
+    if (f->hdr.model_kind != (uint32_t)Q4_AUD_MODEL_AV_FACEDET) {
         q4_aud_file_close(f);
-        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: unexpected Q4AU model_kind");
+        vasd_set_err(err_buf, err_cap, "q4_av_facedet_open: expected Apache-2.0 FaceDetector Q4AU (model_kind=10)");
         return Q4_AUD_ERR_FORMAT;
     }
 
     q4_av_yunet_ctx_t *ctx = (q4_av_yunet_ctx_t *)calloc(1u, sizeof(*ctx));
     if (!ctx) {
         q4_aud_file_close(f);
-        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: OOM");
+        vasd_set_err(err_buf, err_cap, "q4_av_facedet_open: OOM");
         return Q4_AUD_ERR_OOM;
     }
     ctx->file      = f;
@@ -226,11 +230,13 @@ int q4_av_yunet_open(const char *q4aud_path,
     ctx->default_w  = 320u;
     ctx->default_h  = 180u;
     ctx->pad_mult   = 32u;
-    ctx->score_thr  = 0.60f;
-    ctx->nms_thr    = 0.30f;
+    /* #4230 visual QA threshold floor for metrika-labs/FaceDetector-small (0 FPs on multi-face) */
+    ctx->score_thr  = 0.65f;
+    ctx->nms_thr    = 0.45f;
     ctx->strides[0] = 8u;
     ctx->strides[1] = 16u;
     ctx->strides[2] = 32u;
+    uint32_t use_kps_u32 = 0u;
     (void)q4_aud_meta_get_u32(mj, "default_width", &ctx->default_w);
     (void)q4_aud_meta_get_u32(mj, "default_height", &ctx->default_h);
     (void)q4_aud_meta_get_u32(mj, "pad_multiple", &ctx->pad_mult);
@@ -239,19 +245,22 @@ int q4_av_yunet_open(const char *q4aud_path,
     (void)q4_aud_meta_get_u32(mj, "stride0", &ctx->strides[0]);
     (void)q4_aud_meta_get_u32(mj, "stride1", &ctx->strides[1]);
     (void)q4_aud_meta_get_u32(mj, "stride2", &ctx->strides[2]);
+    (void)q4_aud_meta_get_u32(mj, "use_kps", &use_kps_u32);
+    ctx->has_kps = (use_kps_u32 != 0u) || (q4_aud_find_tensor(f, "kps.0.pw.w") != NULL);
+    ctx->has_sh  = (q4_aud_find_tensor(f, "sh.0.pw.w") != NULL);
     if (ctx->pad_mult < 32u || ctx->pad_mult > 256u || (ctx->pad_mult % 32u) != 0u ||
         ctx->default_w == 0u || ctx->default_w > 4096u ||
         ctx->default_h == 0u || ctx->default_h > 4096u ||
         ctx->strides[0] == 0u || ctx->strides[1] == 0u || ctx->strides[2] == 0u ||
         !isfinite(ctx->score_thr) || !isfinite(ctx->nms_thr)) {
-        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: invalid metadata dimensions");
+        vasd_set_err(err_buf, err_cap, "q4_av_facedet_open: invalid metadata dimensions");
         q4_av_yunet_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
 
     const q4_audio_tensor_entry_t *c0w = q4_aud_find_tensor(f, "m0.c0.w");
     if (!c0w || c0w->n_dims != 2u || c0w->dims[0] == 0u || c0w->dims[0] > YUNET_MAX_CH || c0w->dims[1] != 27u) {
-        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: missing or invalid stem m0.c0.w");
+        vasd_set_err(err_buf, err_cap, "q4_av_facedet_open: missing or invalid stem m0.c0.w");
         q4_av_yunet_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -271,17 +280,23 @@ int q4_av_yunet_open(const char *q4aud_path,
         char p[32];
         snprintf(p, sizeof(p), "n%d", i);
         ok = yn_load_sep(f, p, &ctx->n[i]);
+        if (ok && ctx->has_sh) {
+            snprintf(p, sizeof(p), "sh.%d", i);
+            ok = yn_load_sep(f, p, &ctx->sh[i]);
+        }
         snprintf(p, sizeof(p), "cls.%d", i);
         ok = ok && yn_load_sep(f, p, &ctx->cls[i]);
         snprintf(p, sizeof(p), "bbox.%d", i);
         ok = ok && yn_load_sep(f, p, &ctx->bbox[i]);
         snprintf(p, sizeof(p), "obj.%d", i);
         ok = ok && yn_load_sep(f, p, &ctx->obj[i]);
-        snprintf(p, sizeof(p), "kps.%d", i);
-        ok = ok && yn_load_sep(f, p, &ctx->kps[i]);
+        if (ok && ctx->has_kps) {
+            snprintf(p, sizeof(p), "kps.%d", i);
+            ok = yn_load_sep(f, p, &ctx->kps[i]);
+        }
     }
     if (!ok) {
-        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: missing conv tensors");
+        vasd_set_err(err_buf, err_cap, "q4_av_facedet_open: missing conv tensors");
         q4_av_yunet_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -308,11 +323,17 @@ int q4_av_yunet_open(const char *q4aud_path,
                    (ctx->n[0].c > 0u && ctx->n[0].c <= YUNET_MAX_CH);
     }
     for (int s = 0; shape_ok && s < 3; s++) {
-        const uint32_t nc = ctx->n[s].c;
-        shape_ok = (ctx->cls[s].pw.k_in == nc && ctx->cls[s].c == 1u) &&
-                   (ctx->obj[s].pw.k_in == nc && ctx->obj[s].c == 1u) &&
-                   (ctx->bbox[s].pw.k_in == nc && ctx->bbox[s].c == 4u) &&
-                   (ctx->kps[s].pw.k_in == nc && ctx->kps[s].c == 10u);
+        uint32_t hc = ctx->n[s].c;
+        if (ctx->has_sh) {
+            shape_ok = (ctx->sh[s].pw.k_in == hc) &&
+                       (ctx->sh[s].c > 0u && ctx->sh[s].c <= YUNET_MAX_CH);
+            hc = ctx->sh[s].c;
+        }
+        shape_ok = shape_ok &&
+                   (ctx->cls[s].pw.k_in == hc && ctx->cls[s].c == 1u) &&
+                   (ctx->obj[s].pw.k_in == hc && ctx->obj[s].c == 1u) &&
+                   (ctx->bbox[s].pw.k_in == hc && ctx->bbox[s].c == 4u) &&
+                   (!ctx->has_kps || (ctx->kps[s].pw.k_in == hc && ctx->kps[s].c == 10u));
     }
     if (!shape_ok) {
         vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: inconsistent tensor channel topology");
@@ -620,19 +641,30 @@ int q4_av_yunet_detect(const q4_av_yunet_ctx_t *ctx,
     for (int s = 0; s < 3; s++) {
         const uint32_t H = Hs[s], W = Ws[s], M = H * W;
         const uint32_t stride = ctx->strides[s];
+        const uint32_t head_c = ctx->has_sh ? ctx->sh[s].c : ctx->n[s].c;
+        float *o_sh   = ctx->has_sh ? (float *)malloc((size_t)M * (size_t)head_c * sizeof(float)) : NULL;
         float *o_cls  = (float *)malloc((size_t)M * 1u * sizeof(float));
         float *o_obj  = (float *)malloc((size_t)M * 1u * sizeof(float));
         float *o_bbox = (float *)malloc((size_t)M * 4u * sizeof(float));
-        float *o_kps  = (float *)malloc((size_t)M * 10u * sizeof(float));
-        if (!o_cls || !o_obj || !o_bbox || !o_kps) {
-            free(o_cls); free(o_obj); free(o_bbox); free(o_kps);
+        float *o_kps  = ctx->has_kps ? (float *)malloc((size_t)M * 10u * sizeof(float)) : NULL;
+        if ((ctx->has_sh && !o_sh) || !o_cls || !o_obj || !o_bbox || (ctx->has_kps && !o_kps)) {
+            free(o_sh); free(o_cls); free(o_obj); free(o_bbox); free(o_kps);
             free(p5); free(p4); free(p3); free(cands);
             return Q4_AUD_ERR_OOM;
         }
-        rc = yn_run_sep(ctx, &ctx->cls[s], feats[s], H, W, ctx->n[s].c, false, o_cls);
-        if (rc == Q4_AUD_OK) rc = yn_run_sep(ctx, &ctx->obj[s], feats[s], H, W, ctx->n[s].c, false, o_obj);
-        if (rc == Q4_AUD_OK) rc = yn_run_sep(ctx, &ctx->bbox[s], feats[s], H, W, ctx->n[s].c, false, o_bbox);
-        if (rc == Q4_AUD_OK) rc = yn_run_sep(ctx, &ctx->kps[s], feats[s], H, W, ctx->n[s].c, false, o_kps);
+        const float *head_in = feats[s];
+        if (ctx->has_sh) {
+            rc = yn_run_sep(ctx, &ctx->sh[s], feats[s], H, W, ctx->n[s].c, true, o_sh);
+            head_in = o_sh;
+        } else {
+            rc = Q4_AUD_OK;
+        }
+        if (rc == Q4_AUD_OK) rc = yn_run_sep(ctx, &ctx->cls[s], head_in, H, W, head_c, false, o_cls);
+        if (rc == Q4_AUD_OK) rc = yn_run_sep(ctx, &ctx->obj[s], head_in, H, W, head_c, false, o_obj);
+        if (rc == Q4_AUD_OK) rc = yn_run_sep(ctx, &ctx->bbox[s], head_in, H, W, head_c, false, o_bbox);
+        if (rc == Q4_AUD_OK && ctx->has_kps) rc = yn_run_sep(ctx, &ctx->kps[s], head_in, H, W, head_c, false, o_kps);
+        free(o_sh);
+        o_sh = NULL;
         if (rc != Q4_AUD_OK) {
             free(o_cls); free(o_obj); free(o_bbox); free(o_kps);
             free(p5); free(p4); free(p3); free(cands);
@@ -648,7 +680,7 @@ int q4_av_yunet_detect(const q4_av_yunet_ctx_t *ctx,
                 if (!isfinite(sc) || sc < score_thr) continue;
 
                 const float *bb = o_bbox + (size_t)idx * 4u;
-                const float *kp = o_kps + (size_t)idx * 10u;
+                const float *kp = ctx->has_kps ? (o_kps + (size_t)idx * 10u) : NULL;
                 if (!isfinite(bb[0]) || !isfinite(bb[1]) || !isfinite(bb[2]) || !isfinite(bb[3])) continue;
                 float bw_log = bb[2];
                 float bh_log = bb[3];
@@ -692,9 +724,13 @@ int q4_av_yunet_detect(const q4_av_yunet_ctx_t *ctx,
                 d->w     = bw * scale_x;
                 d->h     = bh * scale_y;
                 d->score = sc;
-                for (int k = 0; k < 5; k++) {
-                    d->lm[2 * k + 0] = ((float)c + kp[2 * k + 0]) * (float)stride * scale_x;
-                    d->lm[2 * k + 1] = ((float)r + kp[2 * k + 1]) * (float)stride * scale_y;
+                if (kp) {
+                    for (int k = 0; k < 5; k++) {
+                        d->lm[2 * k + 0] = ((float)c + kp[2 * k + 0]) * (float)stride * scale_x;
+                        d->lm[2 * k + 1] = ((float)r + kp[2 * k + 1]) * (float)stride * scale_y;
+                    }
+                } else {
+                    memset(d->lm, 0, sizeof(d->lm));
                 }
             }
         }
@@ -1004,10 +1040,11 @@ int q4_av_lrasd_extract_mfcc(const q4_av_lrasd_ctx_t *ctx,
         return Q4_AUD_ERR_OOM;
     }
     padlen = step_span + (size_t)flen;
-    if (padlen < n_samples ||
+    if (padlen < n_samples || nfft == 0u || nfreq == 0u || nfilt == 0u || ncep == 0u ||
         !av_mul_size_ok(padlen, sizeof(float), &pe_bytes) ||
         !av_mul_size_ok((size_t)nframes, (size_t)ncep, &out_elems) ||
-        !av_mul_size_ok(out_elems, sizeof(float), &out_bytes)) {
+        !av_mul_size_ok(out_elems, sizeof(float), &out_bytes) ||
+        out_bytes == 0u) {
         return Q4_AUD_ERR_OOM;
     }
 
@@ -1187,14 +1224,15 @@ static int lrasd_conv_temp_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
     uint32_t HW = 0u, K = 0u;
     size_t col_e = 0u, col_b = 0u, y_e = 0u, y_b = 0u;
     const uint8_t *w_ptr = q4_aud_tensor_data(f, cv->w);
-    if (!w_ptr ||
+    if (!w_ptr || T == 0u || C == 0u || H == 0u || W == 0u || kt == 0u || cv->co == 0u ||
         !av_mul_u32_ok(H, W, &HW) ||
         !av_mul_u32_ok(C, kt, &K) ||
         cv->k_in != K ||
         !av_mul_size_ok((size_t)HW, (size_t)K, &col_e) ||
         !av_mul_size_ok(col_e, sizeof(float), &col_b) ||
         !av_mul_size_ok((size_t)HW, (size_t)cv->co, &y_e) ||
-        !av_mul_size_ok(y_e, sizeof(float), &y_b)) {
+        !av_mul_size_ok(y_e, sizeof(float), &y_b) ||
+        col_b == 0u || y_b == 0u) {
         return Q4_AUD_ERR_FORMAT;
     }
 
@@ -1236,9 +1274,11 @@ static int lrasd_run_fusion(const q4_audio_file_t *f, const av_conv_w_t *cv,
                             int n_threads, float *out_tc) {
     uint32_t C = 0u;
     size_t tc_e = 0u, tc_b = 0u;
-    if (!av_mul_u32_ok(c_half, 2u, &C) || cv->co != C || cv->k_in != C ||
+    if (T == 0u || c_half == 0u ||
+        !av_mul_u32_ok(c_half, 2u, &C) || cv->co != C || cv->k_in != C ||
         !av_mul_size_ok((size_t)T, (size_t)C, &tc_e) ||
-        !av_mul_size_ok(tc_e, sizeof(float), &tc_b)) {
+        !av_mul_size_ok(tc_e, sizeof(float), &tc_b) ||
+        tc_b == 0u) {
         return Q4_AUD_ERR_FORMAT;
     }
     float *cat = (float *)malloc(tc_b);

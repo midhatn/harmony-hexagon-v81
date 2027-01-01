@@ -396,7 +396,9 @@ bool q4_img_license_is_commercial(const q4_img_header_t *hdr) {
     char spdx[33];
     memcpy(spdx, hdr->license_spdx, 32u);
     spdx[32] = '\0';
-    return (strcmp(spdx, "Apache-2.0") == 0 || strcmp(spdx, "MIT") == 0);
+    return (strcmp(spdx, "Apache-2.0") == 0 ||
+            strcmp(spdx, "MIT") == 0 ||
+            strcmp(spdx, "BSD-3-Clause") == 0);
 }
 
 int q4_img_validate_header(const q4_img_header_t *hdr,
@@ -437,7 +439,7 @@ int q4_img_validate_header(const q4_img_header_t *hdr,
     if (!q4_img_license_is_commercial(hdr) && !allow_byom) {
         set_err(err_buf, err_cap,
                 "q4_img_file_open: blocked by Play Store Commercial License Guard "
-                "(requires Apache-2.0 or MIT with COMMERCIAL_OK=1, or explicit allow_byom)");
+                "(requires Apache-2.0, MIT, or BSD-3-Clause with COMMERCIAL_OK=1, or explicit allow_byom)");
         return Q4_IMG_ERR_LICENSE;
     }
     if ((hdr->flags & Q4_IMG_FLAG_HAS_PREVIEW_PROJ) != 0u) {

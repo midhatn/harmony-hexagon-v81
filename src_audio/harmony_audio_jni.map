@@ -9,6 +9,7 @@
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadStep;
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadReset;
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16Streaming;
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16;
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming;
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort;

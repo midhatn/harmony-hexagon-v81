@@ -3039,6 +3039,48 @@ int q4_smart_turn_score_pcm16(q4_smart_turn_ctx_t *ctx,
     return rc;
 }
 
+size_t q4_smart_turn_trim_trailing_silence_f32(const float *pcm_16k,
+                                               size_t n_samples,
+                                               uint32_t keep_tail_ms,
+                                               float rms_thr) {
+    if (!pcm_16k || n_samples == 0u) return 0u;
+    if (keep_tail_ms == 0u) keep_tail_ms = 500u;
+    if (!(isfinite(rms_thr) && rms_thr > 0.0f && rms_thr < 1.0f)) rms_thr = 0.008f;
+
+    /* 20 ms analysis frames at 16 kHz = 320 samples */
+    const size_t frame_len = 320u;
+    const size_t keep_tail = ((size_t)keep_tail_ms * 16u);
+    if (n_samples <= keep_tail) return n_samples;
+
+    /* Scan backwards for last frame whose RMS meets rms_thr */
+    const double thr_sq = (double)rms_thr * (double)rms_thr;
+    size_t last_speech_end = 0u;
+    size_t end = n_samples;
+    while (end > 0u) {
+        const size_t start = (end > frame_len) ? (end - frame_len) : 0u;
+        const size_t len = end - start;
+        double sum_sq = 0.0;
+        for (size_t i = start; i < end; i++) {
+            const float s = pcm_16k[i];
+            if (isfinite(s)) sum_sq += (double)s * (double)s;
+        }
+        if ((sum_sq / (double)len) >= thr_sq) {
+            last_speech_end = end;
+            break;
+        }
+        end = start;
+    }
+
+    if (last_speech_end == 0u) {
+        /* Pure silence clip: keep at most keep_tail_ms so Smart Turn never receives >3 s dead air */
+        return keep_tail;
+    }
+    const size_t target = (last_speech_end <= SIZE_MAX - keep_tail)
+                        ? (last_speech_end + keep_tail)
+                        : n_samples;
+    return (target < n_samples) ? target : n_samples;
+}
+
 /* =========================================================================
  * 3. Component 3: Deterministic Eager Full-Duplex Speculative State Machine
  * ========================================================================= */

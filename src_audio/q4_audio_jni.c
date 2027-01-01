@@ -817,6 +817,154 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16(
     return jout;
 }
 
+typedef struct jni_asr_partial_ctx_s {
+    JNIEnv   *env;
+    jobject   callback;
+    jmethodID on_partial_mid;
+    bool      cancelled;
+} jni_asr_partial_ctx_t;
+
+static void jni_asr_partial_trampoline(const char *partial_text_utf8,
+                                       uint32_t audio_ms,
+                                       void *user) {
+    (void)audio_ms;
+    jni_asr_partial_ctx_t *p = (jni_asr_partial_ctx_t *)user;
+    if (!p || !p->env || !p->callback || !p->on_partial_mid || p->cancelled) return;
+    jstring jtxt = new_jstr_from_utf8(p->env, partial_text_utf8 ? partial_text_utf8 : "");
+    if (!jtxt) return;
+    jboolean cont = (*p->env)->CallBooleanMethod(p->env, p->callback, p->on_partial_mid, jtxt, JNI_FALSE);
+    (*p->env)->DeleteLocalRef(p->env, jtxt);
+    if ((*p->env)->ExceptionCheck(p->env)) {
+        (*p->env)->ExceptionClear(p->env);
+        p->cancelled = true;
+    } else if (cont == JNI_FALSE) {
+        p->cancelled = true;
+    }
+}
+
+/* Additive v5.0 streaming PCM16 transcription emitting provisional partials every
+ * partialIntervalMs (default 500 ms, #1623) to AsrPartialCallback.onPartial(String, Boolean): Boolean. */
+JNIEXPORT jstring JNICALL
+Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16Streaming(
+    JNIEnv     *env,
+    jclass      clazz,
+    jlong       handle,
+    jshortArray jPcm16,
+    jint        sampleRate,
+    jstring     jLangHint,
+    jint        partialIntervalMs,
+    jobject     jCallback) {
+    (void)clazz;
+    if (!env) return NULL;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
+    char *lang_hint = dup_jstr_opt(env, jLangHint);
+
+    if (!eng || !eng->asr || !jPcm16) {
+        free(lang_hint);
+        if (eng) aud_jni_release(handle);
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"asr_not_loaded_or_bad_arg\"}");
+    }
+    const jsize n = (*env)->GetArrayLength(env, jPcm16);
+    if (n <= 0) {
+        free(lang_hint);
+        aud_jni_release(handle);
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"empty_pcm16\"}");
+    }
+    jshort *elems = (*env)->GetShortArrayElements(env, jPcm16, NULL);
+    if (!elems) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        free(lang_hint);
+        aud_jni_release(handle);
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"pcm16_copy_failed\"}");
+    }
+
+    jni_asr_partial_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    bool has_cb = false;
+    if (jCallback) {
+        jclass cb_cls = (*env)->GetObjectClass(env, jCallback);
+        if (cb_cls) {
+            jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onPartial", "(Ljava/lang/String;Z)Z");
+            (*env)->DeleteLocalRef(env, cb_cls);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            } else if (mid) {
+                pctx.env            = env;
+                pctx.callback       = jCallback;
+                pctx.on_partial_mid = mid;
+                has_cb              = true;
+            }
+        } else if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+
+    const uint32_t sr = (sampleRate >= 4000) ? (uint32_t)sampleRate : 16000u;
+    const uint32_t p_ms = (partialIntervalMs > 0) ? (uint32_t)partialIntervalMs : 500u;
+    q4_asr_result_t res;
+    memset(&res, 0, sizeof(res));
+    int rc = Q4_AUD_OK;
+
+    if (has_cb) {
+        q4_asr_stream_cfg_t scfg;
+        q4_asr_stream_cfg_default(&scfg);
+        scfg.sample_rate         = sr;
+        scfg.mode                = Q4_ASR_STREAM_MODE_EXACT;
+        scfg.lang_hint_opt       = lang_hint;
+        scfg.partial_interval_ms = p_ms;
+        scfg.partial_cb          = jni_asr_partial_trampoline;
+        scfg.partial_user        = &pctx;
+
+        q4_asr_stream_t *st = NULL;
+        rc = q4_asr_stream_begin(eng->asr, &scfg, &st);
+        if (rc == Q4_AUD_OK && st) {
+            /* Feed in ~250 ms blocks so periodic partial callbacks fire promptly */
+            size_t step = (size_t)sr / 4u;
+            if (step < 1600u) step = 1600u;
+            size_t off = 0u;
+            while (off < (size_t)n && rc == Q4_AUD_OK && !pctx.cancelled) {
+                size_t take = (size_t)n - off;
+                if (take > step) take = step;
+                rc = q4_asr_stream_feed_pcm16(st, (const int16_t *)(elems + off), take);
+                off += take;
+            }
+            if (rc == Q4_AUD_OK) {
+                rc = q4_asr_stream_finish(st, &res, NULL);
+            }
+            q4_asr_stream_destroy(st);
+        } else {
+            /* Non-streaming ASR backend fallback (e.g. TinyASR): single-shot + final callback */
+            rc = q4_asr_transcribe_pcm16(eng->asr, (const int16_t *)elems, (size_t)n, sr, lang_hint, &res);
+        }
+    } else {
+        rc = q4_asr_transcribe_pcm16(eng->asr, (const int16_t *)elems, (size_t)n, sr, lang_hint, &res);
+    }
+
+    (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+    aud_jni_release(handle);
+    free(lang_hint);
+
+    if (rc != Q4_AUD_OK) {
+        q4_asr_result_free(&res);
+        char ebuf[160];
+        snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"transcribe_stream_failed\",\"rc\":%d}", rc);
+        return new_jstr_from_utf8(env, ebuf);
+    }
+
+    if (has_cb && !pctx.cancelled) {
+        jstring jfin = new_jstr_from_utf8(env, res.text ? res.text : "");
+        if (jfin) {
+            (void)(*env)->CallBooleanMethod(env, pctx.callback, pctx.on_partial_mid, jfin, JNI_TRUE);
+            (*env)->DeleteLocalRef(env, jfin);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+    }
+
+    jstring jout = build_asr_result_jstr(env, &res);
+    q4_asr_result_free(&res);
+    return jout;
+}
+
 JNIEXPORT jshortArray JNICALL
 Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16(
     JNIEnv  *env,
@@ -920,7 +1068,13 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict(
         return (jfloat)-1.0f;
     }
 
-    const uint32_t sr = (sampleRate >= 8000 && sampleRate <= 192000) ? (uint32_t)sampleRate : 16000u;
+    /* Smart Turn #48: fail closed on invalid sample rate rather than silently coercing */
+    if (sampleRate < 8000 || sampleRate > 192000) {
+        (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+        st_jni_release(handle);
+        return (jfloat)-1.0f;
+    }
+    const uint32_t sr = (uint32_t)sampleRate;
     const float thresh = (isfinite((float)threshold) && (float)threshold > 0.0f && (float)threshold < 1.0f)
                        ? (float)threshold
                        : 0.50f;
@@ -928,7 +1082,22 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict(
     int rc = Q4_DUPLEX_OK;
 
     if (sr == 16000u) {
-        rc = q4_smart_turn_score_pcm16(ctx, (const int16_t *)elems, (size_t)n, thresh, &res);
+        /* Smart Turn #12: trim >3 s trailing silence to <=500 ms before scoring */
+        const size_t max_in = 16000u * 30u;
+        const size_t take = ((size_t)n > max_in) ? max_in : (size_t)n;
+        const jshort *src = elems + ((size_t)n - take);
+        float *f_16k = (float *)malloc(take * sizeof(float));
+        if (!f_16k) {
+            (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+            st_jni_release(handle);
+            return (jfloat)-1.0f;
+        }
+        const float inv = 1.0f / 32768.0f;
+        for (size_t i = 0u; i < take; i++) f_16k[i] = (float)src[i] * inv;
+        size_t trimmed = q4_smart_turn_trim_trailing_silence_f32(f_16k, take, 500u, 0.008f);
+        size_t score_n = (take - trimmed >= 16000u * 3u) ? trimmed : take;
+        rc = q4_smart_turn_score_f32(ctx, f_16k, score_n, thresh, &res);
+        free(f_16k);
     } else {
         /* Smart Turn v3 scores at most the last 30 s (default 8 s); tail-slice to bound RAM */
         const size_t max_in = (size_t)sr * 30u;
@@ -952,7 +1121,9 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict(
             st_jni_release(handle);
             return (jfloat)-1.0f;
         }
-        rc = q4_smart_turn_score_f32(ctx, f_16k, n_16k, thresh, &res);
+        size_t trimmed = q4_smart_turn_trim_trailing_silence_f32(f_16k, n_16k, 500u, 0.008f);
+        size_t score_n = (n_16k - trimmed >= 16000u * 3u) ? trimmed : n_16k;
+        rc = q4_smart_turn_score_f32(ctx, f_16k, score_n, thresh, &res);
         free(f_16k);
     }
     (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);

@@ -723,6 +723,26 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
         return Q4_AUD_ERR_ARG;
     }
 
+    /* CED #25 short-clip guard: zero-pad clips < 160 ms (2,560 samples @ 16 kHz)
+     * so STFT + 16-frame ViT patch embedding never distort or collapse on ultra-short audio. */
+    float pad_stack[4096];
+    float *pad_heap = NULL;
+    const size_t min_samples = (size_t)(((uint64_t)ctx->sample_rate * 160ULL + 999ULL) / 1000ULL);
+    if (min_samples > 0u && n_samples < min_samples) {
+        float *pbuf = NULL;
+        if (min_samples <= 4096u) {
+            pbuf = pad_stack;
+            memset(pbuf, 0, min_samples * sizeof(float));
+        } else {
+            pad_heap = (float *)calloc(min_samples, sizeof(float));
+            if (!pad_heap) return Q4_AUD_ERR_OOM;
+            pbuf = pad_heap;
+        }
+        memcpy(pbuf, pcm_16k, n_samples * sizeof(float));
+        pcm_16k   = pbuf;
+        n_samples = min_samples;
+    }
+
     const uint32_t n_fft    = ctx->n_fft;
     const uint32_t hop      = ctx->hop_size;
     const uint32_t win_sz   = ctx->win_size;
@@ -730,7 +750,10 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
     const uint32_t n_freqs  = n_fft / 2u + 1u;
     const uint32_t pad      = n_fft / 2u;
     const uint64_t n_frames64 = (uint64_t)(n_samples / (size_t)hop) + 1ULL;
-    if (n_frames64 == 0ULL || n_frames64 > (uint64_t)CED_MAX_FRAMES) return Q4_AUD_ERR_ARG;
+    if (n_frames64 == 0ULL || n_frames64 > (uint64_t)CED_MAX_FRAMES) {
+        free(pad_heap);
+        return Q4_AUD_ERR_ARG;
+    }
     const uint32_t n_frames = (uint32_t)n_frames64;
     const uint32_t ps       = ctx->patch_size;
     const uint32_t pst      = ctx->patch_stride;
@@ -739,6 +762,7 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
     size_t mel_elems = 0u, mel_bytes = 0u;
     if (!ced_mul_size_ok((size_t)n_mels, (size_t)mel_t, &mel_elems) ||
         !ced_mul_size_ok(mel_elems, sizeof(float), &mel_bytes)) {
+        free(pad_heap);
         return Q4_AUD_ERR_OOM;
     }
 
@@ -752,6 +776,7 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
     if (!ced_mul_u32_ok(f_patches, t_patches, &n_tok) ||
         !ced_mul_u32_ok(ps, ps, &patch_k) ||
         H == 0u || D == 0u || D > 4096u || (D % H) != 0u || n_tok == 0u || n_tok > 4096u) {
+        free(pad_heap);
         return Q4_AUD_ERR_FORMAT;
     }
     const uint32_t HD        = D / H;
@@ -767,6 +792,7 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
         !ced_mul_size_ok(qkv_elems, sizeof(float), &qkv_b) ||
         !ced_mul_size_ok((size_t)n_tok, (size_t)M_mlp, &mlp_e) ||
         !ced_mul_size_ok(mlp_e, sizeof(float), &mlp_b)) {
+        free(pad_heap);
         return Q4_AUD_ERR_OOM;
     }
 
@@ -799,6 +825,7 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
                            ced_ensure_f32(&mctx->ws_scores, &mctx->ws_scores_cap, sc_elems);
         if (!ok_ws) {
             pthread_mutex_unlock(&mctx->ws_mu);
+            free(pad_heap);
             return Q4_AUD_ERR_OOM;
         }
         fft_plan = mctx->fft_plan;
@@ -837,6 +864,7 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
             free(mel); free(re); free(pwr); free(x_patch); free(tokens); free(h_buf);
             free(qkv_buf); free(attn_out); free(proj_out); free(mlp_buf);
             free(scores); free(pooled); free(logits);
+            free(pad_heap);
             return Q4_AUD_ERR_OOM;
         }
     }
@@ -864,6 +892,7 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
                 free(qkv_buf); free(attn_out); free(proj_out); free(mlp_buf);
                 free(scores); free(pooled); free(logits);
             }
+            free(pad_heap);
             return frc;
         }
         for (uint32_t m = 0u; m < n_mels; m++) {
@@ -972,6 +1001,7 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
         free(qkv_buf); free(attn_out); free(proj_out); free(mlp_buf);
         free(scores); free(pooled); free(logits);
     }
+    free(pad_heap);
     return Q4_AUD_OK;
 }
 

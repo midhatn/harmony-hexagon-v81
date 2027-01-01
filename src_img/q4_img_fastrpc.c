@@ -328,6 +328,11 @@ const char *q4_img_dsp_arch_backend_name(uint32_t arch_rev) {
     return "hexagon-v79";
 }
 
+bool q4_img_dsp_arch_allows_fp8_hvx(uint32_t arch_rev) {
+    /* Hard-ban SM8750/v79 HVX FP8 (hexagon-sdk#1 all-zeros bug); permit v81/v85+ only. */
+    return normalize_dsp_arch_rev(arch_rev) >= 0x81u;
+}
+
 q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t *out_caps) {
     q4_img_fastrpc_t *rpc = (q4_img_fastrpc_t *)calloc(1u, sizeof(*rpc));
     if (!rpc) return NULL;
@@ -1166,6 +1171,12 @@ int q4_img_fastrpc_gemm(q4_img_fastrpc_t *rpc, const q4_img_gemm_params_t *p, ui
     int ready = check_rpc_compute_ready(rpc);
     if (ready != Q4_IMG_OK) return ready;
     if (!rpc->handle_open) return Q4_IMG_ERR_DSP;
+    /* Hard-ban SM8750/v79 HVX FP8 (hexagon-sdk#1): force clean CPU fallback on arch < v81 */
+    if (p->w.qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 &&
+        (p->flags & Q4_IMG_OP_FLAG_REF_C) == 0u &&
+        !q4_img_dsp_arch_allows_fp8_hvx(rpc->caps.arch_rev)) {
+        return Q4_IMG_ERR_DSP;
+    }
     int32 st = -1; uint64 pc = 0ULL;
     AEEResult r = q4_img_dsp_gemm(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
     return dispatch_dsp_rc(rpc, r, st, pc, out_pcycles);

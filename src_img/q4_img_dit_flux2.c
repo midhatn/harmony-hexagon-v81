@@ -3147,9 +3147,15 @@ static int f2_t1_gemm_dispatch(q4_img_flux2_dit_t *d,
                                uint64_t *io_pc) {
     const uint32_t N = td->dims[0], K = td->dims[1];
     const bool k_ok = (td->qtype == (uint16_t)Q4_QT_BF16) ? ((K & 31u) == 0u) : ((K & 63u) == 0u);
+    bool fp8_dsp_ok = (td->qtype != (uint16_t)Q4_IMG_QT_FP8_E4M3);
+    if (!fp8_dsp_ok && d->rpc != NULL) {
+        q4_img_dsp_caps_t caps;
+        q4_img_fastrpc_get_caps(d->rpc, &caps);
+        fp8_dsp_ok = q4_img_dsp_arch_allows_fp8_hvx(caps.arch_rev);
+    }
     const bool qt_ok = (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
                         td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
-                        td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
+                        (td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 && fp8_dsp_ok) ||
                         td->qtype == (uint16_t)Q4_QT_BF16);
     if (d->rpc && w_va != 0ULL && x_va != 0ULL && y_va != 0ULL && qt_ok && k_ok && (N & 31u) == 0u) {
         q4_img_gemm_params_t gp;

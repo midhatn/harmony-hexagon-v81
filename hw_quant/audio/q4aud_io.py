@@ -50,8 +50,10 @@ MODEL_KIND_AUDAR_TTS_NEUCODEC = 4
 MODEL_KIND_SUPERTONIC3 = 5
 MODEL_KIND_AV_CED_TINY = 6
 MODEL_KIND_AV_CAMPP = 7
-MODEL_KIND_AV_YUNET = 8
+MODEL_KIND_AV_YUNET = 8  # Retired in v5.0 (WIDER FACE); rejected fail-closed by C11 loader
 MODEL_KIND_AV_LRASD = 9
+MODEL_KIND_AV_FACEDET = 10  # metrika-labs/FaceDetector-small (Apache-2.0, Open Images)
+MODEL_KIND_TINYASR = 11     # TelegramMessenger/TinyASR Zipformer2-TDT 12-dialect AR (Apache-2.0)
 
 QT_F32 = 0
 QT_F16 = 1
@@ -697,6 +699,8 @@ def read_and_verify_q4aud(
         MODEL_KIND_AV_CAMPP,
         MODEL_KIND_AV_YUNET,
         MODEL_KIND_AV_LRASD,
+        MODEL_KIND_AV_FACEDET,
+        MODEL_KIND_TINYASR,
     ):
         raise ValueError(f"Unknown model_kind {hdr.model_kind}")
     if unp[9] != 0:

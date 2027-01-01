@@ -34,6 +34,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_audio_vad.c"
     "${SCRIPT_DIR}/q4_audio_pipeline.c"
     "${SCRIPT_DIR}/q4_asr_cohere2.c"
+    "${SCRIPT_DIR}/q4_asr_tinyasr.c"
     "${SCRIPT_DIR}/q4_audio_engine.c"
     "${SCRIPT_DIR}/q4_eager_duplex.c"
 )

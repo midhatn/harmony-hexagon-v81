@@ -59,7 +59,7 @@ static void print_usage(const char *prog) {
             "Options:\n"
             "  --ced <path.q4aud>         CED-Tiny event tagger + speech-VAD gate\n"
             "  --campp <path.q4aud>       3D-Speaker CAM++ speaker embedder\n"
-            "  --yunet <path.q4aud>       YuNet 5-landmark face detector\n"
+            "  --facedet <path.q4aud>     metrika-labs/FaceDetector-small Apache-2.0 (alias: --yunet)\n"
             "  --lrasd <path.q4aud>       LR-ASD active speaker scorer\n"
             "  --video-raw WxHxC:path     Raw 25 fps video frames for cluster-anchored 2x1.0s bursts\n"
             "  --burst SPK:TMS:WxHxC:path Explicit 1.0s burst raw frames (repeatable, max 16)\n"
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
             ced_path = argv[++i];
         } else if (strcmp(argv[i], "--campp") == 0 && i + 1 < argc) {
             campp_path = argv[++i];
-        } else if (strcmp(argv[i], "--yunet") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--facedet") == 0 || strcmp(argv[i], "--yunet") == 0) && i + 1 < argc) {
             yunet_path = argv[++i];
         } else if (strcmp(argv[i], "--lrasd") == 0 && i + 1 < argc) {
             lrasd_path = argv[++i];
@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
             probe_ced = true;
         } else if (strcmp(argv[i], "--probe-campp") == 0) {
             probe_campp = true;
-        } else if (strcmp(argv[i], "--probe-yunet") == 0) {
+        } else if (strcmp(argv[i], "--probe-facedet") == 0 || strcmp(argv[i], "--probe-yunet") == 0) {
             probe_yunet = true;
         } else if (strcmp(argv[i], "--probe-lrasd") == 0) {
             probe_lrasd = true;

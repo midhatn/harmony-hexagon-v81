@@ -415,7 +415,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeGetCapabilities(
         snprintf(buf, sizeof(buf), "{\"ready\":false}");
     } else {
         snprintf(buf, sizeof(buf),
-                 "{\"ready\":true,\"ced\":%s,\"campp\":%s,\"yunet\":%s,\"lrasd\":%s,\"embed_dim\":%u,\"n_classes\":%u}",
+                 "{\"ready\":true,\"ced\":%s,\"campp\":%s,\"facedet\":%s,\"lrasd\":%s,\"embed_dim\":%u,\"n_classes\":%u}",
                  eng->ced ? "true" : "false",
                  eng->campp ? "true" : "false",
                  eng->yunet ? "true" : "false",
