@@ -252,15 +252,20 @@ static inline int32_t q4_dcvs_apply_active_profile(q4_dcvs_mgr_t *m, uint32_t ta
 
     if (m->ops.set_dcvs_profile) {
         rc = m->ops.set_dcvs_profile(m->ops_ctx, m->session_flags, want_latency, &prof);
-    } else if (m->ops.set_dcvs_active) {
-        rc = m->ops.set_dcvs_active(m->ops_ctx, m->session_flags, want_latency);
+        m->bus_corner  = prof.bus_corner;
+        m->core_corner = prof.core_corner;
+        m->dcvs_corner = prof.core_corner;
+    } else {
+        if (m->ops.set_dcvs_active) {
+            rc = m->ops.set_dcvs_active(m->ops_ctx, m->session_flags, want_latency);
+        }
+        /* Legacy set_dcvs_active always votes Bus=MAX / Core=MAX (keep telemetry honest). */
+        m->bus_corner  = Q4_DCVS_CORNER_MAX;
+        m->core_corner = Q4_DCVS_CORNER_MAX;
+        m->dcvs_corner = Q4_DCVS_CORNER_MAX;
     }
     m->dcvs_active       = 1u;
     m->active_power_mode = prof.power_mode;
-    m->bus_corner        = prof.bus_corner;
-    m->core_corner       = prof.core_corner;
-    m->hmx_corner        = prof.hmx_corner;
-    m->dcvs_corner       = prof.core_corner;
 
     if (want_latency) {
         m->dcvs_latency_voted = 1u;
@@ -296,16 +301,26 @@ static inline int32_t q4_dcvs_apply_active_profile(q4_dcvs_mgr_t *m, uint32_t ta
         if (prof.power_mode != Q4_POWER_MODE_TURBO) {
             if (m->ops.set_hmx_corner) {
                 (void)m->ops.set_hmx_corner(m->ops_ctx, &prof);
+                m->hmx_corner = prof.hmx_pick_default ? Q4_DCVS_CORNER_DISABLE : prof.hmx_corner;
             } else if (prof.hmx_pick_default && m->ops.set_hmx_clock) {
                 (void)m->ops.set_hmx_clock(m->ops_ctx, 0);
+                m->hmx_corner = Q4_DCVS_CORNER_DISABLE;
+            } else {
+                m->hmx_corner = Q4_DCVS_CORNER_MAX;
             }
+        } else {
+            m->hmx_corner = Q4_DCVS_CORNER_MAX;
         }
     } else if (m->ops.set_hmx_corner) {
         (void)m->ops.set_hmx_corner(m->ops_ctx, &prof);
         m->hmx_clock_voted = 1u;
+        m->hmx_corner = prof.hmx_pick_default ? Q4_DCVS_CORNER_DISABLE : prof.hmx_corner;
     } else {
         if (m->ops.set_hmx_clock) {
             (void)m->ops.set_hmx_clock(m->ops_ctx, prof.hmx_pick_default ? 0 : 1);
+            m->hmx_corner = prof.hmx_pick_default ? Q4_DCVS_CORNER_DISABLE : Q4_DCVS_CORNER_MAX;
+        } else {
+            m->hmx_corner = Q4_DCVS_CORNER_MAX;
         }
         m->hmx_clock_voted = 1u;
     }
@@ -340,6 +355,15 @@ static inline int32_t q4_dcvs_apply_release_votes(q4_dcvs_mgr_t *m) {
     if (m->hmx_clock_voted) {
         if (m->ops.set_hmx_clock) {
             (void)m->ops.set_hmx_clock(m->ops_ctx, 0);
+        } else if (m->ops.set_hmx_corner) {
+            q4_dcvs_profile_t rel_prof;
+            memset(&rel_prof, 0, sizeof(rel_prof));
+            rel_prof.power_mode       = Q4_POWER_MODE_DEEP_SLEEP;
+            rel_prof.bus_corner       = Q4_DCVS_CORNER_DISABLE;
+            rel_prof.core_corner      = Q4_DCVS_CORNER_DISABLE;
+            rel_prof.hmx_corner       = Q4_DCVS_CORNER_DISABLE;
+            rel_prof.hmx_pick_default = 1u;
+            (void)m->ops.set_hmx_corner(m->ops_ctx, &rel_prof);
         }
         m->hmx_clock_voted = 0u;
     }

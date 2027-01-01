@@ -392,11 +392,20 @@ void q4_thermal_guard_plan_cdsp(q4_thermal_guard_t *g,
         return;
     }
 
+    /* Serialize thermal sampling, tier evaluation, callback dispatch, and state commit under
+     * cdsp_cb_mu (strict lock order: cdsp_cb_mu -> headroom_mu). Guarantees:
+     *   1. q4_thermal_guard_set_cdsp_cb(g, NULL, NULL) waits for any in-flight cb (0 cb_user UAF).
+     *   2. Concurrent callers cannot reorder thermal-cliff RPC delivery.
+     *   3. Non-zero cb return leaves last_cdsp_tier/last_cdsp_power_mode uncommitted so retries run. */
+    pthread_mutex_lock(&g->cdsp_cb_mu);
+
     const int32_t st = q4_thermal_guard_status(g);
     const float   hr = q4_thermal_guard_headroom_10s(g);
 
     const q4_thermal_cdsp_tier_t prev_tier =
         (q4_thermal_cdsp_tier_t)atomic_load_explicit(&g->last_cdsp_tier, memory_order_acquire);
+    const uint32_t prev_mode =
+        atomic_load_explicit(&g->last_cdsp_power_mode, memory_order_acquire);
     const q4_thermal_cdsp_tier_t next_tier =
         q4_thermal_guard_eval_cdsp_tier(st, hr, prev_tier);
 
@@ -428,22 +437,22 @@ void q4_thermal_guard_plan_cdsp(q4_thermal_guard_t *g,
             break;
     }
 
-    const uint32_t prev_mode = atomic_exchange_explicit(&g->last_cdsp_power_mode, mode, memory_order_acq_rel);
-    atomic_store_explicit(&g->last_cdsp_tier, (uint32_t)next_tier, memory_order_release);
-    const bool changed = (prev_mode != mode) || (prev_tier != next_tier);
-
-    if (changed) {
-        atomic_fetch_add_explicit(&g->stat_cdsp_transitions, 1ULL, memory_order_relaxed);
-        q4_thermal_cdsp_mode_cb_t cb = NULL;
-        void *cb_user = NULL;
-        pthread_mutex_lock(&g->cdsp_cb_mu);
-        cb      = g->cdsp_cb;
-        cb_user = g->cdsp_cb_user;
-        pthread_mutex_unlock(&g->cdsp_cb_mu);
-        if (cb) {
-            (void)cb(mode, cb_user);
+    const bool want_change = (prev_mode != mode) || (prev_tier != next_tier);
+    bool changed = false;
+    if (want_change) {
+        int32_t cb_rc = 0;
+        if (g->cdsp_cb) {
+            cb_rc = g->cdsp_cb(mode, g->cdsp_cb_user);
+        }
+        if (cb_rc == 0) {
+            atomic_store_explicit(&g->last_cdsp_power_mode, mode, memory_order_release);
+            atomic_store_explicit(&g->last_cdsp_tier, (uint32_t)next_tier, memory_order_release);
+            atomic_fetch_add_explicit(&g->stat_cdsp_transitions, 1ULL, memory_order_relaxed);
+            changed = true;
         }
     }
+
+    pthread_mutex_unlock(&g->cdsp_cb_mu);
 
     local.tier              = next_tier;
     local.cdsp_power_mode   = mode;

@@ -85,7 +85,9 @@ static void fastrpc_dl_load_once(void) {
         const char *cand = k_candidates[i];
         void *h = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
         if (!h) {
-            Q4_FRPC_LOGW("dlopen(%s) failed: %s", cand, dlerror() ? dlerror() : "unknown");
+            const char *dlerr = dlerror();
+            (void)dlerr;
+            Q4_FRPC_LOGW("dlopen(%s) failed: %s", cand, dlerr ? dlerr : "unknown");
             continue;
         }
 
