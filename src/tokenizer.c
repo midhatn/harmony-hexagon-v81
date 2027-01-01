@@ -1564,7 +1564,8 @@ static void trim_span(const char *s, const char **out_p, size_t *out_len) {
  *     assistant:             <|im_start|>assistant\n<think>{reasoning}</think>{content}<|im_end|>\n
  *     tool:                  <|im_start|>tool\n{content}\n<|im_end|>\n
  *   if add_generation_prompt:
- *     <|im_start|>assistant\n<think>  (+ </think> if effort == off)
+ *     <|im_start|>assistant\n<think>  (+ </think> if effort == off,
+ *                                      + dynamic "\n" if q4_think_open_newline_default(effort))
  */
 int32_t q4_tok_apply_chat_template(const q4_tokenizer_t *tok,
                                    const q4_chat_msg_t *msgs, size_t n_msgs,
@@ -1633,6 +1634,10 @@ int32_t q4_tok_apply_chat_template(const q4_tokenizer_t *tok,
         id_vec_push(&v, tok->think_open_id);
         if (effort == Q4_THINK_OFF) {
             id_vec_push(&v, tok->think_close_id);
+        } else if (q4_think_open_newline_default(effort) &&
+                   v.len > 0u && v.data[v.len - 1u] == tok->think_open_id) {
+            /* vllm-ascend#29435: dynamic tokenizer-encoded "\n" (NEVER hardcode 198). */
+            id_vec_push_text(&v, tok, "\n", 1);
         }
     }
 
@@ -1696,6 +1701,32 @@ static void id_vec_push_repeat(id_vec_t *v, int32_t id, uint32_t count) {
     for (uint32_t i = 0; i < count; i++) v->data[v->len++] = id;
 }
 
+static bool tok_strieq_ascii(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool q4_think_open_newline_default(q4_think_effort_t effort) {
+    if (effort == Q4_THINK_OFF) return false;
+    const char *env = getenv("Q4_THINK_OPEN_NEWLINE");
+    if (!env || !env[0]) return false;
+    if (strcmp(env, "1") == 0 || tok_strieq_ascii(env, "true") ||
+        tok_strieq_ascii(env, "on") || tok_strieq_ascii(env, "yes")) {
+        return true;
+    }
+    if (tok_strieq_ascii(env, "high_only") || tok_strieq_ascii(env, "high")) {
+        return (effort == Q4_THINK_HIGH || effort == Q4_THINK_XHIGH);
+    }
+    return false;
+}
+
 void q4_chat_encode_opts_default(q4_chat_encode_opts_t *opts) {
     if (!opts) return;
     memset(opts, 0, sizeof(*opts));
@@ -1704,6 +1735,7 @@ void q4_chat_encode_opts_default(q4_chat_encode_opts_t *opts) {
     opts->add_generation_prompt = true;
     opts->reorder_tool_results  = true;
     opts->tool_choice           = Q4_TOOL_CHOICE_AUTO;
+    opts->think_open_newline    = false;
 }
 
 int q4_resolve_thinking_controls(bool has_en, bool en,
@@ -2109,6 +2141,10 @@ int32_t q4_tok_encode_chat_ex(const q4_tokenizer_t *tok,
                 id_vec_push(&v, tok->tool_open_id);
                 id_vec_push_seg(&v, tok, "\n", 1, false);
             }
+        } else if ((opts->think_open_newline || q4_think_open_newline_default(eff)) &&
+                   v.len > 0u && v.data[v.len - 1u] == tok->think_open_id) {
+            /* vllm-ascend#29435: dynamic tokenizer-encoded "\n" (NEVER hardcode 198). */
+            id_vec_push_seg(&v, tok, "\n", 1, false);
         }
     }
 

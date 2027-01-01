@@ -31,6 +31,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -1750,11 +1751,47 @@ int64_t q4_ple_row_lru_warm_seed_tokens(q4_ple_row_lru_t *lru,
 _Static_assert(sizeof(q4_warmseed_v1_header_t) == Q4_WARMSEED_HEADER_BYTES,
                "q4_warmseed_v1_header_t must be exactly 16 bytes");
 
+static _Atomic uint64_t g_hp_warmseed_tmp_seq = 0ULL;
+
+static void hp_fsync_parent_dir_best_effort(const char *path) {
+    if (!path || !path[0]) return;
+    const char *slash = strrchr(path, '/');
+    char *dir_buf = NULL;
+    const char *dir_path = ".";
+    if (slash) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen == 0u) {
+            dir_path = "/";
+        } else {
+            dir_buf = (char *)malloc(dlen + 1u);
+            if (!dir_buf) return;
+            memcpy(dir_buf, path, dlen);
+            dir_buf[dlen] = '\0';
+            dir_path = dir_buf;
+        }
+    }
+#ifdef O_DIRECTORY
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | Q4_HP_O_CLOEXEC);
+#else
+    int dfd = open(dir_path, O_RDONLY | Q4_HP_O_CLOEXEC);
+#endif
+    free(dir_buf);
+    if (dfd < 0) return;
+    (void)fsync(dfd);
+    (void)close(dfd);
+}
+
 int q4_warmseed_v1_write_file(const char *path,
                               const uint32_t *row_ids,
                               uint32_t count) {
     if (!path || !path[0] || (count > 0u && !row_ids) || count > Q4_WARMSEED_MAX_COUNT) {
         return Q4_HOTPIN_ERR_ARG;
+    }
+
+    /* Fail closed if target already exists as a symlink or non-regular file (P1-8). */
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode)) {
+        return Q4_HOTPIN_ERR_IO;
     }
 
     const size_t payload_bytes = (size_t)count * sizeof(uint32_t);
@@ -1775,14 +1812,37 @@ int q4_warmseed_v1_write_file(const char *path,
     hp_wr_u32_le(hdr_buf + 8u,  count);
     hp_wr_u32_le(hdr_buf + 12u, crc);
 
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY | Q4_HP_O_NOFOLLOW | Q4_HP_O_NONBLOCK | Q4_HP_O_CLOEXEC, 0600);
+    /* Issue #410: atomic write to <path>.tmp.<pid>.<seq> + fsync + rename + dir fsync. */
+    const size_t path_len = strlen(path);
+    const size_t tmp_cap  = path_len + 64u;
+    char *tmp_path = (char *)malloc(tmp_cap);
+    if (!tmp_path) {
+        free(payload);
+        return Q4_HOTPIN_ERR_OOM;
+    }
+    const long pid = (long)getpid();
+    const uint64_t seq = atomic_fetch_add_explicit(&g_hp_warmseed_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    int pn = snprintf(tmp_path, tmp_cap, "%s.tmp.%ld.%llu",
+                      path, pid, (unsigned long long)seq);
+    if (pn <= 0 || (size_t)pn >= tmp_cap) {
+        free(tmp_path);
+        free(payload);
+        return Q4_HOTPIN_ERR_IO;
+    }
+
+    int fd = open(tmp_path,
+                  O_CREAT | O_EXCL | O_WRONLY | Q4_HP_O_NOFOLLOW | Q4_HP_O_NONBLOCK | Q4_HP_O_CLOEXEC,
+                  0600);
     if (fd < 0) {
+        free(tmp_path);
         free(payload);
         return Q4_HOTPIN_ERR_IO;
     }
     struct stat wst;
     if (fstat(fd, &wst) != 0 || !S_ISREG(wst.st_mode)) {
         close(fd);
+        (void)unlink(tmp_path);
+        free(tmp_path);
         free(payload);
         return Q4_HOTPIN_ERR_IO;
     }
@@ -1791,9 +1851,25 @@ int q4_warmseed_v1_write_file(const char *path,
     if (rc == Q4_HOTPIN_OK && payload_bytes > 0u) {
         rc = hp_pwrite_full(fd, payload, payload_bytes, (uint64_t)sizeof(hdr_buf));
     }
+    if (rc == Q4_HOTPIN_OK && fsync(fd) != 0) {
+        rc = Q4_HOTPIN_ERR_IO;
+    }
     if (close(fd) != 0 && rc == Q4_HOTPIN_OK) {
         rc = Q4_HOTPIN_ERR_IO;
     }
+    if (rc == Q4_HOTPIN_OK) {
+        if (lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode)) {
+            rc = Q4_HOTPIN_ERR_IO;
+        } else if (rename(tmp_path, path) != 0) {
+            rc = Q4_HOTPIN_ERR_IO;
+        }
+    }
+    if (rc != Q4_HOTPIN_OK) {
+        (void)unlink(tmp_path);
+    } else {
+        hp_fsync_parent_dir_best_effort(path);
+    }
+    free(tmp_path);
     free(payload);
     return rc;
 }

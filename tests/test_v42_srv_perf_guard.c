@@ -65,10 +65,14 @@ static int g_fail = 0;
     }                                                                        \
 } while (0)
 
-static uint64_t now_ms(void) {
+static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t now_ms(void) {
+    return now_ns() / 1000000ULL;
 }
 
 static uint32_t test_crc32(const void *data, size_t len) {
@@ -278,79 +282,125 @@ static void test_300_2_agent_pool_shared_slot_races(void) {
 }
 
 /* =========================================================================
- * 3. #300.4: Cubic EOF DoS & Quadratic FSM_STREAM_STR_VAL rescan
+ * 3. #300.4 / #401: Cubic EOF DoS & Quadratic FSM_STREAM_STR_VAL rescan
+ *    Falsifiable multi-scale O(N) scaling check across 8x size (K=2000 vs 16000)
  * ========================================================================= */
-static void test_300_4_tool_call_linear_complexity(void) {
-    printf("[3/11] #300.4 tool_call.c O(N) EOF stack & O(N) FSM_STREAM_STR_VAL...\n");
-    const size_t K = 2000u;
+static uint64_t run_300_4_eof_once(size_t K, bool *out_ok) {
     const char *unclosed = "<tool_call>\n<function=x>\n</function>\n";
     const size_t ulen = strlen(unclosed);
     const char *tail_real = "<tool_call>\n<function=real_fn>\n<parameter=msg>\nhello\n</parameter>\n</function>\n</tool_call>";
     const size_t tlen = strlen(tail_real);
     char *big = (char *)malloc(K * ulen + tlen + 1u);
-    CHECK(big != NULL, "#300.4 alloc K=2000 EOF payload");
-    if (big) {
-        for (size_t i = 0u; i < K; i++) memcpy(big + i * ulen, unclosed, ulen);
-        memcpy(big + K * ulen, tail_real, tlen + 1u);
+    if (!big) { *out_ok = false; return 0ULL; }
+    for (size_t i = 0u; i < K; i++) memcpy(big + i * ulen, unclosed, ulen);
+    memcpy(big + K * ulen, tail_real, tlen + 1u);
 
-        q4_tool_detector_cfg_t dcfg;
-        q4_tool_detector_cfg_default(&dcfg);
-        dcfg.token_id_anchored = false;
-        dcfg.stream_args       = false;
-        q4_tool_detector_t *det = q4_tool_detector_create(&dcfg);
-        CHECK(det != NULL, "#300.4 create text-mode detector");
-        if (det) {
-            uint64_t t0 = now_ms();
-            q4_tool_detector_push_text(det, big, K * ulen + tlen);
-            q4_tool_detector_finish(det, false);
-            uint64_t dt = now_ms() - t0;
-            CHECK(dt < 500ULL, "#300.4 K=2000 unclosed EOF scan completes in linear time (<500 ms)");
-            CHECK(q4_tool_detector_call_count(det) == 1u,
-                  "#300.4 BUG-2b preserves final real tool call after K=2000 unclosed opens");
-            const q4_tool_call_item_t *it = q4_tool_detector_call(det, 0u);
-            CHECK(it && it->name && strcmp(it->name, "real_fn") == 0 &&
-                  it->arguments_json && strstr(it->arguments_json, "\"hello\"") != NULL,
-                  "#300.4 parsed final real_fn({msg:hello}) accurately");
-            q4_tool_detector_destroy(det);
-        }
-        free(big);
-    }
+    q4_tool_detector_cfg_t dcfg;
+    q4_tool_detector_cfg_default(&dcfg);
+    dcfg.token_id_anchored = false;
+    dcfg.stream_args       = false;
+    q4_tool_detector_t *det = q4_tool_detector_create(&dcfg);
+    if (!det) { free(big); *out_ok = false; return 0ULL; }
 
-    /* Streaming FSM_STREAM_STR_VAL with M=2000 embedded </parameter> tokens */
-    const size_t M = 2000u;
+    uint64_t t0 = now_ns();
+    q4_tool_detector_push_text(det, big, K * ulen + tlen);
+    q4_tool_detector_finish(det, false);
+    uint64_t dt_ns = now_ns() - t0;
+
+    const q4_tool_call_item_t *it = q4_tool_detector_call(det, 0u);
+    *out_ok = (q4_tool_detector_call_count(det) == 1u &&
+               it != NULL && it->name != NULL && strcmp(it->name, "real_fn") == 0 &&
+               it->arguments_json != NULL && strstr(it->arguments_json, "\"hello\"") != NULL);
+    q4_tool_detector_destroy(det);
+    free(big);
+    return dt_ns;
+}
+
+static uint64_t run_300_4_stream_once(size_t M, bool *out_ok) {
     const char *p_hdr = "\n<function=stream_fn>\n<parameter=body>\n";
     const char *p_rep = "x</parameter>y\n";
     const char *p_end = "</parameter>\n</function>\n";
     size_t slen = strlen(p_hdr) + M * strlen(p_rep) + strlen(p_end);
     char *sbuf = (char *)malloc(slen + 1u);
-    CHECK(sbuf != NULL, "#300.4 alloc M=2000 streaming payload");
-    if (sbuf) {
-        size_t off = 0u;
-        memcpy(sbuf + off, p_hdr, strlen(p_hdr)); off += strlen(p_hdr);
-        for (size_t i = 0u; i < M; i++) { memcpy(sbuf + off, p_rep, strlen(p_rep)); off += strlen(p_rep); }
-        memcpy(sbuf + off, p_end, strlen(p_end) + 1u);
+    if (!sbuf) { *out_ok = false; return 0ULL; }
+    size_t off = 0u;
+    memcpy(sbuf + off, p_hdr, strlen(p_hdr)); off += strlen(p_hdr);
+    for (size_t i = 0u; i < M; i++) { memcpy(sbuf + off, p_rep, strlen(p_rep)); off += strlen(p_rep); }
+    memcpy(sbuf + off, p_end, strlen(p_end) + 1u);
 
-        q4_tool_detector_cfg_t dcfg;
-        q4_tool_detector_cfg_default(&dcfg);
-        dcfg.token_id_anchored = true;
-        dcfg.stream_args       = true;
-        dcfg.tok_tool_open     = 248058;
-        dcfg.tok_tool_close    = 248059;
-        q4_tool_detector_t *det = q4_tool_detector_create(&dcfg);
-        CHECK(det != NULL, "#300.4 create streaming detector");
-        if (det) {
-            uint64_t t0 = now_ms();
-            (void)q4_tool_detector_push_token(det, 248058, 2, "<tool_call>", 11u);
-            (void)q4_tool_detector_push_token(det, 100, 2, sbuf, slen);
-            (void)q4_tool_detector_push_token(det, 248059, 2, "</tool_call>", 12u);
-            q4_tool_detector_finish(det, false);
-            uint64_t dt = now_ms() - t0;
-            CHECK(dt < 500ULL, "#300.4 M=2000 FSM_STREAM_STR_VAL scan completes in linear time (<500 ms)");
-            CHECK(q4_tool_detector_call_count(det) == 1u, "#300.4 streaming call parsed cleanly");
-            q4_tool_detector_destroy(det);
-        }
-        free(sbuf);
+    q4_tool_detector_cfg_t dcfg;
+    q4_tool_detector_cfg_default(&dcfg);
+    dcfg.token_id_anchored = true;
+    dcfg.stream_args       = true;
+    dcfg.tok_tool_open     = 248058;
+    dcfg.tok_tool_close    = 248059;
+    q4_tool_detector_t *det = q4_tool_detector_create(&dcfg);
+    if (!det) { free(sbuf); *out_ok = false; return 0ULL; }
+
+    uint64_t t0 = now_ns();
+    (void)q4_tool_detector_push_token(det, 248058, 2, "<tool_call>", 11u);
+    (void)q4_tool_detector_push_token(det, 100, 2, sbuf, slen);
+    (void)q4_tool_detector_push_token(det, 248059, 2, "</tool_call>", 12u);
+    q4_tool_detector_finish(det, false);
+    uint64_t dt_ns = now_ns() - t0;
+
+    const q4_tool_call_item_t *it = q4_tool_detector_call(det, 0u);
+    *out_ok = (q4_tool_detector_call_count(det) == 1u &&
+               it != NULL && it->name != NULL && strcmp(it->name, "stream_fn") == 0);
+    q4_tool_detector_destroy(det);
+    free(sbuf);
+    return dt_ns;
+}
+
+static uint64_t median3_u64(uint64_t a, uint64_t b, uint64_t c) {
+    if (a > b) { uint64_t t = a; a = b; b = t; }
+    if (b > c) { uint64_t t = b; b = c; c = t; }
+    if (a > b) { uint64_t t = a; a = b; b = t; }
+    return b;
+}
+
+static void test_300_4_tool_call_linear_complexity(void) {
+    printf("[3/11] #300.4/#401 tool_call.c O(N) EOF stack & O(N) FSM_STREAM_STR_VAL scaling (8x)...\n");
+    /* Warmup + median-of-3 across 8x input growth (2000 -> 16000): O(N)=~8x, O(N^2)=~64x */
+    bool ok_w = false;
+    (void)run_300_4_eof_once(2000u, &ok_w);
+    CHECK(ok_w, "#300.4 BUG-2b preserves final real_fn({msg:hello}) after K=2000 unclosed opens");
+
+    bool ok_lo[3] = { false, false, false };
+    bool ok_hi[3] = { false, false, false };
+    uint64_t t_lo[3], t_hi[3];
+    for (int r = 0; r < 3; r++) {
+        t_lo[r] = run_300_4_eof_once(2000u, &ok_lo[r]);
+        t_hi[r] = run_300_4_eof_once(16000u, &ok_hi[r]);
     }
+    uint64_t med_lo = median3_u64(t_lo[0], t_lo[1], t_lo[2]);
+    uint64_t med_hi = median3_u64(t_hi[0], t_hi[1], t_hi[2]);
+    /* Floor denominator at 100 us to prevent sub-millisecond timer noise flakes while catching 64x O(N^2) */
+    double eof_ratio = (double)med_hi / (double)(med_lo > 100000ULL ? med_lo : 100000ULL);
+    CHECK(ok_lo[0] && ok_lo[1] && ok_lo[2] && ok_hi[0] && ok_hi[1] && ok_hi[2],
+          "#300.4/#401 parsed final real_fn({msg:hello}) accurately at K=2000 & K=16000");
+    CHECK(med_hi < 500000000ULL && eof_ratio < 24.0,
+          "#300.4/#401 K=2000->16000 (8x) unclosed EOF scan scales linearly (ratio < 24x, <500 ms)");
+
+    /* Streaming FSM_STREAM_STR_VAL across 8x input growth (M=2000 -> 16000) */
+    bool sok_w = false;
+    (void)run_300_4_stream_once(2000u, &sok_w);
+    CHECK(sok_w, "#300.4 streaming call parsed cleanly at M=2000");
+
+    bool sok_lo[3] = { false, false, false };
+    bool sok_hi[3] = { false, false, false };
+    uint64_t st_lo[3], st_hi[3];
+    for (int r = 0; r < 3; r++) {
+        st_lo[r] = run_300_4_stream_once(2000u, &sok_lo[r]);
+        st_hi[r] = run_300_4_stream_once(16000u, &sok_hi[r]);
+    }
+    uint64_t smed_lo = median3_u64(st_lo[0], st_lo[1], st_lo[2]);
+    uint64_t smed_hi = median3_u64(st_hi[0], st_hi[1], st_hi[2]);
+    double st_ratio = (double)smed_hi / (double)(smed_lo > 100000ULL ? smed_lo : 100000ULL);
+    CHECK(sok_lo[0] && sok_lo[1] && sok_lo[2] && sok_hi[0] && sok_hi[1] && sok_hi[2],
+          "#300.4/#401 streaming call parsed cleanly at M=2000 & M=16000");
+    CHECK(smed_hi < 500000000ULL && st_ratio < 24.0,
+          "#300.4/#401 M=2000->16000 (8x) FSM_STREAM_STR_VAL scales linearly (ratio < 24x, <500 ms)");
 }
 
 /* =========================================================================

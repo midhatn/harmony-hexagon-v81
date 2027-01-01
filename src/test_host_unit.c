@@ -15801,10 +15801,10 @@ static void test_v110_phase1_zero_stall_ecache(void) {
 
 /* ---- #850: P0 NG-ISA-10 64B Cacheline Coherency & P1 Sequential Slab-Pack / Async Flush Tests ---- */
 typedef struct dsp_clobber_sim_arg {
-    q4_exp_slot_t *sh_slots;
-    uint32_t       even_slot;
-    _Atomic bool   stop;
-    uint64_t       flushes;
+    q4_exp_slot_t   *sh_slots;
+    uint32_t         even_slot;
+    _Atomic bool     stop;
+    _Atomic uint64_t flushes;
 } dsp_clobber_sim_arg_t;
 
 static void *dsp_64b_clobber_sim_thread(void *varg) {
@@ -15817,7 +15817,7 @@ static void *dsp_64b_clobber_sim_thread(void *varg) {
         if (line_copy[0].ref_count > 0u) line_copy[0].ref_count--;
         usleep(10);
         memcpy(&a->sh_slots[a->even_slot], line_copy, 64u);
-        a->flushes++;
+        atomic_fetch_add_explicit(&a->flushes, 1ULL, memory_order_release);
     }
     return NULL;
 }
@@ -15906,7 +15906,7 @@ static void test_v110_850_coherency_and_slab_pack(void) {
             sim.sh_slots  = sh_slots;
             sim.even_slot = 0u;
             atomic_init(&sim.stop, false);
-            sim.flushes   = 0ULL;
+            atomic_init(&sim.flushes, 0ULL);
             pthread_t th;
             CHECK(pthread_create(&th, NULL, dsp_64b_clobber_sim_thread, &sim) == 0,
                   "#850 spawn DSP 64B cacheline clobber simulator");
@@ -15932,7 +15932,11 @@ static void test_v110_850_coherency_and_slab_pack(void) {
             CHECK(zero_mid_wave_writes && all_invalid_slot,
                   "#850 ZERO sh_slots[]/sh_lookup[] writes during active serve_mailbox (0% NG-ISA-10 race!)");
 
-            /* Stop DSP simulator (quiescent!), then publish via release_dma40_pins -> 20/20 intact! */
+            /* Wait until DSP simulator executes >=1 64B flush (avoids CPU-load scheduling flake),
+             * then stop (quiescent!) and publish via release_dma40_pins -> 20/20 intact! */
+            for (int _w = 0; _w < 500 && atomic_load_explicit(&sim.flushes, memory_order_acquire) == 0ULL; _w++) {
+                usleep(1000);
+            }
             atomic_store_explicit(&sim.stop, true, memory_order_release);
             pthread_join(th, NULL);
             sh_slots[0].ref_count = 0u;
@@ -15947,7 +15951,7 @@ static void test_v110_850_coherency_and_slab_pack(void) {
                     all_pub_ok = false;
                 }
             }
-            CHECK(all_pub_ok && sim.flushes > 0ULL,
+            CHECK(all_pub_ok && atomic_load_explicit(&sim.flushes, memory_order_acquire) > 0ULL,
                   "#850 after quiescent release: 20/20 T1+T2 slots 100% uncorrupted despite concurrent 64B flushes!");
             q4_ecache_destroy(ec);
         }
@@ -16000,20 +16004,53 @@ static void test_v110_850_coherency_and_slab_pack(void) {
             q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
 
             uint16_t l2_main[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+            uint64_t l2_main_bytes = 0ULL;
+            for (uint32_t i = 0u; i < 12u; i++) {
+                l2_main_bytes += locs[2u * n_exp + l2_main[i]].aligned_size;
+            }
+            q4_expert_cache_stats_t sp_pre; q4_ecache_get_stats(ec, &sp_pre);
             CHECK(q4_ecache_prefetch_exact_async(ec, 2u, l2_main, 12u) == 12u,
                   "#850 queue 12 main Pass A prefetches");
-            /* Let all 12 local-file preads finish (simulating sub-chunks 0..12 done at ci=13),
-             * then kick ONE background flush! */
-            usleep(80000);
-            uint32_t bg_kicked = q4_ecache_kick_deferred_flush_async(ec);
+            /* Poll deterministically (10 ms steps up to 2000 ms) until all 12 async preads
+             * complete (simulating sub-chunks 0..12 done at ci=13), then kick ONE bg flush! */
+            for (int _w = 0; _w < 200; _w++) {
+                q4_expert_cache_stats_t sp_cur; q4_ecache_get_stats(ec, &sp_cur);
+                if (sp_cur.ufs_bytes_read >= sp_pre.ufs_bytes_read + l2_main_bytes) break;
+                usleep(10000);
+            }
+            /* Allow the post-pread t2_ready release stores to publish before kicking bg flush. */
+            usleep(20000);
+            q4_expert_cache_stats_t s_bg_pre; q4_ecache_get_stats(ec, &s_bg_pre);
+            uint32_t bg_kicked = 0u;
+            for (int _w = 0; _w < 200; _w++) {
+                bg_kicked = q4_ecache_kick_deferred_flush_async(ec);
+                if (bg_kicked > 0u) break;
+                usleep(10000);
+            }
             CHECK(bg_kicked >= 12u, "#850 background Pass A flush kicks for all 12 ready slots");
-            /* Wait for bg flush to complete, then queue 3 late stragglers (<8)! */
-            usleep(80000);
+            /* Poll deterministically (10 ms steps up to 2000 ms) until bg flush completes! */
+            for (int _w = 0; _w < 200; _w++) {
+                q4_expert_cache_stats_t s_bg_cur; q4_ecache_get_stats(ec, &s_bg_cur);
+                if (s_bg_cur.dmabuf_sync_calls > s_bg_pre.dmabuf_sync_calls) break;
+                usleep(10000);
+            }
+            usleep(10000);
+
             uint16_t l2_strag[3] = { 12, 13, 14 };
+            uint64_t l2_strag_bytes = 0ULL;
+            for (uint32_t i = 0u; i < 3u; i++) {
+                l2_strag_bytes += locs[2u * n_exp + l2_strag[i]].aligned_size;
+            }
+            q4_expert_cache_stats_t s_st_pre; q4_ecache_get_stats(ec, &s_st_pre);
             CHECK(q4_ecache_prefetch_exact_async(ec, 2u, l2_strag, 3u) == 3u,
                   "#850 queue 3 late Pass A stragglers (<8)");
-            /* Wait briefly for stragglers' pread (4K-16K local file) to finish */
-            usleep(80000);
+            /* Poll deterministically (10 ms steps up to 2000 ms) until all 3 stragglers' preads finish */
+            for (int _w = 0; _w < 200; _w++) {
+                q4_expert_cache_stats_t s_st_cur; q4_ecache_get_stats(ec, &s_st_cur);
+                if (s_st_cur.ufs_bytes_read >= s_st_pre.ufs_bytes_read + l2_strag_bytes) break;
+                usleep(10000);
+            }
+            usleep(20000);
 
             q4_expert_cache_stats_t sb0; q4_ecache_get_stats(ec, &sb0);
             uint32_t pub_n = q4_ecache_flush_deferred_syncs(ec);
@@ -40389,6 +40426,354 @@ static void test_v42_sota_host_speed_wins(void) {
     }
 }
 
+/* ---- v4.2.2 vllm-ascend#29435: Toggleable <think>\n Parity Tests (ZERO hardcoded 198) ---- */
+static void write_qwen4_nl198_q4t(const char *path) {
+    /* Synthetic Q4TK tokenizer mirroring real Qwen4 BPE where byte '\n' (0x0A) is token ID 198
+     * and token ID 10 is '+' (0x2B), proving tokenizer.c encodes "\n" dynamically (never hardcodes 198). */
+    const uint32_t V = 264;
+    uint32_t voff[265];
+    uint8_t  vstr[1024];
+    uint8_t  vtyp[264];
+    uint32_t spos = 0;
+
+    for (uint32_t i = 0; i < 256; i++) {
+        uint8_t b = (uint8_t)i;
+        if (i == 10u)       b = (uint8_t)'+';   /* ID 10 -> '+' (like real Qwen4) */
+        else if (i == '+')  b = (uint8_t)0xC6u; /* ID 43 -> 0xC6 */
+        else if (i == 198u) b = (uint8_t)'\n';  /* ID 198 -> '\n' (exact Qwen4 ID!) */
+        voff[i] = spos; vstr[spos++] = b; vtyp[i] = Q4_TOK_TYPE_NORMAL;
+    }
+    const char *extra[3] = { "he", "ll", "hell" };
+    for (uint32_t i = 0; i < 3; i++) {
+        size_t l = strlen(extra[i]);
+        voff[256 + i] = spos; memcpy(vstr + spos, extra[i], l); spos += (uint32_t)l;
+        vtyp[256 + i] = Q4_TOK_TYPE_NORMAL;
+    }
+    const char *sps[5] = { "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+    for (uint32_t i = 0; i < 5; i++) {
+        size_t l = strlen(sps[i]);
+        voff[259 + i] = spos; memcpy(vstr + spos, sps[i], l); spos += (uint32_t)l;
+        vtyp[259 + i] = Q4_TOK_TYPE_CONTROL;
+    }
+    voff[V] = spos;
+
+    uint32_t merges[3][3] = { { 'h', 'e', 256 }, { 'l', 'l', 257 }, { 256, 257, 258 } };
+
+    q4_tok_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic               = Q4_MAGIC_TOK;
+    h.version             = Q4_FORMAT_VERSION;
+    h.header_bytes        = sizeof(q4_tok_header_t);
+    h.flags               = 1u;
+    h.pre_tokenizer_id    = 1u;
+    h.vocab_size          = V;
+    h.n_merges            = 3u;
+    h.vocab_offsets_off   = 4096u;
+    h.vocab_strings_off   = h.vocab_offsets_off + sizeof(voff);
+    h.vocab_strings_bytes = spos;
+    h.token_types_off     = h.vocab_strings_off + spos;
+    h.merges_off          = h.token_types_off + sizeof(vtyp);
+    h.total_file_bytes    = h.merges_off + sizeof(merges);
+    h.tok_bos             = 0xFFFFFFFFu;
+    h.tok_eot             = 259u;
+    h.tok_pad             = 259u;
+    h.tok_im_start        = 260u;
+    h.tok_im_end          = 261u;
+    h.tok_eos             = 261u;
+    h.tok_think_start     = 262u;
+    h.tok_think_end       = 263u;
+
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(&h, sizeof(h), 1, f);
+    fwrite(voff, sizeof(voff), 1, f);
+    fwrite(vstr, 1, spos, f);
+    fwrite(vtyp, sizeof(vtyp), 1, f);
+    fwrite(merges, sizeof(merges), 1, f);
+    fclose(f);
+}
+
+typedef struct v422_think_cb_rec {
+    int  first_non_ctrl_kind;
+    int  count;
+} v422_think_cb_rec_t;
+
+static bool v422_think_kind_cb(void *user_data, int32_t token_id, int stream_kind,
+                               const char *utf8_delta, size_t utf8_len,
+                               const q4_turn_timings_t *live_timings) {
+    (void)token_id; (void)utf8_delta; (void)utf8_len; (void)live_timings;
+    v422_think_cb_rec_t *r = (v422_think_cb_rec_t *)user_data;
+    if (r && (stream_kind == 1 || stream_kind == 2)) {
+        r->count++;
+        if (r->first_non_ctrl_kind == 0) {
+            r->first_non_ctrl_kind = stream_kind;
+        }
+    }
+    return true;
+}
+
+static void test_v422_think_open_newline(void) {
+    const char *prev_env = getenv("Q4_THINK_OPEN_NEWLINE");
+    char saved_env[64];
+    bool had_env = false;
+    if (prev_env) {
+        snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+        had_env = true;
+    }
+    unsetenv("Q4_THINK_OPEN_NEWLINE");
+
+    char p_raw[160], p_198[160];
+    snprintf(p_raw, sizeof(p_raw), "/tmp/q4_test_v422_nl_raw_%d.q4t", (int)getpid());
+    snprintf(p_198, sizeof(p_198), "/tmp/q4_test_v422_nl_198_%d.q4t", (int)getpid());
+    write_canonical_q4t(p_raw);
+    write_qwen4_nl198_q4t(p_198);
+
+    q4_tokenizer_t *tok_raw = q4_tok_load(p_raw);
+    q4_tokenizer_t *tok_198 = q4_tok_load(p_198);
+    CHECK(tok_raw != NULL && tok_198 != NULL,
+          "vllm-ascend#29435 load raw-byte (nl=10) & Qwen4-layout (nl=198) synthetic tokenizers");
+
+    if (tok_raw && tok_198) {
+        /* 0. Helper env resolution checks: unset/0, 1, high_only */
+        CHECK(!q4_think_open_newline_default(Q4_THINK_OFF) &&
+              !q4_think_open_newline_default(Q4_THINK_LOW) &&
+              !q4_think_open_newline_default(Q4_THINK_HIGH) &&
+              !q4_think_open_newline_default(Q4_THINK_XHIGH),
+              "vllm-ascend#29435 Q4_THINK_OPEN_NEWLINE unset defaults OFF for all efforts");
+        setenv("Q4_THINK_OPEN_NEWLINE", "1", 1);
+        CHECK(!q4_think_open_newline_default(Q4_THINK_OFF) &&
+              q4_think_open_newline_default(Q4_THINK_LOW) &&
+              q4_think_open_newline_default(Q4_THINK_HIGH) &&
+              q4_think_open_newline_default(Q4_THINK_XHIGH),
+              "vllm-ascend#29435 Q4_THINK_OPEN_NEWLINE=1 ON for low/high/xhigh, OFF for off");
+        setenv("Q4_THINK_OPEN_NEWLINE", "high_only", 1);
+        CHECK(!q4_think_open_newline_default(Q4_THINK_OFF) &&
+              !q4_think_open_newline_default(Q4_THINK_LOW) &&
+              q4_think_open_newline_default(Q4_THINK_HIGH) &&
+              q4_think_open_newline_default(Q4_THINK_XHIGH),
+              "vllm-ascend#29435 Q4_THINK_OPEN_NEWLINE=high_only ON strictly for high/xhigh");
+        unsetenv("Q4_THINK_OPEN_NEWLINE");
+
+        q4_chat_msg_ex_t mex[1];
+        memset(mex, 0, sizeof(mex));
+        mex[0].role = "user";
+        mex[0].content = "hi";
+        q4_chat_msg_t msimple[1] = { { "user", "hi", NULL } };
+
+        /* 1. Open <think> + think_open_newline=true appends dynamic "\n" (10 on raw, 198 on Qwen4-layout) */
+        {
+            q4_chat_encode_opts_t eo_off, eo_on;
+            q4_chat_encode_opts_default(&eo_off);
+            q4_chat_encode_opts_default(&eo_on);
+            CHECK(!eo_off.think_open_newline,
+                  "vllm-ascend#29435 q4_chat_encode_opts_default keeps think_open_newline=false");
+            eo_off.has_reasoning_effort = true; eo_off.reasoning_effort = Q4_THINK_HIGH;
+            eo_on.has_reasoning_effort  = true; eo_on.reasoning_effort  = Q4_THINK_HIGH;
+            eo_on.think_open_newline    = true;
+
+            int32_t *r_off = NULL, *r_on = NULL, *q_off = NULL, *q_on = NULL;
+            int32_t n_ro = q4_tok_encode_chat_ex(tok_raw, mex, 1u, &eo_off, &r_off);
+            int32_t n_rn = q4_tok_encode_chat_ex(tok_raw, mex, 1u, &eo_on,  &r_on);
+            int32_t n_qo = q4_tok_encode_chat_ex(tok_198, mex, 1u, &eo_off, &q_off);
+            int32_t n_qn = q4_tok_encode_chat_ex(tok_198, mex, 1u, &eo_on,  &q_on);
+            char dec_r[512], dec_q[512];
+            memset(dec_r, 0, sizeof(dec_r));
+            memset(dec_q, 0, sizeof(dec_q));
+            if (n_rn > 0 && r_on) (void)q4_tok_decode(tok_raw, r_on, (size_t)n_rn, false, dec_r, sizeof(dec_r));
+            if (n_qn > 0 && q_on) (void)q4_tok_decode(tok_198, q_on, (size_t)n_qn, false, dec_q, sizeof(dec_q));
+            const char *exp_nl =
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                "<|im_start|>user\nhi<|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n";
+            CHECK(n_ro > 0 && n_rn == n_ro + 1 &&
+                  r_off[n_ro - 1] == 262 && r_on[n_rn - 2] == 262 && r_on[n_rn - 1] == 10 &&
+                  strcmp(dec_r, exp_nl) == 0 &&
+                  n_qo > 0 && n_qn == n_qo + 1 &&
+                  q_off[n_qo - 1] == 262 && q_on[n_qn - 2] == 262 && q_on[n_qn - 1] == 198 &&
+                  strcmp(dec_q, exp_nl) == 0,
+                  "vllm-ascend#29435 [1/5] think_open_newline=true appends dynamic '\\n' (id=10 raw, id=198 Qwen4)");
+            free(r_off); free(r_on); free(q_off); free(q_on);
+
+            /* Verify q4_tok_apply_chat_template honors Q4_THINK_OPEN_NEWLINE=high_only dynamically */
+            setenv("Q4_THINK_OPEN_NEWLINE", "high_only", 1);
+            int32_t *t_lo = NULL, *t_hi = NULL;
+            int32_t n_lo = q4_tok_apply_chat_template(tok_198, msimple, 1u, Q4_THINK_LOW,  true, true, &t_lo);
+            int32_t n_hi = q4_tok_apply_chat_template(tok_198, msimple, 1u, Q4_THINK_HIGH, true, true, &t_hi);
+            CHECK(n_lo > 0 && t_lo[n_lo - 1] == 262 &&
+                  n_hi > 1 && t_hi[n_hi - 2] == 262 && t_hi[n_hi - 1] == 198,
+                  "vllm-ascend#29435 q4_tok_apply_chat_template honors Q4_THINK_OPEN_NEWLINE=high_only with dynamic id=198");
+            free(t_lo); free(t_hi);
+            unsetenv("Q4_THINK_OPEN_NEWLINE");
+        }
+
+        /* 2. Q4_THINK_OFF preserves exact <think></think> (zero trailing \n even when enabled) */
+        {
+            setenv("Q4_THINK_OPEN_NEWLINE", "1", 1);
+            q4_chat_encode_opts_t eo_off_t;
+            q4_chat_encode_opts_default(&eo_off_t);
+            eo_off_t.has_reasoning_effort = true;
+            eo_off_t.reasoning_effort     = Q4_THINK_OFF;
+            eo_off_t.think_open_newline   = true;
+
+            int32_t *ex_ids = NULL, *tpl_ids = NULL;
+            int32_t n_ex  = q4_tok_encode_chat_ex(tok_198, mex, 1u, &eo_off_t, &ex_ids);
+            int32_t n_tpl = q4_tok_apply_chat_template(tok_198, msimple, 1u, Q4_THINK_OFF, true, true, &tpl_ids);
+            char dec_ex[512], dec_tpl[512];
+            memset(dec_ex, 0, sizeof(dec_ex));
+            memset(dec_tpl, 0, sizeof(dec_tpl));
+            if (n_ex > 0 && ex_ids)   (void)q4_tok_decode(tok_198, ex_ids, (size_t)n_ex, false, dec_ex, sizeof(dec_ex));
+            if (n_tpl > 0 && tpl_ids) (void)q4_tok_decode(tok_198, tpl_ids, (size_t)n_tpl, false, dec_tpl, sizeof(dec_tpl));
+            const char *exp_off =
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                "<|im_start|>user\nhi<|im_end|>\n"
+                "<|im_start|>assistant\n<think></think>";
+            CHECK(n_ex >= 2 && ex_ids[n_ex - 2] == 262 && ex_ids[n_ex - 1] == 263 &&
+                  strcmp(dec_ex, exp_off) == 0 &&
+                  n_tpl >= 2 && tpl_ids[n_tpl - 2] == 262 && tpl_ids[n_tpl - 1] == 263 &&
+                  strcmp(dec_tpl, exp_off) == 0,
+                  "vllm-ascend#29435 [2/5] Q4_THINK_OFF preserves exact <think></think> with no trailing '\\n'");
+            free(ex_ids); free(tpl_ids);
+            unsetenv("Q4_THINK_OPEN_NEWLINE");
+        }
+
+        /* 3. add_generation_prompt=false unchanged even with think_open_newline=true & env=1 */
+        {
+            q4_chat_encode_opts_t eo_a, eo_b;
+            q4_chat_encode_opts_default(&eo_a);
+            q4_chat_encode_opts_default(&eo_b);
+            eo_a.has_reasoning_effort = true; eo_a.reasoning_effort = Q4_THINK_HIGH;
+            eo_a.add_generation_prompt = false; eo_a.think_open_newline = false;
+            eo_b.has_reasoning_effort = true; eo_b.reasoning_effort = Q4_THINK_HIGH;
+            eo_b.add_generation_prompt = false; eo_b.think_open_newline = true;
+
+            int32_t *a_ids = NULL, *b_ids = NULL, *t_a = NULL, *t_b = NULL;
+            unsetenv("Q4_THINK_OPEN_NEWLINE");
+            int32_t na = q4_tok_encode_chat_ex(tok_198, mex, 1u, &eo_a, &a_ids);
+            int32_t nta = q4_tok_apply_chat_template(tok_198, msimple, 1u, Q4_THINK_HIGH, true, false, &t_a);
+            setenv("Q4_THINK_OPEN_NEWLINE", "1", 1);
+            int32_t nb = q4_tok_encode_chat_ex(tok_198, mex, 1u, &eo_b, &b_ids);
+            int32_t ntb = q4_tok_apply_chat_template(tok_198, msimple, 1u, Q4_THINK_HIGH, true, false, &t_b);
+            unsetenv("Q4_THINK_OPEN_NEWLINE");
+            CHECK(na > 0 && na == nb && memcmp(a_ids, b_ids, (size_t)na * sizeof(int32_t)) == 0 &&
+                  nta > 0 && nta == ntb && memcmp(t_a, t_b, (size_t)nta * sizeof(int32_t)) == 0,
+                  "vllm-ascend#29435 [3/5] add_generation_prompt=false is bit-identical regardless of think_open_newline");
+            free(a_ids); free(b_ids); free(t_a); free(t_b);
+        }
+
+        /* 4 & 5. Prefix-cache anchors + #643 dedup (n_prompt - pre_think == 2 <= 2) AND
+         *        spec_prompt_has_closed_think() == false on [..., <think>, \n] via live q4_generate! */
+        {
+            char dir[160];
+            snprintf(dir, sizeof(dir), "/tmp/q4_v422_think_nl_%d", (int)getpid());
+            rm_dir_flat(dir);
+
+            q4_engine_config_t ecfg;
+            q4_engine_config_default(&ecfg);
+            ecfg.cpu_ref_mode                    = true;
+            ecfg.prefix_cache_dir                = dir;
+            ecfg.prefix_cache_max_entries        = 16u;
+            ecfg.prefix_cache_ram_slots          = 2u;
+            ecfg.prefix_cache_ram_slots_explicit = true;
+            q4_engine_t *eng = q4_engine_open(&ecfg);
+            CHECK(eng != NULL && q4_engine_prefix_cache(eng) != NULL,
+                  "vllm-ascend#29435 open cpu-ref engine w/ RAM Q4PC for #643 dedup & closed_think checks");
+            if (eng) {
+                q4_tokenizer_t *etok = q4_engine_tokenizer(eng);
+                int32_t think_open_id  = q4_tok_special_id(etok, "<think>");
+                int32_t think_close_id = q4_tok_special_id(etok, "</think>");
+
+                const char *sys_txt =
+                    "You are Harmony running bare-metal Qwen4-35B-A3B on Hexagon v81. "
+                    "Always verify every mathematical and reasoning step carefully before answering.";
+                q4_chat_msg_ex_t sm[2];
+                memset(sm, 0, sizeof(sm));
+                sm[0].role = "system"; sm[0].content = sys_txt;
+                sm[1].role = "user";   sm[1].content = "Compute 6 * 7 carefully.";
+
+                q4_chat_encode_opts_t eo_nl;
+                q4_chat_encode_opts_default(&eo_nl);
+                eo_nl.has_reasoning_effort  = true;
+                eo_nl.reasoning_effort      = Q4_THINK_HIGH;
+                eo_nl.add_generation_prompt = true;
+                eo_nl.think_open_newline    = true;
+
+                int32_t *pids_nl = NULL;
+                int32_t np_nl = q4_tok_encode_chat_ex(etok, sm, 2u, &eo_nl, &pids_nl);
+                uint32_t alens[8] = {0};
+                uint8_t  akinds[8] = {0};
+                uint32_t na = (np_nl > 0 && pids_nl)
+                    ? q4_prefix_collect_anchors(pids_nl, (uint32_t)np_nl, think_open_id, true, alens, akinds, 8u)
+                    : 0u;
+                CHECK(np_nl >= 4 && pids_nl[np_nl - 2] == think_open_id &&
+                      pids_nl[np_nl - 1] != think_close_id &&
+                      na == 2u &&
+                      akinds[0] == (uint8_t)Q4_PC_ANCHOR_PRE_THINK && alens[0] == (uint32_t)np_nl - 2u &&
+                      akinds[1] == (uint8_t)Q4_PC_ANCHOR_EXACT     && alens[1] == (uint32_t)np_nl &&
+                      (alens[1] - alens[0]) == 2u,
+                      "vllm-ascend#29435 [4a/5] q4_prefix_collect_anchors emits PRE_THINK at n-2 & EXACT at n (delta==2<=2)");
+
+                q4_gen_params_t gp;
+                q4_gen_params_default(&gp);
+                gp.think_effort       = Q4_THINK_HIGH;
+                gp.spec_mode          = Q4_SPEC_OFF;
+                gp.max_tokens         = 4;
+                gp.ignore_eos         = true;
+                gp.sample.temperature = 0.0f;
+                gp.sample.top_k       = 1;
+                gp.system_anchor_pos  = q4_prefix_find_system_boundary(
+                    pids_nl, (uint32_t)np_nl, q4_tok_special_id(etok, "<|im_start|>"), 2u, 64u);
+
+                /* Turn 1 on [..., <think>, \n]: verify #643 skips redundant EXACT save (saves==2) AND
+                 * spec_prompt_has_closed_think() returns false -> first emitted token is kind==1 (reasoning)! */
+                v422_think_cb_rec_t rec_open = { 0, 0 };
+                q4_finish_reason_t fr1 = q4_generate(eng, pids_nl, (uint32_t)np_nl, &gp,
+                                                     v422_think_kind_cb, &rec_open, NULL, NULL, NULL);
+                q4_prefix_cache_stats_t ps1;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &ps1);
+
+                /* Turn 2 identical [..., <think>, \n]: hits PRE_THINK in RAM LRU with 0 redundant re-saves! */
+                v422_think_cb_rec_t rec_open2 = { 0, 0 };
+                q4_finish_reason_t fr2 = q4_generate(eng, pids_nl, (uint32_t)np_nl, &gp,
+                                                     v422_think_kind_cb, &rec_open2, NULL, NULL, NULL);
+                q4_prefix_cache_stats_t ps2;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &ps2);
+
+                CHECK(fr1 != Q4_FINISH_ERROR && fr2 != Q4_FINISH_ERROR &&
+                      ps1.system_saves == 1ULL && ps1.pre_think_saves == 1ULL &&
+                      ps1.saves == 2ULL &&
+                      ps2.ram_hits == 1ULL && ps2.pre_think_hits == 1ULL &&
+                      ps2.saves == ps1.saves,
+                      "vllm-ascend#29435 [4b/5] #643 dedup skips trailing EXACT on [...,<think>,\\n] (saves=2, Turn-2 RAM hit 0 re-saves)");
+
+                /* Control for [5/5]: replace trailing \n with </think> -> spec_prompt_has_closed_think() == true -> kind==2! */
+                int32_t *pids_closed = (int32_t *)malloc((size_t)np_nl * sizeof(int32_t));
+                v422_think_cb_rec_t rec_closed = { 0, 0 };
+                if (pids_closed) {
+                    memcpy(pids_closed, pids_nl, (size_t)np_nl * sizeof(int32_t));
+                    pids_closed[np_nl - 1] = think_close_id;
+                    (void)q4_generate(eng, pids_closed, (uint32_t)np_nl, &gp,
+                                      v422_think_kind_cb, &rec_closed, NULL, NULL, NULL);
+                    free(pids_closed);
+                }
+                CHECK(rec_open.count > 0 && rec_open.first_non_ctrl_kind == 1 &&
+                      rec_closed.count > 0 && rec_closed.first_non_ctrl_kind == 2,
+                      "vllm-ascend#29435 [5/5] spec_prompt_has_closed_think()==false on [...,<think>,\\n] (kind=1) vs true on [...,<think>,</think>] (kind=2)");
+
+                free(pids_nl);
+                q4_engine_close(eng);
+            }
+            rm_dir_flat(dir);
+        }
+    }
+
+    if (tok_raw) q4_tok_free(tok_raw);
+    if (tok_198) q4_tok_free(tok_198);
+    unlink(p_raw);
+    unlink(p_198);
+    if (had_env) setenv("Q4_THINK_OPEN_NEWLINE", saved_env, 1);
+    else unsetenv("Q4_THINK_OPEN_NEWLINE");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -41520,6 +41905,7 @@ int main(void) {
         }
     }
 
+    test_v422_think_open_newline();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

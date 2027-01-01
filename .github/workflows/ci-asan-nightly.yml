@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI ASan+UBSan Nightly (Full 6 Suites)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-asan-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  asan-ubsan-full:
+    name: Full 6-Suite ASan + LSan + UBSan Gate (host,img,ocr,reflex,audio,fuzz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      ASAN_BUILD_DIR: /tmp/harmony_asan_nightly_build
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore ccache (ASan+UBSan Full)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-asan-full-${{ github.sha }}
+          restore-keys:
+            ccache-v1-${{ runner.os }}-asan-full-
+
+      - name: Enable ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
+          ccache --zero-stats || true
+
+      - name: Run all 6 ASan + LSan + UBSan suites (Issue #400)
+        run: |
+          mkdir -p "${ASAN_BUILD_DIR}"
+          bash tests/run_asan_ubsan_gate.sh --cc clang --suites host,img,ocr,reflex,audio,fuzz --fuzz-iters 2000
+          ccache -s || true

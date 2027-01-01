@@ -655,6 +655,25 @@ class TestVerifyV42JniAbiParity(unittest.TestCase):
             self.assertEqual(syms["Java_com_harmony_qwen4_demo_ModNative_nativeSync"].return_jni_type, "jlong")
             self.assertEqual(syms["Java_com_harmony_qwen4_demo_ModNative_nativePriv"].param_jni_types, ("jstring",))
 
+    def test_21_engine_only_scope_warning_and_require_android_root_409(self) -> None:
+        """Issue #409: engine-only mode emits explicit scope warning; --require-android-root fails closed."""
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            out_j = Path(td) / "eng_only.json"
+            rc = vabi.main(["--engine-root", str(eng), "--json", str(out_j)])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_j.read_text(encoding="utf-8"))
+            scope_checks = [c for c in rep["checks"] if c["name"] == "jni_3way:scope_notice"]
+            self.assertEqual(len(scope_checks), 1)
+            self.assertTrue(scope_checks[0]["warnings"], "expected explicit warning when --android-root omitted")
+            # Fail closed when --require-android-root is passed without --android-root
+            self.assertEqual(vabi.main(["--engine-root", str(eng), "--require-android-root"]), 1)
+            # Pass cleanly when both --android-root and --require-android-root are provided
+            self.assertEqual(
+                vabi.main(["--engine-root", str(eng), "--android-root", str(andr), "--require-android-root"]),
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
