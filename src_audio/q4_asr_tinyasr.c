@@ -117,8 +117,8 @@ static bool tinyasr_mul3_ok(size_t a, size_t b, size_t c, size_t *out) {
 
 static void *tinyasr_calloc_checked(size_t n, size_t elem_sz) {
     size_t tot = 0u;
+    if (n == 0u || elem_sz == 0u) return NULL;
     if (!tinyasr_mul_ok(n, elem_sz, &tot)) return NULL;
-    if (tot == 0u) tot = 1u;
     return calloc(1u, tot);
 }
 
@@ -1825,6 +1825,7 @@ static void tinyasr_run_layer(const tinyasr_stack_t *st, const tinyasr_layer_t *
 
 static uint32_t tinyasr_downsample(const float *x, uint32_t t, uint32_t dim,
                                    const float *w, uint32_t ds, float *out) {
+    if (t == 0u || dim == 0u || ds == 0u) return 0u;
     const uint32_t dt = (t + ds - 1u) / ds;
     memset(out, 0, (size_t)dt * dim * sizeof(float));
     for (uint32_t i = 0u; i < dt; i++) {
@@ -2103,6 +2104,7 @@ static void tinyasr_decoder_compute_out(const q4_asr_tinyasr_ctx_t *ctx,
 
 static void tinyasr_dec_init(const q4_asr_tinyasr_ctx_t *ctx, tinyasr_dec_state_t *st,
                              uint32_t lang_idx, tinyasr_dec_scratch_t *ds) {
+    if (ctx->context == 0u || ctx->context > TINYASR_MAX_CONTEXT) return;
     for (uint32_t k = 0u; k < ctx->context; k++) st->ctx_toks[k] = TINYASR_NO_TOKEN;
     st->ctx_toks[ctx->context - 1u] = ctx->blank_id;
     if (ctx->has_lstm) {
@@ -2117,6 +2119,7 @@ static void tinyasr_dec_init(const q4_asr_tinyasr_ctx_t *ctx, tinyasr_dec_state_
 
 static void tinyasr_dec_advance(const q4_asr_tinyasr_ctx_t *ctx, tinyasr_dec_state_t *st,
                                 uint32_t tok_id, uint32_t lang_idx, tinyasr_dec_scratch_t *ds) {
+    if (ctx->context == 0u || ctx->context > TINYASR_MAX_CONTEXT) return;
     for (uint32_t k = 0u; k + 1u < ctx->context; k++) {
         st->ctx_toks[k] = st->ctx_toks[k + 1u];
     }
