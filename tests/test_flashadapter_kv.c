@@ -2051,8 +2051,27 @@ static void test_15_round2_residual_concurrency_and_durability(void) {
     printf("[FA TEST 15] Round-2 residual concurrency/open_pid_snap/durability regressions PASS\n");
 }
 
+static void test_00_auto_backend_create(void) {
+    q4_fa_config_t cfg;
+    q4_fa_config_default(&cfg);
+    cfg.n_qsa_layers         = 1u;
+    cfg.max_ctx_toks         = 512u;
+    cfg.min_spill_ctx_toks   = 64u;
+    cfg.topk_tokens          = 64u;
+    cfg.overfetch_pct        = 100u;
+    cfg.active_ring_layers   = 1u;
+    cfg.cache_capacity_pages = 16u;
+    cfg.sink_tokens          = 0u;
+    cfg.recent_tokens        = 0u;
+    cfg.io_backend           = Q4_FA_IO_AUTO;
+    q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+    CHECK(fa != NULL, "AUTO backend create survives io_uring probe or Android skip");
+    if (fa) q4_fa_destroy(fa);
+}
+
 int main(void) {
     printf("=== Harmony V8/v4.1 Live FlashAdapter-KV + PD-LRU + Residual + 1-Bit XNOR Suite ===\n");
+    test_00_auto_backend_create();
     test_01_abi_and_layer_map();
     test_02_128k_dram_budget();
     test_03_zero_param_premoe();

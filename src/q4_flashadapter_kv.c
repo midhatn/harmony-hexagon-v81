@@ -2680,7 +2680,12 @@ static void fa_evict_slot_locked(q4_flashadapter_kv_t *fa, uint32_t s) {
  * ========================================================================= */
 
 static bool fa_probe_io_uring_available(void) {
-#if Q4_FA_HAS_IO_URING_HDR && defined(SYS_io_uring_setup)
+    /* Android Zygote seccomp raises SIGSYS on io_uring_setup instead of
+     * returning -EPERM/-ENOSYS. Skip the probe in app processes. The live
+     * FlashAdapter I/O path already uses the async pread worker pool. */
+#if defined(__ANDROID__)
+    return false;
+#elif Q4_FA_HAS_IO_URING_HDR && defined(SYS_io_uring_setup)
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
     long fd = syscall(SYS_io_uring_setup, 4u, &p);
