@@ -23,9 +23,7 @@
 #include "q4_ocr.h"
 #include "q4_ocr_charlm.h"
 #include "q4_ocr_dsp.h"
-#include "q4_img_ocr.h"
 #include "harmony_ocr_jni.c"
-#include "test_vlocr_builder.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -802,14 +800,9 @@ static int test_mock_dsp_runner(void *ctx,
 }
 
 static void test_hybrid_dsp_reader_bridge(void) {
-    printf("[test] 4c. Hybrid Hexagon HMX OCR Reader ABI, Scratch, Bucketing & CLI...\n");
+    printf("[test] 4c. OCR Reader Scratch, Width-Bucketing & CLI Config...\n");
 
-    /* 4c-1. ABI struct sizes exact match with dsp_img/q4_img_ocr.h */
-    CHECK(sizeof(q4_img_ocr_enc_layer_t) == 256u &&
-          sizeof(q4_img_ocr_reader_params_t) == 456u,
-          "DSP OCR ABI structs exact: enc_layer=256 B, reader_params=456 B");
-
-    /* 4c-2. Exact scratch-size parity with dsp_img/img_ocr_reader.c (8L & 30L & H=96 Turath) */
+    /* 4c-2. Exact scratch-size calculation (8L & 30L & H=96 Turath) */
     const size_t scr_8l  = q4_ocr_dsp_scratch_bytes(8u, 64u, 256u, 384u, 1536u, NULL);
     const size_t scr_30l = q4_ocr_dsp_scratch_bytes(30u, 64u, 256u, 384u, 1536u, NULL);
     const size_t scr_h96 = q4_ocr_dsp_scratch_bytes(8u, 96u, 256u, 512u, 2048u, NULL);
@@ -4123,8 +4116,8 @@ static void *chk_jni_race_worker(void *arg) {
     JNIEnv *env = &g_chk_jni.env_ptr;
     chk_mock_jbarr_t arr = { (jbyte *)ra->rgba, (jsize)(16u * 16u * 4u) };
     for (int i = 0; i < 4; i++) {
-        jstring js = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeRgba(
-            env, NULL, ra->handle, (jbyteArray)&arr, 16, 16, 2);
+        jstring js = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba(
+            env, NULL, ra->handle, (jbyteArray)&arr, 16, 16);
         char *s = chk_take_jstr(js);
         if (s) ra->calls_done++;
         free(s);
@@ -4309,16 +4302,16 @@ static void test_community_209_175_172_hardening(void) {
         atomic_store(&g_chk_jni.pending_exception, 0);
 
         char mp[160];
-        snprintf(mp, sizeof(mp), "/tmp/test_ocr_chkjni_%ld.q4vlocr", (long)getpid());
-        CHECK(write_synthetic_q4vo_ex(mp, 24u, Q4_VLOCR_OVISOCR3_GQA_MASK,
-                                      Q4_VLOCR_QT_W4_G64, true, false, 9911u) == 0,
-              "write synthetic .q4vlocr for CheckJNI OOM suite");
+        snprintf(mp, sizeof(mp), "/tmp/test_ocr_chkjni_%ld.q4ocr", (long)getpid());
+        synth_q4ocr_cfg_t wcfg = { false, 4u, 1u, 1.0f, false, 0 };
+        CHECK(write_synth_q4ocr(mp, &wcfg),
+              "write synthetic .q4ocr for CheckJNI OOM suite");
 
         jstring jmp = chk_make_jstr(mp);
         jstring jdp = chk_make_jstr("/vendor/dsp/cdsp");
         jstring jpd = chk_make_jstr("/tmp/never_written.pdf");
 
-        /* 6b. GetStringChars OOM across nativeInit, nativeInitEx (arg1 & arg2), nativeVlocrOpen */
+        /* 6b. GetStringChars OOM across nativeInit, nativeInitEx (arg1 & arg2) */
         atomic_store(&g_chk_jni.fail_next_get_str, 1);
         jlong h_bad1 = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInit(env, NULL, jmp, 2);
         CHECK(h_bad1 == 0 && atomic_load(&g_chk_jni.pending_exception) == 0 &&
@@ -4332,15 +4325,9 @@ static void test_community_209_175_172_hardening(void) {
               atomic_load(&g_chk_jni.checkjni_violations) == 0,
               "#175 [OCR-4] nativeInitEx clears pending OOM exception on dspLibDir GetStringChars failure");
 
-        atomic_store(&g_chk_jni.fail_next_get_str, 1);
-        jlong h_bad3 = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrOpen(env, NULL, jmp, 2, JNI_FALSE);
-        CHECK(h_bad3 == 0 && atomic_load(&g_chk_jni.pending_exception) == 0 &&
-              atomic_load(&g_chk_jni.checkjni_violations) == 0,
-              "#175 [OCR-4] nativeVlocrOpen clears pending OOM exception on GetStringChars failure");
-
-        /* Open live handle and inject GetByteArrayElements OOM across ALL 5 entry points! */
-        jlong hv = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrOpen(env, NULL, jmp, 2, JNI_FALSE);
-        CHECK(hv > 0, "open live VLOCR JNI handle for CheckJNI OOM injection");
+        /* Open live handle and inject GetByteArrayElements OOM across ALL Waraqa JNI entry points! */
+        jlong hv = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInit(env, NULL, jmp, 2);
+        CHECK(hv > 0, "open live Waraqa JNI handle for CheckJNI OOM injection");
 
         uint8_t rgba16[16u * 16u * 4u];
         memset(rgba16, 240, sizeof(rgba16));
@@ -4364,24 +4351,6 @@ static void test_community_209_175_172_hardening(void) {
                   atomic_load(&g_chk_jni.checkjni_violations) == 0,
                   "#209 [PR203-2] nativeRecognizeLineRgba clears OOM exception before NewString");
             free(o2);
-
-            atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
-            char *o3 = chk_take_jstr(Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeRgba(
-                env, NULL, hv, (jbyteArray)&arr16, 16, 16, 4));
-            CHECK(o3 != NULL && strstr(o3, "\"oom\"") != NULL &&
-                  atomic_load(&g_chk_jni.pending_exception) == 0 &&
-                  atomic_load(&g_chk_jni.checkjni_violations) == 0,
-                  "#209 [PR203-2] nativeVlocrRecognizeRgba clears OOM exception before NewString");
-            free(o3);
-
-            atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
-            char *o4 = chk_take_jstr(Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeTiledRgba(
-                env, NULL, hv, (jbyteArray)&arr16, 16, 16, 4, 2));
-            CHECK(o4 != NULL && strstr(o4, "\"oom\"") != NULL &&
-                  atomic_load(&g_chk_jni.pending_exception) == 0 &&
-                  atomic_load(&g_chk_jni.checkjni_violations) == 0,
-                  "#209 [PR203-2] nativeVlocrRecognizeTiledRgba clears OOM exception before NewString");
-            free(o4);
 
             atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
             jint prc = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf(
@@ -5481,40 +5450,8 @@ static void test_v422_e6_ocr_hardening(void) {
               "#368[4] q4_ocr_dsp_{scratch_bytes,plan_io_layout} fail closed on arithmetic overflow");
     }
 
-    /* 4m-6. #368 #5 PDF/VLOCR HTML tag delimiters, JSON trailing-garbage number & corrupt JPEG AC */
+    /* 4m-6. #368 #5 corrupt JPEG AC bounds checking */
     {
-        char *plain1 = NULL, *plain2 = NULL, *plain3 = NULL, *plain4 = NULL;
-        const int p1 = q4_vlocr_parse_table_to_text("Read <this> line", &plain1);
-        const int p2 = q4_vlocr_parse_table_to_text("Use <true> and <tree> with <table_name> here", &plain2);
-        const int p3 = q4_vlocr_parse_table_to_text(
-            "<table><tr><th>Name</th><td>Ali</td></tr><tr><td>Age</td><td>30<br/>yrs</td></tr></table>", &plain3);
-        const int p4 = q4_vlocr_parse_table_to_text(
-            "<table><tr><td>Keep </this> and </true> and <break> ok</td></tr></table>", &plain4);
-        CHECK(p1 == Q4_OCR_OK && plain1 && strcmp(plain1, "Read <this> line") == 0 &&
-              p2 == Q4_OCR_OK && plain2 && strcmp(plain2, "Use <true> and <tree> with <table_name> here") == 0 &&
-              p3 == Q4_OCR_OK && plain3 && strcmp(plain3, "Name\tAli\nAge\t30 yrs") == 0 &&
-              p4 == Q4_OCR_OK && plain4 && strcmp(plain4, "Keep  and  and  ok") == 0,
-              "#368[5] HTML table tag parser requires tag delimiter (<this>/<true>/<table_name> keep spaces)");
-        free(plain1); free(plain2); free(plain3); free(plain4);
-
-        q4_vlocr_doc_t doc;
-        const int g1 = q4_vlocr_parse_grounded_output("Read <this> line", 800u, 600u, &doc);
-        const bool g1_ok = (g1 == Q4_OCR_OK && doc.n_blocks == 1u &&
-                            doc.blocks[0].type == Q4_VLOCR_BLK_TEXT &&
-                            doc.blocks[0].plain_text != NULL &&
-                            strcmp(doc.blocks[0].plain_text, "Read <this> line") == 0);
-        q4_vlocr_doc_free(&doc);
-
-        /* Trailing-garbage JSON number "1.2.3" must NOT parse as valid JSON bbox */
-        const char *bad_json_bbox = "[{\"type\":\"text\",\"bbox\":[1.2.3,10,200,50],\"text\":\"bad\"}]";
-        const int g2 = q4_vlocr_parse_grounded_output(bad_json_bbox, 1000u, 1000u, &doc);
-        const bool g2_ok = (g2 == Q4_OCR_OK &&
-                            !(doc.n_blocks == 1u && fabsf(doc.blocks[0].bbox_norm[0] - 1.2f) < 0.05f &&
-                              doc.blocks[0].plain_text && strcmp(doc.blocks[0].plain_text, "bad") == 0));
-        q4_vlocr_doc_free(&doc);
-        CHECK(g1_ok && g2_ok,
-              "#368[5] grounded parser keeps <this> as BLK_TEXT & rejects malformed '1.2.3' JSON bbox");
-
         /* Corrupt JPEG AC:
          * Case A: DC=0 (bit '0') + 4x ZRL 0xF0 ('10' x4 => k=1+64=65 > 64) -> Q4_OCR_ERR_FORMAT
          *   bits: 0 10 10 10 10 0000000 -> 01010101 00000000 = 0x55, 0x00
@@ -5601,7 +5538,7 @@ static void test_v422_e6_ocr_hardening(void) {
         q4_ocr_engine_t *eng = NULL;
         bool ok_setup = write_synth_q4ocr(p_jni, &cfg) && (q4_ocr_init(p_jni, 1, &eng) == Q4_OCR_OK) && eng;
         if (ok_setup) {
-            const jlong h = ocr_slot_register(Q4_VLOCR_CONTAINER_WARAQA, eng, NULL);
+            const jlong h = ocr_slot_register(eng);
             ocr_jni_slot_t *slot = ocr_slot_acquire(h);
             CHECK(h > 0 && slot != NULL, "#368[9] register & acquire OCR JNI slot");
             if (slot) {

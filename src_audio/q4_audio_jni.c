@@ -604,8 +604,8 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeOpen(
         q4_audio_npu_auto_release();
         return (jlong)0;
     }
-    AUD_LOGI("nativeOpen ok (asr=%d tts=%d threads=%d sha256=%s npu_hmx=%s)",
-             eng->asr != NULL ? 1 : 0, eng->tts != NULL ? 1 : 0, eng->n_threads,
+    AUD_LOGI("nativeOpen ok (asr=%d tts=0 threads=%d sha256=%s npu_hmx=%s)",
+             eng->asr != NULL ? 1 : 0, eng->n_threads,
              verify_sha256 ? "full" : "stamp-hit",
              npu_hmx_live ? "true" : "false");
     return handle;
@@ -667,25 +667,8 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizeToWav(
     jstring jLangHint,
     jstring jOutWavPath,
     jfloat  speed) {
-    (void)clazz;
-    if (!env) return (jint)Q4_AUD_ERR_ARG;
-    q4_audio_engine_t *eng = aud_jni_acquire(handle);
-    char *text     = dup_jstr_opt(env, jText);
-    char *lang     = dup_jstr_opt(env, jLangHint);
-    char *out_path = dup_jstr_opt(env, jOutWavPath);
-
-    if (!eng || !eng->tts || !text || !out_path) {
-        free(text); free(lang); free(out_path);
-        if (eng) aud_jni_release(handle);
-        return (jint)Q4_AUD_ERR_ARG;
-    }
-
-    q4_tts_stats_t st;
-    int rc = q4_tts_synthesize_to_wav(eng->tts, text, lang, out_path,
-                                      (float)speed, 0u, false, &st);
-    aud_jni_release(handle);
-    free(text); free(lang); free(out_path);
-    return (jint)rc;
+    (void)env; (void)clazz; (void)handle; (void)jText; (void)jLangHint; (void)jOutWavPath; (void)speed;
+    return (jint)Q4_AUD_ERR_UNSUP;
 }
 
 JNIEXPORT jstring JNICALL
@@ -845,149 +828,9 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16(
     jint     odeSteps,
     jboolean useMidpoint,
     jint     outSampleRate) {
-    (void)clazz;
-    if (!env || handle == 0 || !jText) return NULL;
-    q4_audio_engine_t *eng = aud_jni_acquire(handle);
-    if (!eng || !eng->tts) {
-        if (eng) aud_jni_release(handle);
-        return NULL;
-    }
-
-    char *text = dup_jstr_opt(env, jText);
-    char *lang = dup_jstr_opt(env, jLangHint);
-    if (!text) {
-        free(lang);
-        aud_jni_release(handle);
-        return NULL;
-    }
-
-    /* When odeSteps <= 0: Supertonic-3 uses proven 5-step default (0u), SILMA uses 10-step Sway */
-    const uint32_t default_steps =
-        (q4_tts_get_model_kind(eng->tts) == (uint32_t)Q4_AUD_MODEL_SUPERTONIC3)
-            ? 0u
-            : Q4_AUD_TTS_CONV_DEFAULT_STEPS;
-    const uint32_t steps    = (odeSteps > 0) ? (uint32_t)odeSteps : default_steps;
-    const bool     midpoint = (odeSteps > 0) ? (useMidpoint == JNI_TRUE) : false;
-    const uint32_t out_sr   = (outSampleRate > 0) ? (uint32_t)outSampleRate : 0u;
-
-    int16_t *pcm16 = NULL;
-    size_t   n_pcm = 0u;
-    uint32_t actual_sr = 0u;
-    q4_tts_stats_t st;
-    int rc = q4_tts_synthesize_pcm16(eng->tts, text, lang, (float)speed,
-                                     steps, midpoint, out_sr,
-                                     &pcm16, &n_pcm, &actual_sr, &st);
-    aud_jni_release(handle);
-    free(text);
-    free(lang);
-    if (rc != Q4_AUD_OK || !pcm16 || n_pcm == 0u || n_pcm > (size_t)INT32_MAX) {
-        free(pcm16);
-        return NULL;
-    }
-
-    jshortArray jarr = (*env)->NewShortArray(env, (jsize)n_pcm);
-    if (jarr) {
-        (*env)->SetShortArrayRegion(env, jarr, 0, (jsize)n_pcm, (const jshort *)pcm16);
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
-            (*env)->DeleteLocalRef(env, jarr);
-            jarr = NULL;
-        }
-    } else if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-    }
-    free(pcm16);
-    return jarr;
-}
-
-/* Automatic ART/JVM thread detach for async NeuCodec consumer pthread */
-static pthread_once_t g_jni_detach_once   = PTHREAD_ONCE_INIT;
-static pthread_key_t  g_jni_detach_key;
-static bool           g_jni_detach_key_ok = false;
-
-static void jni_thread_detach_dtor(void *arg) {
-    JavaVM *vm = (JavaVM *)arg;
-    if (vm) {
-        (void)(*vm)->DetachCurrentThread(vm);
-    }
-}
-
-static void jni_init_detach_key(void) {
-    if (pthread_key_create(&g_jni_detach_key, jni_thread_detach_dtor) == 0) {
-        g_jni_detach_key_ok = true;
-    }
-}
-
-typedef struct jni_pcm_stream_ctx_s {
-    JavaVM       *vm;
-    JNIEnv       *caller_env;
-    pthread_t     caller_tid;
-    jobject       j_callback;   /* GlobalRef so safe from async consumer pthread */
-    jmethodID     mid_on_chunk;
-    _Atomic bool  java_exception;
-} jni_pcm_stream_ctx_t;
-
-static bool jni_pcm_chunk_trampoline(const int16_t *pcm16,
-                                     size_t n_samples,
-                                     uint32_t sample_rate,
-                                     bool is_final,
-                                     void *user) {
-    jni_pcm_stream_ctx_t *jctx = (jni_pcm_stream_ctx_t *)user;
-    if (!jctx || !jctx->j_callback || !jctx->mid_on_chunk || !pcm16 || n_samples == 0u) {
-        return false;
-    }
-    if (n_samples > (size_t)INT32_MAX) return false;
-
-    JNIEnv *env = NULL;
-    bool detach_after = false;
-    if (pthread_equal(pthread_self(), jctx->caller_tid)) {
-        env = jctx->caller_env;
-    } else if (jctx->vm) {
-        jint gst = (*jctx->vm)->GetEnv(jctx->vm, (void **)&env, JNI_VERSION_1_6);
-        if (gst == JNI_EDETACHED) {
-#if defined(__ANDROID__)
-            if ((*jctx->vm)->AttachCurrentThread(jctx->vm, &env, NULL) != JNI_OK || !env) {
-                return false;
-            }
-#else
-            if ((*jctx->vm)->AttachCurrentThread(jctx->vm, (void **)&env, NULL) != JNI_OK || !env) {
-                return false;
-            }
-#endif
-            if (g_jni_detach_key_ok) {
-                (void)pthread_setspecific(g_jni_detach_key, jctx->vm);
-            } else {
-                detach_after = true;
-            }
-        } else if (gst != JNI_OK || !env) {
-            return false;
-        }
-    }
-    if (!env) return false;
-
-    jshortArray jarr = (*env)->NewShortArray(env, (jsize)n_samples);
-    if (!jarr) {
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
-            atomic_store_explicit(&jctx->java_exception, true, memory_order_release);
-        }
-        if (detach_after && jctx->vm) (void)(*jctx->vm)->DetachCurrentThread(jctx->vm);
-        return false;
-    }
-    (*env)->SetShortArrayRegion(env, jarr, 0, (jsize)n_samples, (const jshort *)pcm16);
-    jboolean keep = (*env)->CallBooleanMethod(env, jctx->j_callback, jctx->mid_on_chunk,
-                                              jarr, (jint)sample_rate,
-                                              is_final ? JNI_TRUE : JNI_FALSE);
-    /* Mandatory DeleteLocalRef per chunk: zero local-ref overflow even on 5-min syntheses */
-    (*env)->DeleteLocalRef(env, jarr);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        atomic_store_explicit(&jctx->java_exception, true, memory_order_release);
-        if (detach_after && jctx->vm) (void)(*jctx->vm)->DetachCurrentThread(jctx->vm);
-        return false;
-    }
-    if (detach_after && jctx->vm) (void)(*jctx->vm)->DetachCurrentThread(jctx->vm);
-    return (keep == JNI_TRUE);
+    (void)env; (void)clazz; (void)handle; (void)jText; (void)jLangHint;
+    (void)speed; (void)odeSteps; (void)useMidpoint; (void)outSampleRate;
+    return NULL;
 }
 
 JNIEXPORT jint JNICALL
@@ -1002,76 +845,9 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
     jboolean useMidpoint,
     jint     outSampleRate,
     jobject  jCallback) {
-    (void)clazz;
-    if (!env || handle == 0 || !jText || !jCallback) return (jint)Q4_AUD_ERR_ARG;
-    q4_audio_engine_t *eng = aud_jni_acquire(handle);
-    if (!eng || !eng->tts) {
-        if (eng) aud_jni_release(handle);
-        return (jint)Q4_AUD_ERR_ARG;
-    }
-
-    pthread_once(&g_jni_detach_once, jni_init_detach_key);
-
-    jclass cb_cls = (*env)->GetObjectClass(env, jCallback);
-    if (!cb_cls) {
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        aud_jni_release(handle);
-        return (jint)Q4_AUD_ERR_ARG;
-    }
-    jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onPcmChunk", "([SIZ)Z");
-    (*env)->DeleteLocalRef(env, cb_cls);
-    if (!mid || (*env)->ExceptionCheck(env)) {
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        aud_jni_release(handle);
-        return (jint)Q4_AUD_ERR_ARG;
-    }
-
-    JavaVM *vm = NULL;
-    if ((*env)->GetJavaVM(env, &vm) != JNI_OK) vm = NULL;
-    jobject g_cb = (*env)->NewGlobalRef(env, jCallback);
-    if (!g_cb) {
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        aud_jni_release(handle);
-        return (jint)Q4_AUD_ERR_OOM;
-    }
-
-    char *text = dup_jstr_opt(env, jText);
-    char *lang = dup_jstr_opt(env, jLangHint);
-    if (!text) {
-        free(lang);
-        (*env)->DeleteGlobalRef(env, g_cb);
-        aud_jni_release(handle);
-        return (jint)Q4_AUD_ERR_ARG;
-    }
-
-    const uint32_t default_steps =
-        (q4_tts_get_model_kind(eng->tts) == (uint32_t)Q4_AUD_MODEL_SUPERTONIC3)
-            ? 0u
-            : Q4_AUD_TTS_CONV_DEFAULT_STEPS;
-    const uint32_t steps    = (odeSteps > 0) ? (uint32_t)odeSteps : default_steps;
-    const bool     midpoint = (odeSteps > 0) ? (useMidpoint == JNI_TRUE) : false;
-    const uint32_t out_sr   = (outSampleRate > 0) ? (uint32_t)outSampleRate : 0u;
-
-    jni_pcm_stream_ctx_t jctx;
-    jctx.vm           = vm;
-    jctx.caller_env   = env;
-    jctx.caller_tid   = pthread_self();
-    jctx.j_callback   = g_cb;
-    jctx.mid_on_chunk = mid;
-    atomic_init(&jctx.java_exception, false);
-
-    q4_tts_stats_t st;
-    int rc = q4_tts_synthesize_pcm16_stream(eng->tts, text, lang, (float)speed,
-                                            steps, midpoint, out_sr,
-                                            jni_pcm_chunk_trampoline, &jctx, &st);
-    aud_jni_release(handle);
-    (*env)->DeleteGlobalRef(env, g_cb);
-    free(text);
-    free(lang);
-    if (atomic_load_explicit(&jctx.java_exception, memory_order_acquire)) {
-        return (jint)Q4_AUD_ERR_INTERNAL;
-    }
-    return (jint)rc;
+    (void)env; (void)clazz; (void)handle; (void)jText; (void)jLangHint;
+    (void)speed; (void)odeSteps; (void)useMidpoint; (void)outSampleRate; (void)jCallback;
+    return (jint)Q4_AUD_ERR_UNSUP;
 }
 
 JNIEXPORT void JNICALL
@@ -1079,13 +855,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort(
     JNIEnv *env,
     jclass  clazz,
     jlong   handle) {
-    (void)env;
-    (void)clazz;
-    q4_audio_engine_t *eng = aud_jni_acquire(handle);
-    if (!eng) return;
-    q4_aud_npu_dispatch_barge_in();
-    q4_audio_engine_tts_abort(eng);
-    aud_jni_release(handle);
+    (void)env; (void)clazz; (void)handle;
 }
 
 /* =========================================================================

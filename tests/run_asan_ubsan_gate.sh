@@ -9,16 +9,16 @@
 #   - src/test_host_unit.c
 #   - src_img/test_img_host_unit.c
 #   - src_ocr/test_ocr_unit.c
-#   - src_reflex/test_reflex_unit.c
+#   - 
 #   - src_audio/test_audio_unit.c
 #   - tests/fuzz/fuzz_containers_and_http.c (-DHARMONY_FUZZ_STANDALONE)
 #
 # Strictly out-of-tree: builds ALL objects & binaries under /tmp so ZERO files
-# are written into src/, src_img/, src_ocr/, src_reflex/, src_audio/, or tests/.
+# are written into src/, src_img/, src_ocr/, src_audio/, or tests/.
 #
 # Usage:
 #   bash tests/run_asan_ubsan_gate.sh
-#   bash tests/run_asan_ubsan_gate.sh --suites host,img,ocr,reflex,audio,fuzz
+#   bash tests/run_asan_ubsan_gate.sh --suites host,img,ocr,audio,fuzz
 #   bash tests/run_asan_ubsan_gate.sh --fuzz-iters 2000 --continue-on-error
 #   bash tests/run_asan_ubsan_gate.sh --libfuzzer-runs 1000   # requires clang+libFuzzer
 set -euo pipefail
@@ -26,7 +26,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-SUITES="host,img,ocr,reflex,audio,fuzz"
+SUITES="host,img,ocr,audio,fuzz"
 FUZZ_ITERS=2000
 FUZZ_TARGET="all"
 CONTINUE_ON_ERROR=0
@@ -181,7 +181,6 @@ echo "========================================================================"
 HOST_OBJ_DIR="${BUILD_DIR}/obj_host"
 IMG_OBJ_DIR="${BUILD_DIR}/obj_img"
 OCR_OBJ_DIR="${BUILD_DIR}/obj_ocr"
-REFLEX_OBJ_DIR="${BUILD_DIR}/obj_reflex"
 AUDIO_OBJ_DIR="${BUILD_DIR}/obj_audio"
 
 mapfile -t HOST_CORE_SRCS < <(extract_core_srcs "${ROOT_DIR}/src/build_host.sh" "${ROOT_DIR}/src")
@@ -202,16 +201,12 @@ IMG_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_img -I${ROOT_DI
 mapfile -t OCR_CORE_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_ocr/build_ocr_host.sh" "${ROOT_DIR}/src_ocr")
 OCR_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
 
-mapfile -t REFLEX_CORE_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_reflex/build_reflex_host.sh" "${ROOT_DIR}/src_reflex")
-REFLEX_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_reflex"
-
 mapfile -t AUDIO_CORE_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_audio/build_audio.sh" "${ROOT_DIR}/src_audio")
 AUDIO_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_audio"
 
 BUILT_HOST=0
 BUILT_IMG=0
 BUILT_OCR=0
-BUILT_REFLEX=0
 BUILT_AUDIO=0
 
 build_host_objs() {
@@ -233,13 +228,6 @@ build_ocr_objs() {
     echo "[asan-gate] Compiling src_ocr/ core objects (${#OCR_CORE_SRCS[@]} TUs)..."
     compile_parallel "${OCR_OBJ_DIR}" "${OCR_CFLAGS}" "${OCR_CORE_SRCS[@]}" || return 1
     BUILT_OCR=1
-}
-
-build_reflex_objs() {
-    if [[ "${BUILT_REFLEX}" == "1" ]]; then return 0; fi
-    echo "[asan-gate] Compiling src_reflex/ core objects (${#REFLEX_CORE_SRCS[@]} TUs)..."
-    compile_parallel "${REFLEX_OBJ_DIR}" "${REFLEX_CFLAGS}" "${REFLEX_CORE_SRCS[@]}" || return 1
-    BUILT_REFLEX=1
 }
 
 build_audio_objs() {
@@ -282,7 +270,7 @@ if suite_enabled "host"; then
     fi
 
     # v4.2 (#326): Also execute the 4 v4.2 host regression binaries under ASan+LSan+UBSan
-    for v42_t in test_hkv_v051 test_v42_srv_perf_guard test_v42_suffix_tree test_v42_gdn_ckpt_dasc; do
+    for v42_t in test_hkv_v051 test_v42_srv_perf_guard test_v42_gdn_ckpt_dasc; do
         v42_src="${ROOT_DIR}/tests/${v42_t}.c"
         if [[ ! -f "${v42_src}" ]]; then continue; fi
         echo "--- [1/6] ASan+UBSan: tests/${v42_t}.c ---"
@@ -290,15 +278,9 @@ if suite_enabled "host"; then
         "${CC}" ${HOST_CFLAGS} -c "${v42_src}" -o "${HOST_OBJ_DIR}/${v42_t}.c.o"
         V42_BRC=$?
         if [[ ${V42_BRC} -eq 0 ]]; then
-            if [[ "${v42_t}" == "test_v42_suffix_tree" ]]; then
-                # shellcheck disable=SC2086
-                "${CC}" ${LINK_SAN_FLAGS} "${HOST_OBJ_DIR}/q4_suffix_tree.c.o" "${HOST_OBJ_DIR}/${v42_t}.c.o" \
-                    -o "${BUILD_DIR}/${v42_t}_asan" -lm
-            else
-                # shellcheck disable=SC2086
-                "${CC}" ${LINK_SAN_FLAGS} "${HOST_OBJS[@]}" "${HOST_OBJ_DIR}/${v42_t}.c.o" \
-                    -o "${BUILD_DIR}/${v42_t}_asan" -pthread -lm -ldl
-            fi
+            # shellcheck disable=SC2086
+            "${CC}" ${LINK_SAN_FLAGS} "${HOST_OBJS[@]}" "${HOST_OBJ_DIR}/${v42_t}.c.o" \
+                -o "${BUILD_DIR}/${v42_t}_asan" -pthread -lm -ldl
             V42_BRC=$?
         fi
         if [[ ${V42_BRC} -eq 0 ]]; then
@@ -386,40 +368,6 @@ if suite_enabled "ocr"; then
     set -e
 fi
 
-# 4. src_reflex/test_reflex_unit
-if suite_enabled "reflex"; then
-    echo "--- [4/6] ASan+UBSan: src_reflex/test_reflex_unit ---"
-    set +e
-    build_reflex_objs
-    # shellcheck disable=SC2086
-    "${CC}" ${REFLEX_CFLAGS} -c "${ROOT_DIR}/src_reflex/test_reflex_unit.c" -o "${REFLEX_OBJ_DIR}/test_reflex_unit.c.o"
-    BUILD_RC=$?
-    if [[ ${BUILD_RC} -eq 0 ]]; then
-        REFLEX_OBJS=()
-        for s in "${REFLEX_CORE_SRCS[@]}"; do
-            REFLEX_OBJS+=("${REFLEX_OBJ_DIR}/$(basename "${s}").o")
-        done
-        # shellcheck disable=SC2086
-        "${CC}" ${LINK_SAN_FLAGS} "${REFLEX_OBJS[@]}" "${REFLEX_OBJ_DIR}/test_reflex_unit.c.o" \
-            -o "${BUILD_DIR}/test_reflex_unit_asan" -pthread -lm
-        BUILD_RC=$?
-    fi
-    if [[ ${BUILD_RC} -eq 0 ]]; then
-        "${BUILD_DIR}/test_reflex_unit_asan" > "${BUILD_DIR}/reflex.log" 2>&1
-        RUN_RC=$?
-        if [[ ${RUN_RC} -eq 0 ]]; then
-            tail -n 15 "${BUILD_DIR}/reflex.log"
-        else
-            grep -n -E "ERROR:|SUMMARY:|runtime error:|#[0-9]+ |FAIL" "${BUILD_DIR}/reflex.log" | head -n 45 || true
-        fi
-        SUMMARY="$(grep -E "passed|failed|ERROR:|runtime error:" "${BUILD_DIR}/reflex.log" | tail -n 3 | tr '\n' ' ')"
-        record_result "test_reflex_unit" "${RUN_RC}" "${SUMMARY}"
-    else
-        record_result "test_reflex_unit" "${BUILD_RC}" "compile/link failed"
-    fi
-    set -e
-fi
-
 # 5. src_audio/test_audio_unit
 if suite_enabled "audio"; then
     echo "--- [5/6] ASan+UBSan: src_audio/test_audio_unit ---"
@@ -461,10 +409,9 @@ if suite_enabled "fuzz"; then
     build_host_objs
     build_img_objs
     build_ocr_objs
-    build_reflex_objs
     build_audio_objs
 
-    # Compile DSP host-ref objects (including spec_dfly2.c for direct q4_dfly2_load fuzzing)
+    # Compile DSP host-ref objects for container/dequant fuzzing
     DSP_OBJ_DIR="${BUILD_DIR}/obj_dsp"
     DSP_FUZZ_SRCS=(
         "${ROOT_DIR}/dsp/q4_fitq_ops.c"
@@ -474,7 +421,6 @@ if suite_enabled "fuzz"; then
         "${ROOT_DIR}/dsp/qsa_attn.c"
         "${ROOT_DIR}/dsp/moe_fused.c"
         "${ROOT_DIR}/dsp/spec_draft.c"
-        "${ROOT_DIR}/dsp/spec_dfly2.c"
         "${ROOT_DIR}/dsp/vision_vit.c"
     )
     DSP_FUZZ_CFLAGS="${SAN_FLAGS} -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function -I${ROOT_DIR}/dsp -I${ROOT_DIR}/include"
@@ -511,16 +457,13 @@ if suite_enabled "fuzz"; then
     for s in "${OCR_CORE_SRCS[@]}"; do
         FUZZ_LINK_OBJS+=("${OCR_OBJ_DIR}/$(basename "${s}").o")
     done
-    for s in "${REFLEX_CORE_SRCS[@]}"; do
-        FUZZ_LINK_OBJS+=("${REFLEX_OBJ_DIR}/$(basename "${s}").o")
-    done
     for s in "${AUDIO_CORE_SRCS[@]}"; do
         FUZZ_LINK_OBJS+=("${AUDIO_OBJ_DIR}/$(basename "${s}").o")
     done
 
     FUZZ_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Wno-unused-function -DHARMONY_FUZZ_STANDALONE \
         -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img \
-        -I${ROOT_DIR}/src_audio -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/src_img -I${ROOT_DIR}/src_reflex \
+        -I${ROOT_DIR}/src_audio -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/src_img \
         ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM"
 
     # shellcheck disable=SC2086
@@ -608,12 +551,6 @@ if suite_enabled "fuzz"; then
                     -c "${s}" -o "${obj}"
                 LF_OBJS+=("${obj}")
             done
-            for s in "${REFLEX_CORE_SRCS[@]}"; do
-                obj="${LF_DIR}/reflex_$(basename "${s}").o"
-                # shellcheck disable=SC2086
-                clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_reflex" -c "${s}" -o "${obj}"
-                LF_OBJS+=("${obj}")
-            done
             for s in "${AUDIO_CORE_SRCS[@]}"; do
                 obj="${LF_DIR}/audio_$(basename "${s}").o"
                 # shellcheck disable=SC2086
@@ -625,7 +562,7 @@ if suite_enabled "fuzz"; then
             clang -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined \
                 -Wall -Wextra -Wno-unused-function \
                 -I"${ROOT_DIR}/src" -I"${GEN_INC}" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
-                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_ocr" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_reflex" \
+                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_ocr" -I"${ROOT_DIR}/src_img" \
                 ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM \
                 "${ROOT_DIR}/tests/fuzz/fuzz_containers_and_http.c" "${LF_OBJS[@]}" \
                 -o "${LF_DIR}/fuzz_libfuzzer" -pthread -lm -ldl

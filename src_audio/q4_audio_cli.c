@@ -8,7 +8,6 @@
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
 #include "q4_audio_pipeline.h"
-#include "q4_tts_supertonic3.h"
 #include "q4_eager_duplex.h"
 
 #include <math.h>
@@ -29,65 +28,11 @@
 static void print_usage(const char *prog) {
     fprintf(stderr,
         "Usage:\n"
-        "  %s --asr <asr.q4aud> --wav <in.wav> [--lang auto|ar|en] [--threads N]\n"
-        "  %s --tts <tts.q4aud> --text <utf8> (--out|--out-wav) <out.wav>\n"
-        "       [--tts-lang <lang>] [--tts-style <M1..M5|F1..F5>] [--tts-steps <N>] [--tts-speed <f>]\n"
-        "       [--out-sr <Hz>] [--stream] [--text2 <utf8> --out2 <out2.wav> [--lang2 <hint>]]\n"
-        "       [--lang <hint>] [--speed <f>] [--steps <N>] [--midpoint] [--threads N]\n"
+        "  %s --asr <cohere.q4aud> --wav <in.wav> [--lang auto|ar|en] [--threads N]\n"
         "  %s --smart-turn <model.q4st> --wav <in.wav> [--eot-thresh 0.50] [--threads N]\n"
         "  %s --duplex-sim [--smart-turn <model.q4st>] [--wav <in.wav>] [--lang auto|ar|en] [--threads N]\n"
-        "  %s --caps [--asr <model>] [--tts <model>] [--smart-turn <model>]\n",
-        prog, prog, prog, prog, prog);
-}
-
-typedef struct cli_stream_acc_s {
-    int16_t *pcm;
-    size_t   len;
-    size_t   cap;
-    uint32_t chunks;
-    uint32_t sr;
-} cli_stream_acc_t;
-
-static bool cli_stream_cb(const int16_t *pcm16,
-                          size_t n_samples,
-                          uint32_t sample_rate,
-                          bool is_final,
-                          void *user) {
-    (void)is_final;
-    cli_stream_acc_t *acc = (cli_stream_acc_t *)user;
-    acc->chunks++;
-    acc->sr = sample_rate;
-    if (acc->len + n_samples > acc->cap) {
-        size_t ncap = (acc->cap == 0u) ? 8192u : acc->cap * 2u;
-        while (ncap < acc->len + n_samples) ncap *= 2u;
-        int16_t *nb = (int16_t *)realloc(acc->pcm, ncap * sizeof(int16_t));
-        if (!nb) return false;
-        acc->pcm = nb;
-        acc->cap = ncap;
-    }
-    memcpy(acc->pcm + acc->len, pcm16, n_samples * sizeof(int16_t));
-    acc->len += n_samples;
-    return true;
-}
-
-static void cli_build_tts_hint(const char *lang, const char *style, char *out, size_t cap) {
-    const char *l = (lang && lang[0]) ? lang : "auto";
-    if (style && style[0] && strstr(l, "voice=") == NULL && strstr(l, "style=") == NULL) {
-        snprintf(out, cap, "%s;style=%s", l, style);
-    } else {
-        snprintf(out, cap, "%s", l);
-    }
-}
-
-static int cli_write_pcm16_wav(const char *path, const int16_t *pcm16, size_t n_samples, uint32_t sr) {
-    if (!path || !pcm16 || n_samples == 0u || sr == 0u) return Q4_AUD_ERR_ARG;
-    float *f = (float *)malloc(n_samples * sizeof(float));
-    if (!f) return Q4_AUD_ERR_OOM;
-    const float inv = 1.0f / 32768.0f;
-    for (size_t i = 0u; i < n_samples; i++) f[i] = (float)pcm16[i] * inv;
-    int rc = q4_aud_wav_write_pcm16(path, f, n_samples, sr);
-    free(f);
-    return rc;
+        "  %s --caps [--asr <model>] [--smart-turn <model>]\n",
+        prog, prog, prog, prog);
 }
 
 typedef struct cli_duplex_obs_s {
@@ -304,26 +249,12 @@ int main(int argc, char **argv) {
     cli_configure_cdsp_env_single_threaded();
 #endif
     const char *asr_path        = NULL;
-    const char *tts_path        = NULL;
     const char *smart_turn_path = NULL;
     const char *wav_in          = NULL;
-    const char *text_in         = NULL;
-    const char *wav_out         = NULL;
-    const char *text_in2        = NULL;
-    const char *wav_out2        = NULL;
     const char *lang_hint       = "auto";
-    const char *lang_hint2      = NULL;
-    const char *tts_style       = NULL;
-    float       speed           = 1.0f;
-    bool        speed_set       = false;
-    uint32_t    steps           = 16u;
-    bool        steps_set       = false;
-    uint32_t    out_sr          = 0u;
     float       eot_thresh      = 0.50f;
     int         threads         = 4;
     bool        verify          = true;
-    bool        midpoint        = false;
-    bool        stream_mode     = false;
     bool        duplex_sim      = false;
     bool        show_caps       = false;
 
@@ -333,40 +264,12 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--asr") == 0 && i + 1 < argc) {
             asr_path = argv[++i];
-        } else if (strcmp(argv[i], "--tts") == 0 && i + 1 < argc) {
-            tts_path = argv[++i];
         } else if (strcmp(argv[i], "--smart-turn") == 0 && i + 1 < argc) {
             smart_turn_path = argv[++i];
         } else if (strcmp(argv[i], "--wav") == 0 && i + 1 < argc) {
             wav_in = argv[++i];
-        } else if (strcmp(argv[i], "--text") == 0 && i + 1 < argc) {
-            text_in = argv[++i];
-        } else if ((strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "--out-wav") == 0) && i + 1 < argc) {
-            wav_out = argv[++i];
-        } else if (strcmp(argv[i], "--text2") == 0 && i + 1 < argc) {
-            text_in2 = argv[++i];
-        } else if (strcmp(argv[i], "--out2") == 0 && i + 1 < argc) {
-            wav_out2 = argv[++i];
-        } else if ((strcmp(argv[i], "--lang") == 0 || strcmp(argv[i], "--tts-lang") == 0) && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--lang") == 0 && i + 1 < argc) {
             lang_hint = argv[++i];
-        } else if (strcmp(argv[i], "--lang2") == 0 && i + 1 < argc) {
-            lang_hint2 = argv[++i];
-        } else if ((strcmp(argv[i], "--tts-style") == 0 || strcmp(argv[i], "--tts-voice") == 0) && i + 1 < argc) {
-            tts_style = argv[++i];
-        } else if ((strcmp(argv[i], "--speed") == 0 || strcmp(argv[i], "--tts-speed") == 0) && i + 1 < argc) {
-            const char *arg = argv[++i];
-            char *ep = NULL;
-            speed = strtof(arg, &ep);
-            if (!ep || ep == arg || *ep != '\0' || !(speed > 0.0f) || !isfinite(speed)) {
-                fprintf(stderr, "Invalid --speed value '%s' (must be finite > 0)\n", arg);
-                return 2;
-            }
-            speed_set = true;
-        } else if ((strcmp(argv[i], "--steps") == 0 || strcmp(argv[i], "--tts-steps") == 0) && i + 1 < argc) {
-            steps = (uint32_t)strtoul(argv[++i], NULL, 10);
-            steps_set = true;
-        } else if (strcmp(argv[i], "--out-sr") == 0 && i + 1 < argc) {
-            out_sr = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--eot-thresh") == 0 && i + 1 < argc) {
             const char *arg = argv[++i];
             char *ep = NULL;
@@ -377,10 +280,6 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--midpoint") == 0) {
-            midpoint = true;
-        } else if (strcmp(argv[i], "--stream") == 0) {
-            stream_mode = true;
         } else if (strcmp(argv[i], "--duplex-sim") == 0) {
             duplex_sim = true;
         } else if (strcmp(argv[i], "--no-verify") == 0) {
@@ -394,13 +293,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!show_caps && !asr_path && !tts_path && !smart_turn_path && !duplex_sim) {
+    if (!show_caps && !asr_path && !smart_turn_path && !duplex_sim) {
         print_usage(argv[0]);
         return 2;
     }
 
-    /* v4.1 GAP-1: Auto-wire live Hexagon CDSP HMX audio offload (respects
-     * HARMONY_VOICE_NPU_OFFLOAD; falls back gracefully to CPU NEON if absent). */
     (void)q4_audio_npu_auto_acquire();
 
     q4_smart_turn_ctx_t *st_ctx = NULL;
@@ -415,8 +312,8 @@ int main(int argc, char **argv) {
     }
 
     q4_audio_engine_t *eng = NULL;
-    if (show_caps || asr_path || tts_path) {
-        int rc = q4_audio_engine_open(asr_path, tts_path, verify, threads, &eng, err, sizeof(err));
+    if (show_caps || asr_path) {
+        int rc = q4_audio_engine_open(asr_path, NULL, verify, threads, &eng, err, sizeof(err));
         if (rc != Q4_AUD_OK) {
             fprintf(stderr, "[q4-audio] open failed (rc=%d): %s\n", rc, err);
             q4_smart_turn_close(st_ctx);
@@ -464,88 +361,6 @@ int main(int argc, char **argv) {
                res.language, res.audio_sec, res.elapsed_ms, res.rtf, res.n_tokens,
                res.n_segments, res.text ? res.text : "");
         q4_asr_result_free(&res);
-    }
-
-    if (tts_path && text_in && eng && eng->tts) {
-        const bool is_st3 = (q4_tts_get_model_kind(eng->tts) == (uint32_t)Q4_AUD_MODEL_SUPERTONIC3);
-        const uint32_t eff_steps = steps_set ? steps : (is_st3 ? 0u : 16u);
-        const float    eff_speed = speed_set ? speed : (is_st3 ? 0.0f : 1.0f);
-        char hint[128];
-        cli_build_tts_hint(lang_hint, tts_style, hint, sizeof(hint));
-        q4_tts_stats_t st;
-        memset(&st, 0, sizeof(st));
-        int rc = Q4_AUD_OK;
-
-        if (stream_mode) {
-            cli_stream_acc_t acc;
-            memset(&acc, 0, sizeof(acc));
-            rc = q4_tts_synthesize_pcm16_stream(eng->tts, text_in, hint, eff_speed,
-                                                eff_steps, midpoint, out_sr,
-                                                cli_stream_cb, &acc, &st);
-            if (rc == Q4_AUD_OK && wav_out && acc.pcm && acc.len > 0u) {
-                rc = cli_write_pcm16_wav(wav_out, acc.pcm, acc.len, acc.sr ? acc.sr : st.sample_rate);
-            }
-            if (rc != Q4_AUD_OK) {
-                free(acc.pcm);
-                fprintf(stderr, "[q4-audio] stream synthesize failed (rc=%d)\n", rc);
-                exit_rc = 1;
-                goto cli_cleanup;
-            }
-            printf("ok_stream model=%s out=%s sr=%u chunks=%u samples=%zu steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
-                   q4_tts_model_name(eng->tts), wav_out ? wav_out : "(none)",
-                   acc.sr ? acc.sr : st.sample_rate, acc.chunks, acc.len,
-                   st.n_steps, st.audio_sec, st.elapsed_ms, st.rtf);
-            free(acc.pcm);
-        } else if (wav_out && out_sr >= 8000u) {
-            int16_t *pcm16 = NULL;
-            size_t n_pcm = 0u;
-            uint32_t actual_sr = 0u;
-            rc = q4_tts_synthesize_pcm16(eng->tts, text_in, hint, eff_speed,
-                                         eff_steps, midpoint, out_sr,
-                                         &pcm16, &n_pcm, &actual_sr, &st);
-            if (rc == Q4_AUD_OK) {
-                rc = cli_write_pcm16_wav(wav_out, pcm16, n_pcm, actual_sr);
-            }
-            free(pcm16);
-            if (rc != Q4_AUD_OK) {
-                fprintf(stderr, "[q4-audio] synthesize failed (rc=%d)\n", rc);
-                exit_rc = 1;
-                goto cli_cleanup;
-            }
-            printf("ok out=%s model=%s sr=%u frames=%u steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
-                   wav_out, q4_tts_model_name(eng->tts), st.sample_rate, st.n_frames, st.n_steps,
-                   st.audio_sec, st.elapsed_ms, st.rtf);
-        } else if (wav_out) {
-            rc = q4_tts_synthesize_to_wav(eng->tts, text_in, hint, wav_out,
-                                          eff_speed, eff_steps, midpoint, &st);
-            if (rc != Q4_AUD_OK) {
-                fprintf(stderr, "[q4-audio] synthesize failed (rc=%d)\n", rc);
-                exit_rc = 1;
-                goto cli_cleanup;
-            }
-            printf("ok out=%s model=%s sr=%u frames=%u steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
-                   wav_out, q4_tts_model_name(eng->tts), st.sample_rate, st.n_frames, st.n_steps,
-                   st.audio_sec, st.elapsed_ms, st.rtf);
-        }
-    }
-
-    if (tts_path && text_in2 && wav_out2 && eng && eng->tts) {
-        const bool is_st3 = (q4_tts_get_model_kind(eng->tts) == (uint32_t)Q4_AUD_MODEL_SUPERTONIC3);
-        const uint32_t eff_steps = steps_set ? steps : (is_st3 ? 0u : 16u);
-        const float    eff_speed = speed_set ? speed : (is_st3 ? 0.0f : 1.0f);
-        char hint2[128];
-        cli_build_tts_hint(lang_hint2 ? lang_hint2 : lang_hint, tts_style, hint2, sizeof(hint2));
-        q4_tts_stats_t st2;
-        int rc = q4_tts_synthesize_to_wav(eng->tts, text_in2, hint2, wav_out2,
-                                          eff_speed, eff_steps, midpoint, &st2);
-        if (rc != Q4_AUD_OK) {
-            fprintf(stderr, "[q4-audio] synthesize2 failed (rc=%d)\n", rc);
-            exit_rc = 1;
-            goto cli_cleanup;
-        }
-        printf("ok2 out=%s model=%s sr=%u frames=%u steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
-               wav_out2, q4_tts_model_name(eng->tts), st2.sample_rate, st2.n_frames, st2.n_steps,
-               st2.audio_sec, st2.elapsed_ms, st2.rtf);
     }
 
     if (st_ctx && wav_in && !duplex_sim) {

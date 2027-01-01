@@ -59,17 +59,14 @@ extern "C" {
 
 typedef enum q4_audio_model_kind_e {
     Q4_AUD_MODEL_UNKNOWN            = 0,
-    Q4_AUD_MODEL_QWEN3_ASR_06B      = 1, /* Qwen/Qwen3-ASR-0.6B (Apache-2.0) */
-    Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS = 2, /* SILMA TTS v1 (Apache-2.0) + Vocos 24kHz (MIT) */
+    /* Legacy kinds 1 (Qwen3-ASR), 2 (SILMA TTS), 4 (Audar TTS), 5 (Supertonic-3 OpenRAIL-M)
+     * were permanently removed in Harmony v5.0. */
     Q4_AUD_MODEL_COHERE_ASR2        = 3, /* CohereLabs/cohere-transcribe-2.0[-nano] (Apache-2.0) */
-    Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC = 4, /* Audar-TTS-V1-Flash (AudarAI Open v1.0) + NeuCodec (Apache-2.0) */
-    Q4_AUD_MODEL_SUPERTONIC3        = 5, /* Supertone/supertonic-3 44.1 kHz 5-step Flow-Matching TTS (Open RAIL-M) */
     Q4_AUD_MODEL_AV_CED_TINY        = 6, /* mispeech/ced-tiny AudioSet-527 ViT event tagger (Apache-2.0) */
     Q4_AUD_MODEL_AV_CAMPP           = 7, /* 3D-Speaker CAM++ speaker embedder (Apache-2.0) */
-    Q4_AUD_MODEL_AV_YUNET           = 8, /* OpenCV Zoo YuNet 5-landmark face detector (MIT) */
+    Q4_AUD_MODEL_AV_YUNET           = 8, /* Face detector slot (v5.0 swaps to Apache-2.0 FaceDetector) */
     Q4_AUD_MODEL_AV_LRASD           = 9  /* LR-ASD audio-visual active speaker scorer (MIT) */
 } q4_audio_model_kind_t;
-#define Q4_AUD_MODEL_SUPERTONIC3 Q4_AUD_MODEL_SUPERTONIC3
 #define Q4_AUD_MODEL_AV_CED_TINY Q4_AUD_MODEL_AV_CED_TINY
 #define Q4_AUD_MODEL_AV_CAMPP    Q4_AUD_MODEL_AV_CAMPP
 #define Q4_AUD_MODEL_AV_YUNET    Q4_AUD_MODEL_AV_YUNET
@@ -585,8 +582,6 @@ float q4_vad_step_ex(q4_aud_vad_state_t *st,
 
 typedef struct q4_asr_ctx_s         q4_asr_ctx_t;
 typedef struct q4_asr_cohere2_ctx_s q4_asr_cohere2_ctx_t;
-typedef struct q4_tts_ctx_s         q4_tts_ctx_t;
-typedef struct q4_tts_audar_ctx_s   q4_tts_audar_ctx_t;
 
 typedef struct q4_asr_segment_s {
     char    *text;      /* UTF-8 word/phrase segment (freed by q4_asr_result_free) */
@@ -744,122 +739,9 @@ int  q4_asr_cohere2_verify_draft_test(const q4_asr_cohere2_ctx_t *ctx,
                                       uint32_t verify_chunk_k,
                                       q4_asr_cohere2_spec_stats_t *out_stats);
 
-/* F5-TTS Sway Sampling ODE time warping (default sway_coef = -1.0f, monotone 0 -> 1) */
-#define Q4_AUD_TTS_CONV_DEFAULT_STEPS 10u
-#define Q4_AUD_TTS_SWAY_COEF          (-1.0f)
-float q4_tts_sway_time(float t, float sway_coef);
-
-int  q4_tts_open(const char *q4aud_path, bool verify_sha256, int n_threads,
-                 q4_tts_ctx_t **out_ctx, char *err_buf, size_t err_cap);
-void q4_tts_close(q4_tts_ctx_t *ctx);
-int  q4_tts_synthesize_to_wav(q4_tts_ctx_t *ctx,
-                              const char *utf8_text,
-                              const char *lang_hint_opt,
-                              const char *out_wav_path,
-                              float speed,
-                              uint32_t ode_steps, /* 0 => default 10-step Sway */
-                              bool use_midpoint,
-                              q4_tts_stats_t *out_stats);
-int  q4_tts_synthesize_pcm16(q4_tts_ctx_t *ctx,
-                             const char *utf8_text,
-                             const char *lang_hint_opt,
-                             float speed,
-                             uint32_t ode_steps,          /* 0 => default 10-step conversational Euler Sway */
-                             bool use_midpoint,
-                             uint32_t target_sample_rate, /* 0 or 24000 => native 24kHz; 16000 => AEC 3:2 resampled */
-                             int16_t **out_pcm16,         /* caller frees via free() */
-                             size_t *out_n_samples,
-                             uint32_t *out_sample_rate,
-                             q4_tts_stats_t *out_stats);
-int  q4_tts_synthesize_pcm16_stream(q4_tts_ctx_t *ctx,
-                                    const char *utf8_text,
-                                    const char *lang_hint_opt,
-                                    float speed,
-                                    uint32_t ode_steps,
-                                    bool use_midpoint,
-                                    uint32_t target_sample_rate,
-                                    q4_pcm_chunk_cb_t cb,
-                                    void *user,
-                                    q4_tts_stats_t *out_stats);
-const char *q4_tts_model_name(const q4_tts_ctx_t *ctx);
-uint32_t    q4_tts_get_model_kind(const q4_tts_ctx_t *ctx);
-uint32_t    q4_tts_get_sample_rate(const q4_tts_ctx_t *ctx);
-
-/* Thread-safe atomic barge-in abort (checked every LLM / ODE / codec step for <= 20 ms stop) */
-void q4_tts_request_abort(q4_tts_ctx_t *ctx);
-void q4_tts_audar_request_abort(q4_tts_audar_ctx_t *ctx);
-
-/* Optional per-token step observer & last-stream diagnostics (TTFA / incremental flushes / abort) */
-typedef bool (*q4_tts_step_hook_t)(uint32_t step_idx, uint32_t n_codes_so_far, void *user);
-void q4_tts_set_step_hook(q4_tts_ctx_t *ctx, q4_tts_step_hook_t hook, void *user);
-void q4_tts_audar_set_step_hook(q4_tts_audar_ctx_t *ctx, q4_tts_step_hook_t hook, void *user);
-/* Toggle ASYNC (disjoint consumer pipeline, default when n_threads >= 2) vs SYNC (0-ULP parity fallback) */
-void q4_tts_set_stream_async(q4_tts_ctx_t *ctx, bool enable_async);
-void q4_tts_audar_set_stream_async(q4_tts_audar_ctx_t *ctx, bool enable_async);
-bool q4_tts_get_last_stream_info(const q4_tts_ctx_t *ctx,
-                                 uint32_t *out_ttfa_codes,
-                                 uint32_t *out_total_codes,
-                                 uint32_t *out_n_flushes,
-                                 bool *out_aborted);
-bool q4_tts_audar_get_last_stream_info(const q4_tts_audar_ctx_t *ctx,
-                                       uint32_t *out_ttfa_codes,
-                                       uint32_t *out_total_codes,
-                                       uint32_t *out_n_flushes,
-                                       bool *out_aborted);
-
-/* Internal Audar-TTS-V1-Flash + NeuCodec (model_kind=4) dispatch hooks (q4_tts_audar.c) */
-int  q4_tts_audar_open_from_file(q4_audio_file_t *f, int n_threads,
-                                 q4_tts_audar_ctx_t **out_ctx,
-                                 char *err_buf, size_t err_cap);
-void q4_tts_audar_close(q4_tts_audar_ctx_t *ctx);
-void q4_tts_audar_clear_prefix_cache(q4_tts_audar_ctx_t *ctx);
-/* Atomic, SHA-256-verified on-disk voice-prefix KV cache (.q4vkv v1, bounded size, fail-closed) */
-#define Q4_AUD_PREFIX_SRC_MISS     0
-#define Q4_AUD_PREFIX_SRC_RAM_HIT  1
-#define Q4_AUD_PREFIX_SRC_DISK_HIT 2
-void q4_tts_set_seed(q4_tts_ctx_t *ctx, uint64_t seed);
-void q4_tts_audar_set_seed(q4_tts_audar_ctx_t *ctx, uint64_t seed);
-uint64_t q4_aud_resolve_seed(uint64_t requested_seed);
-void q4_tts_set_prefix_cache_dir(q4_tts_ctx_t *ctx, const char *dir_or_null);
-void q4_tts_audar_set_prefix_cache_dir(q4_tts_audar_ctx_t *ctx, const char *dir_or_null);
-void q4_tts_audar_set_prefix_cache_max_bytes(q4_tts_audar_ctx_t *ctx, size_t max_bytes);
-bool q4_tts_get_last_prefix_source(const q4_tts_ctx_t *ctx, int *out_source);
-bool q4_tts_audar_get_last_prefix_source(const q4_tts_audar_ctx_t *ctx, int *out_source);
-int  q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
-                                 const char *utf8_text,
-                                 const char *lang_hint_opt,
-                                 float speed,
-                                 uint32_t max_tokens_opt,
-                                 bool deterministic_opt,
-                                 float **out_pcm_f32,
-                                 size_t *out_n_pcm,
-                                 uint32_t *out_sr,
-                                 uint32_t *out_frames,
-                                 uint32_t *out_steps);
-int  q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
-                                    const char *utf8_text,
-                                    const char *lang_hint_opt,
-                                    float speed,
-                                    uint32_t max_tokens_opt,
-                                    bool deterministic_opt,
-                                    uint32_t target_sample_rate,
-                                    q4_pcm_chunk_cb_t cb,
-                                    void *user,
-                                    size_t *out_emitted_samples,
-                                    uint32_t *out_sr,
-                                    uint32_t *out_frames,
-                                    uint32_t *out_steps,
-                                    bool *out_cancelled);
-int  q4_tts_audar_decode_codes(const q4_tts_audar_ctx_t *ctx,
-                               const uint32_t *codes,
-                               uint32_t n_codes,
-                               float **out_pcm_f32,
-                               size_t *out_n_pcm);
-
 /* Unified Engine Context used by JNI & CLI (includes per-session VAD state) */
 typedef struct q4_audio_engine_s {
     q4_asr_ctx_t      *asr;
-    q4_tts_ctx_t      *tts;
     int                n_threads;
     q4_aud_vad_state_t vad;
     void              *vad_mutex; /* opaque pthread_mutex_t* allocated on open */
@@ -871,6 +753,7 @@ float q4_audio_engine_vad_step(q4_audio_engine_t *eng,
                                uint32_t sample_rate);
 void  q4_audio_engine_vad_reset(q4_audio_engine_t *eng);
 void  q4_audio_engine_tts_abort(q4_audio_engine_t *eng);
+uint64_t q4_aud_resolve_seed(uint64_t requested_seed);
 
 int  q4_audio_engine_open(const char *asr_path_opt,
                           const char *tts_path_opt,

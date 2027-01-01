@@ -224,24 +224,24 @@ def paired_bootstrap_delta(
         return {"delta_pp": 0.0, "ci_low_pp": 0.0, "ci_high_pp": 0.0, "p_value": 1.0}
     diffs = [(cand_scores[i] - base_scores[i]) * 100.0 for i in range(n)]
     obs = sum(diffs) / n
+    abs_obs = abs(obs)
     rng = random.Random(seed)
     samples: list[float] = []
-    ge_zero = 0
-    le_zero = 0
+    extreme = 0
     for _ in range(n_resamples):
         acc = 0.0
         for _j in range(n):
             acc += diffs[rng.randrange(n)]
         m = acc / n
         samples.append(m)
-        if m >= 0.0:
-            ge_zero += 1
-        if m <= 0.0:
-            le_zero += 1
+        # Issue #429: Test against the centered H0 distribution (m_null = m - obs),
+        # not the uncentered bootstrap distribution (which is anti-conservative).
+        if abs(m - obs) >= abs_obs - 1e-12:
+            extreme += 1
     samples.sort()
     lo = samples[int(0.025 * n_resamples)]
     hi = samples[min(n_resamples - 1, int(0.975 * n_resamples))]
-    p_two = min(1.0, 2.0 * min(ge_zero, le_zero) / float(n_resamples))
+    p_two = 1.0 if abs_obs <= 1e-12 else min(1.0, (extreme + 1.0) / float(n_resamples + 1))
     return {
         "delta_pp": round(obs, 2),
         "ci_low_pp": round(lo, 2),

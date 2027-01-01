@@ -50,8 +50,7 @@ static bool cli_progress_cb(uint32_t step,
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --dit <model.q4img> --out <out.png> [options]\n"
-            "       %s --vae <wan_vae.q4img> --vae-only-in <lat.bin> --vae-only-out <rgba.bin> [options]\n"
-            "       %s --dit <ming_dit.q4img> --dit-single-block <id> --load-stage-bin <dir> --dump-stage-bin <dir>\n"
+            "       %s --vae <flux2_vae.q4img> --vae-only-in <lat.bin> --vae-only-out <out.bin> [options]\n"
             "Options:\n"
             "  --te <te.q4img>           Optional Text Encoder .q4img\n"
             "  --vae <vae.q4img>         Optional VAE .q4img\n"
@@ -59,11 +58,9 @@ static void print_usage(const char *prog) {
             "  --token-ids <id,id,...>   Optional explicit comma-separated token IDs\n"
             "  --dump-stage-bin <dir>    Dump raw FP32 stage outputs for parity verification\n"
             "  --load-stage-bin <dir>    Load raw FP32 stage inputs for isolated stage parity\n"
-            "  --vae-only-in <lat.bin>   Standalone Gate P3 raw FP32 [16,H/8,W/8] latent input\n"
-            "  --vae-only-out <out.bin>  Standalone Gate P3 raw FP32 [4,H,W] RGBA output\n"
+            "  --vae-only-in <lat.bin>   Standalone Gate P3 raw FP32 latent input\n"
+            "  --vae-only-out <out.bin>  Standalone Gate P3 raw FP32 decoded output\n"
             "  --vae-no-scale            Skip dividing latent by scaling_factor (for pre-scaled z)\n"
-            "  --dit-single-block <id>   Standalone Gate P2 single S3-DiT block (0..29, 1000..1001, 2000..2001)\n"
-            "  --sigma <F>               Sigma value for --dit-single-block (default 0.9)\n"
             "  --prompt <text>           Generation or edit prompt (required unless --token-ids or --load-stage-bin)\n"
             "  --ref-image <in.png>      Optional reference PNG for photo editing\n"
             "  --canvas <in.png>         Optional base canvas PNG for pixel-masked inpainting / img2img\n"
@@ -82,16 +79,14 @@ static void print_usage(const char *prog) {
             "  --seed <S>                64-bit RNG seed (0 = live OS entropy, default 0)\n"
             "  --dit-cache-mb <N>        DiT mmap RAM cache MiB (0=auto lmkd-safe, -1=off, >0=cap)\n"
             "  --fbcache <F>             First-Block Cache rel_L1 thresh (default 0=off)\n"
-            "  --no-gpu-vae              Disable Adreno OpenCL WanVAE offload (use Hexagon/CPU)\n"
+            "  --no-gpu-vae              Disable Adreno OpenCL VAE offload (use Hexagon/CPU)\n"
             "  --rgba                    Force 4-channel RGBA PNG output (color_type=6)\n"
-            "  --layer-count <N>         Ming-Image-0.2-Design-Layer RGBA layer count (1..8, default 1)\n"
-            "  --raw-prompt              Skip BailingMM2 chat template wrapping (A/B debug)\n"
-            "  --sched-mode <M>          Ming scheduler: dynamic (default) | dynamic-full | linear\n"
+            "  --layer-count <N>         Multi-layer RGBA output count (1..8, default 1)\n"
             "  --dsp-lib-dir <dir>       Directory containing libq4_img_skel*.so\n"
             "  --allow-byom              Allow non-commercial BYOM .q4img containers\n"
             "  --no-verify               Skip full payload_sha256 check\n"
             "  --cpu-ref                 Force CPU reference fallback\n",
-            prog ? prog : "q4-img", prog ? prog : "q4-img", prog ? prog : "q4-img");
+            prog ? prog : "q4-img", prog ? prog : "q4-img");
 }
 
 static int read_raw_file(const char *path, void **out_buf, size_t *out_sz) {
@@ -142,8 +137,6 @@ int main(int argc, char **argv) {
     const char *vae_only_in  = NULL;
     const char *vae_only_out = NULL;
     bool        vae_no_scale = false;
-    int         dit_single_blk = -9999;
-    float       dit_single_sig = 0.9f;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -171,10 +164,6 @@ int main(int argc, char **argv) {
             vae_only_out = argv[++i];
         } else if (strcmp(argv[i], "--vae-no-scale") == 0) {
             vae_no_scale = true;
-        } else if (strcmp(argv[i], "--dit-single-block") == 0 && i + 1 < argc) {
-            dit_single_blk = (int)strtol(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--sigma") == 0 && i + 1 < argc) {
-            dit_single_sig = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
             greq.prompt = argv[++i];
         } else if (strcmp(argv[i], "--ref-image") == 0 && i + 1 < argc) {
@@ -220,21 +209,13 @@ int main(int argc, char **argv) {
             greq.output_rgba = true;
         } else if (strcmp(argv[i], "--layer-count") == 0 && i + 1 < argc) {
             unsigned long lc = strtoul(argv[++i], NULL, 10);
-            if (lc < 1ul || lc > (unsigned long)Q4_IMG_MING_MAX_LAYERS) {
+            if (lc < 1ul || lc > (unsigned long)Q4_IMG_MAX_LAYERS) {
                 fprintf(stderr, "[q4-img] --layer-count must be in 1..%u (got %lu)\n",
-                        Q4_IMG_MING_MAX_LAYERS, lc);
+                        Q4_IMG_MAX_LAYERS, lc);
                 return 2;
             }
             greq.layer_count = (uint32_t)lc;
             if (lc > 1ul) greq.output_rgba = true;
-        } else if (strcmp(argv[i], "--raw-prompt") == 0) {
-            greq.ming_raw_prompt = true;
-        } else if (strcmp(argv[i], "--sched-mode") == 0 && i + 1 < argc) {
-            const char *sm = argv[++i];
-            if (strcmp(sm, "dynamic") == 0) greq.ming_sched_mode = 1u;
-            else if (strcmp(sm, "dynamic-full") == 0) greq.ming_sched_mode = 2u;
-            else if (strcmp(sm, "linear") == 0) greq.ming_sched_mode = 3u;
-            else greq.ming_sched_mode = 0u;
         } else if (strcmp(argv[i], "--allow-byom") == 0) {
             ocfg.allow_byom = true;
         } else if (strcmp(argv[i], "--no-verify") == 0) {
@@ -357,78 +338,6 @@ int main(int argc, char **argv) {
                greq.width, greq.height, ms,
                vtm.im2col_ms, vtm.gemm_ms, vtm.other_ms);
         print_json_escaped(stdout, vae_only_out);
-        fputs("\"}\n", stdout);
-        return 0;
-    }
-
-    /* Standalone Gate P2 single Ming S3-DiT block parity mode */
-    if (dit_single_blk != -9999) {
-        if (!ocfg.dit_path || !greq.load_stage_dir || !greq.dump_stage_dir) {
-            fprintf(stderr, "[q4-img] --dit-single-block requires --dit, --load-stage-bin, --dump-stage-bin\n");
-            return 2;
-        }
-        q4_img_file_t *df = NULL;
-        char err[256] = {0};
-        int rc = q4_img_file_open(ocfg.dit_path, ocfg.verify_sha256, ocfg.allow_byom, &df, err, sizeof(err));
-        if (rc != Q4_IMG_OK || !df) {
-            fprintf(stderr, "[q4-img] dit open failed (rc=%d): %s\n", rc, err);
-            return 1;
-        }
-        char px[768], pp[768], pm[768], po[768];
-        snprintf(px, sizeof(px), "%s/block_in_x.bin",   greq.load_stage_dir);
-        snprintf(pp, sizeof(pp), "%s/block_in_pos.bin", greq.load_stage_dir);
-        snprintf(pm, sizeof(pm), "%s/block_in_mask.bin", greq.load_stage_dir);
-        snprintf(po, sizeof(po), "%s/block_out_x.bin",  greq.dump_stage_dir);
-        void *x_raw = NULL, *pos_raw = NULL, *mask_raw = NULL;
-        size_t x_sz = 0u, pos_sz = 0u, mask_sz = 0u;
-        if (read_raw_file(px, &x_raw, &x_sz) != Q4_IMG_OK ||
-            read_raw_file(pp, &pos_raw, &pos_sz) != Q4_IMG_OK ||
-            (x_sz % (3840u * sizeof(float))) != 0u) {
-            fprintf(stderr, "[q4-img] failed to load block_in_x.bin / block_in_pos.bin\n");
-            free(x_raw); free(pos_raw); q4_img_file_close(df);
-            return 1;
-        }
-        const uint32_t n_tok = (uint32_t)(x_sz / (3840u * sizeof(float)));
-        if (pos_sz != (size_t)n_tok * 3u * sizeof(float)) {
-            fprintf(stderr, "[q4-img] block_in_pos.bin size mismatch for n_tok=%u\n", n_tok);
-            free(x_raw); free(pos_raw); q4_img_file_close(df);
-            return 2;
-        }
-        if (read_raw_file(pm, &mask_raw, &mask_sz) == Q4_IMG_OK && mask_sz != (size_t)n_tok) {
-            free(mask_raw); mask_raw = NULL;
-        }
-
-        q4_img_dsp_caps_t caps;
-        memset(&caps, 0, sizeof(caps));
-        snprintf(caps.backend_name, sizeof(caps.backend_name), "cpu-ref");
-        q4_img_fastrpc_t *rpc = ocfg.force_cpu_ref ? NULL : q4_img_fastrpc_open(ocfg.dsp_lib_dir, &caps);
-        q4_img_ming_dit_t *mdit = NULL;
-        uint64_t pcycles = 0ULL;
-        const uint64_t t0 = q4_img_now_ns();
-        rc = q4_img_ming_dit_create(df, rpc, &mdit);
-        if (rc == Q4_IMG_OK) {
-            rc = q4_img_ming_dit_run_single_block_test(mdit, (int16_t)dit_single_blk,
-                                                       (float *)x_raw, n_tok, dit_single_sig,
-                                                       (const float *)pos_raw,
-                                                       (const uint8_t *)mask_raw, &pcycles);
-        }
-        q4_img_dit_timing_t dtm = {0};
-        if (rc == Q4_IMG_OK) q4_img_ming_dit_get_timing(mdit, &dtm);
-        const double ms = (double)(q4_img_now_ns() - t0) * 1e-6;
-        if (rc == Q4_IMG_OK) rc = write_raw_file(po, x_raw, x_sz);
-        q4_img_ming_dit_destroy(mdit);
-        q4_img_fastrpc_close(rpc);
-        q4_img_file_close(df);
-        free(x_raw); free(pos_raw); free(mask_raw);
-        if (rc != Q4_IMG_OK) {
-            fprintf(stderr, "[q4-img] single-block %d failed (rc=%d)\n", dit_single_blk, rc);
-            return 1;
-        }
-        printf("{\"ok\":true,\"mode\":\"dit-single-block\",\"block\":%d,\"n_tok\":%u,\"backend\":\"%s\","
-               "\"ms\":%.2f,\"io_ms\":%.2f,\"dsp_ms\":%.2f,\"glue_ms\":%.2f,\"pcycles\":%llu,\"out\":\"",
-               dit_single_blk, n_tok, caps.backend_name, ms, dtm.io_ms, dtm.dsp_ms, dtm.glue_ms,
-               (unsigned long long)pcycles);
-        print_json_escaped(stdout, po);
         fputs("\"}\n", stdout);
         return 0;
     }

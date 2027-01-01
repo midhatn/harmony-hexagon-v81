@@ -241,7 +241,6 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_engram_async.c"
     "${SCRIPT_DIR}/q4_engram_hotpin.c"
     "${SCRIPT_DIR}/tier2_neon.c"
-    "${SCRIPT_DIR}/tier2_gpu_cl.c"
     "${SCRIPT_DIR}/tier2_gpu_vk.c"
     "${SCRIPT_DIR}/d05_prefetch.c"
     "${SCRIPT_DIR}/q4_8gb_stream.c"
@@ -255,8 +254,6 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_kv_aead.c"
     "${SCRIPT_DIR}/q4_hkv_v051.c"
     "${SCRIPT_DIR}/q4_spherical_ivf.c"
-    "${SCRIPT_DIR}/q4_allotrope_kv.c"
-    "${SCRIPT_DIR}/q4_stridekv.c"
     "${SCRIPT_DIR}/q4_kv_streamer.c"
     "${SCRIPT_DIR}/prefix_cache.c"
     "${SCRIPT_DIR}/q4_kv_snapshot.c"
@@ -264,24 +261,16 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_gdn_ckpt_ring.c"
     "${SCRIPT_DIR}/q4_prefill_evict.c"
     "${SCRIPT_DIR}/q4_prefix_dual_anchor.c"
-    "${SCRIPT_DIR}/q4_mokv.c"
-    "${SCRIPT_DIR}/q4_notes_mem.c"
     "${SCRIPT_DIR}/q4_quran_tajweed.c"
     "${SCRIPT_DIR}/q4_quran_verify.c"
-    "${SCRIPT_DIR}/q4_salient_kv.c"
     "${SCRIPT_DIR}/agent_pool.c"
     "${SCRIPT_DIR}/think_loop_breaker.c"
     "${SCRIPT_DIR}/q4_effort_router.c"
     "${SCRIPT_DIR}/sam_spec.c"
-    "${SCRIPT_DIR}/q4_suffix_tree.c"
-    "${SCRIPT_DIR}/q4_spec_turbo.c"
     "${SCRIPT_DIR}/q4_v8_orchestrator.c"
     "${SCRIPT_DIR}/q4_v8_endpoints.c"
     "${SCRIPT_DIR}/visual_cache.c"
-    "${SCRIPT_DIR}/q4_token_recycling.c"
-    "${SCRIPT_DIR}/q4_evict_tree.c"
     "${SCRIPT_DIR}/spec_decode.c"
-    "${SCRIPT_DIR}/q4_spec_wave_host.c"
     "${SCRIPT_DIR}/vision_enc.c"
     "${SCRIPT_DIR}/adpf_hint.c"
     "${SCRIPT_DIR}/q4_fastrpc_va_ledger.c"
@@ -355,18 +344,6 @@ case "${MODE}" in
             "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" -o "${BUILD_DIR}/test_host_unit.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/test_host_unit.tmp.$$" "${BUILD_DIR}/test_host_unit"
         fi
-        if [[ -f "${ROOT_DIR}/tests/test_spec_wave.c" && -f "${ROOT_DIR}/dsp/q4_spec_wave.c" ]]; then
-            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/dsp/q4_spec_wave.c" "${CFLAGS[@]}"
-            SW_DSP_OBJ="${COMPILED_OBJ}"
-            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_spec_wave.c" "${CFLAGS[@]}"
-            SW_TEST_OBJ="${COMPILED_OBJ}"
-            compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/q4_spec_wave_host.c" "${CFLAGS[@]}"
-            SW_HOST_OBJ="${COMPILED_OBJ}"
-            if link_needs_rebuild "${BUILD_DIR}/test_spec_wave" "${SW_DSP_OBJ}" "${SW_HOST_OBJ}" "${SW_TEST_OBJ}"; then
-                "${CC}" -O2 -g "${SW_DSP_OBJ}" "${SW_HOST_OBJ}" "${SW_TEST_OBJ}" -o "${BUILD_DIR}/test_spec_wave.tmp.$$" -pthread -lm
-                mv -f "${BUILD_DIR}/test_spec_wave.tmp.$$" "${BUILD_DIR}/test_spec_wave"
-            fi
-        fi
         if [[ -f "${ROOT_DIR}/tests/test_engram_hotpin.c" ]]; then
             compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_engram_hotpin.c" "${MOCK_CFLAGS[@]}"
             HP_TEST_OBJ="${COMPILED_OBJ}"
@@ -413,16 +390,6 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_v42_srv_perf_guard" "${TEST_CORE_OBJS[@]}" "${SRV_GUARD_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${SRV_GUARD_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_srv_perf_guard.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_v42_srv_perf_guard.tmp.$$" "${BUILD_DIR}/test_v42_srv_perf_guard"
-            fi
-        fi
-        if [[ -f "${ROOT_DIR}/tests/test_v42_suffix_tree.c" ]]; then
-            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v42_suffix_tree.c" "${CFLAGS[@]}"
-            SUF_TREE_TEST_OBJ="${COMPILED_OBJ}"
-            compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/q4_suffix_tree.c" "${CFLAGS[@]}"
-            SUF_TREE_OBJ="${COMPILED_OBJ}"
-            if link_needs_rebuild "${BUILD_DIR}/test_v42_suffix_tree" "${SUF_TREE_OBJ}" "${SUF_TREE_TEST_OBJ}"; then
-                "${CC}" -O2 -g "${SUF_TREE_OBJ}" "${SUF_TREE_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_suffix_tree.tmp.$$" -lm
-                mv -f "${BUILD_DIR}/test_v42_suffix_tree.tmp.$$" "${BUILD_DIR}/test_v42_suffix_tree"
             fi
         fi
         if [[ -f "${ROOT_DIR}/tests/test_v42_gdn_ckpt_dasc.c" ]]; then

@@ -215,7 +215,7 @@ class TestVerifyV42JniAbiParity(unittest.TestCase):
     def test_06_detects_arm64_4kb_align_vendor_needed_and_missing_canary(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=True)
-            spec = vabi.JNI_BRIDGE_SPECS[5]  # av_video_jni_arm64
+            spec = vabi.JNI_BRIDGE_SPECS[-1]  # av_video_jni_arm64
             bad = vabi.build_synthetic_elf64_arm64(
                 soname="libwrong_soname.so",
                 exported_syms=[f"{spec.jni_symbol_prefix}nativePing", f"{spec.jni_symbol_prefix}nativeClose"],
@@ -329,10 +329,10 @@ class TestVerifyV42JniAbiParity(unittest.TestCase):
             em = json.loads(emitted.read_text(encoding="utf-8"))
             self.assertEqual(em["engine_release_tag"], "v4.2.0")
             self.assertEqual(em["engine_commit"], "b" * 40)
-            self.assertEqual(len(em["artifacts"]), 12)
+            self.assertEqual(len(em["artifacts"]), len(vabi.JNI_BRIDGE_SPECS) + len(vabi.DSP_SKEL_SPECS))
             rep = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertTrue(rep["passed"])
-            self.assertEqual(len(rep["checks"]), 19)
+            self.assertEqual(len(rep["checks"]), 17)
             self.assertIn("`PASS`", md_out.read_text(encoding="utf-8"))
 
     def test_12_engine_only_detects_stale_map_symbol(self) -> None:

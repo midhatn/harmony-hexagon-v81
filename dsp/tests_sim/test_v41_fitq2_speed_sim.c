@@ -1305,7 +1305,7 @@ static void run_suite4_rr_ftq2_shortlist_rerank(q4_dsp_session_t *sess) {
         free(lg_f);
     }
 
-    /* Entrypoint 3: q4_lm_head_rerank_rows_f32 with n_cands=200 (> Q4_DFLY2_MAX_SHORTLIST_M=128) */
+    /* Entrypoint 3: q4_lm_head_rerank_rows_f32 with n_cands=200 (> max shortlist M=128) */
     if (!g_pmu_only) {
         uint32_t ids200[200];
         float sc200[200];

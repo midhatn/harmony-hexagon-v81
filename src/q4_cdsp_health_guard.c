@@ -488,6 +488,11 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (n == 0) {
+            /* #421: Guard zero-length write against infinite spin (matching read loop). */
+            errno = EIO;
+            return -1;
+        }
         off += (size_t)n;
     }
     return 0;

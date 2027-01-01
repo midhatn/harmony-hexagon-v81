@@ -9,7 +9,7 @@
  *   1. Live PR #239 DSP Opcode Callers:
  *        - Q4_OP_SET_DF2_FRSPEC (35) cmd encoding, fail-closed validation,
  *          legacy DSP cap-gated fallback, live attach/observe/reset/disable.
- *        - Q4_OP_AUTONOMOUS_SPEC_WAVE (34) cmd encoding, concurrent pthread
+ *        - B=16 DFlash2 cmd encoding, concurrent pthread
  *          Layer-1 [0,1)/[1,n_layers) PLE sync handshake, live SPSC drain,
  *          cooperative host preemption, and B=16 DFlash2 draft batch (n=15).
  *   2. 8 GB K=4->8 p_hat catch-22 fix + q4_8gb_plan_preadv_runs coalescing
@@ -26,10 +26,6 @@
  *          Q4_TEST_REAL_Q4AC_PATH, strictly read-only)
  *        - Watch-Your-Norms Eq. 4 variance-preserving rescale (0-ULP identity
  *          at 0 skips, exact L2 norm preservation ratio == 1.0 when skipping)
- *   5. Tier-0 Lossless CodePLD-N6 (<= 16 KiB L1d, 0 extra heap):
- *        - n={5,4,3,2} 2-way suffix drafter, exact prefix verification,
- *          order-gated 2-gram suppression, Q12 EWMA K=0 cooldown & recovery,
- *          and lossless target verification inside q4_spec_turbo.
  */
 #define _GNU_SOURCE
 
@@ -37,8 +33,6 @@
 #include "q4_8gb_stream.h"
 #include "q4_8gb_ace_skip.h"
 #include "q4_moe_lookahead.h"
-#include "q4_spec_turbo.h"
-#include "q4_spec_wave_host.h"
 
 #include <fcntl.h>
 #include <math.h>
@@ -98,160 +92,11 @@ static int write_clustered_exp_file(const char *path,
     return 0;
 }
 
-typedef struct mock_wave_dsp_arg {
-    q4_ipc_ring_t *ring;
-    q4_wave_shm_t *shm;
-    uint32_t       steps_to_run;
-    uint32_t       k_per_step;
-    bool           expect_preempt;
-    _Atomic uint32_t ple_handshakes_ok;
-    _Atomic uint32_t saw_ple_flag;
-    _Atomic uint32_t saw_bf16_bit;
-    _Atomic uint32_t saw_preempt;
-} mock_wave_dsp_arg_t;
-
-static void *mock_wave_dsp_thread(void *arg) {
-    mock_wave_dsp_arg_t *m = (mock_wave_dsp_arg_t *)arg;
-    q4_ipc_ring_t *r = m->ring;
-    q4_wave_shm_t *shm = m->shm;
-
-    uint64_t tail = __atomic_load_n(&r->cmd_tail, __ATOMIC_RELAXED);
-    while (__atomic_load_n(&r->cmd_head, __ATOMIC_ACQUIRE) <= tail) {
-        struct timespec ts = { 0, 50000 };
-        nanosleep(&ts, NULL);
-    }
-    q4_cmd_t cmd = r->cmds[tail & Q4_IPC_RING_MASK];
-    __atomic_store_n(&r->cmd_tail, tail + 1ULL, __ATOMIC_RELEASE);
-
-    atomic_store_explicit(&m->saw_ple_flag,
-                          (cmd.flags & Q4_STEP_FLAG_HAS_PLE_EMB) ? 1u : 0u,
-                          memory_order_release);
-    atomic_store_explicit(&m->saw_bf16_bit,
-                          (cmd.arg[7] & 2ULL) ? 1u : 0u,
-                          memory_order_release);
-
-    atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_RUNNING, memory_order_release);
-    uint32_t cur_pos = shm->ctrl.init_seq_pos;
-    int32_t  anc     = shm->ctrl.anchor_token_id;
-    uint32_t tot_em  = 0u;
-    uint32_t done_s  = 0u;
-    uint32_t exit_r  = (uint32_t)Q4_WAVE_EXIT_COMPLETED;
-    uint32_t ple_seq = 0u;
-
-    for (uint32_t s = 0u; s < m->steps_to_run; s++) {
-        if (m->expect_preempt && s > 0u) {
-            for (uint32_t w = 0u; w < 200u; w++) {
-                if (atomic_load_explicit(&shm->ctrl.host_preempt, memory_order_acquire) != 0u) {
-                    atomic_store_explicit(&m->saw_preempt, 1u, memory_order_release);
-                    exit_r = (uint32_t)Q4_WAVE_EXIT_PREEMPTED;
-                    break;
-                }
-                struct timespec ts = { 0, 100000 };
-                nanosleep(&ts, NULL);
-            }
-            if (exit_r == (uint32_t)Q4_WAVE_EXIT_PREEMPTED) break;
-        }
-        uint32_t k = m->k_per_step;
-        /* Simulate [0,1) -> post PLE req_seq -> wait host ack_seq -> [1,n_layers) */
-        if (cmd.flags & Q4_STEP_FLAG_HAS_PLE_EMB) {
-            shm->ple_mb.wave_step = s;
-            shm->ple_mb.seq_pos   = cur_pos;
-            shm->ple_mb.n_tokens  = k;
-            for (uint32_t i = 0u; i < k; i++) {
-                shm->ple_mb.token_ids[i] = (anc + (int32_t)i + 1) % 64;
-            }
-            atomic_store_explicit(&shm->ple_mb.req_seq, ++ple_seq, memory_order_release);
-            while (atomic_load_explicit(&shm->ple_mb.ack_seq, memory_order_acquire) != ple_seq) {
-                struct timespec ts = { 0, 50000 };
-                nanosleep(&ts, NULL);
-            }
-            if (shm->ple_mb.last_status == 0u && shm->ple_mb.last_fetched_count == k) {
-                atomic_fetch_add_explicit(&m->ple_handshakes_ok, 1u, memory_order_relaxed);
-            }
-        }
-        uint32_t wi = atomic_load_explicit(&shm->spsc.write_idx, memory_order_relaxed);
-        for (uint32_t i = 0u; i < k; i++) {
-            q4_wave_spsc_entry_t ent;
-            ent.token_id   = (anc + (int32_t)(i + 1u)) % 64;
-            ent.seq_pos    = cur_pos + i;
-            ent.wave_step  = (uint16_t)s;
-            ent.draft_slot = (i + 1u < k) ? (uint16_t)i : 0xFFFFu;
-            ent.flags      = (i + 1u < k) ? Q4_WAVE_TOK_FLAG_ACCEPTED_DRAFT
-                                          : Q4_WAVE_TOK_FLAG_BONUS_OR_RESAMP;
-            shm->spsc.entries[(wi + i) & Q4_SPEC_WAVE_SPSC_MASK] = ent;
-            anc = ent.token_id;
-        }
-        atomic_store_explicit(&shm->spsc.write_idx, wi + k, memory_order_release);
-        tot_em  += k;
-        cur_pos += k;
-        done_s++;
-    }
-    atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_EXITED, memory_order_release);
-
-    shm->result.magic              = Q4_SPEC_WAVE_MAGIC;
-    shm->result.version            = Q4_SPEC_WAVE_ABI_VERSION;
-    shm->result.wave_id            = shm->ctrl.wave_id;
-    shm->result.exit_reason        = exit_r;
-    shm->result.status             = Q4_WAVE_OK;
-    shm->result.steps_executed     = done_s;
-    shm->result.total_drafted      = done_s * (m->k_per_step - 1u);
-    shm->result.total_accepted     = done_s * (m->k_per_step - 1u);
-    shm->result.total_emitted      = tot_em;
-    shm->result.final_seq_pos      = cur_pos;
-    shm->result.final_anchor_token = anc;
-    shm->result.rtt_saved_count    = (done_s > 1u) ? (done_s - 1u) : 0u;
-    shm->result.hmx_cliff_steps    = (m->k_per_step >= 16u) ? done_s : 0u;
-    shm->result.updated_accept_ema = 0.85f;
-    shm->result.updated_hit_rate_ema = 1.0f;
-
-    uint64_t chead = __atomic_load_n(&r->cpl_head, __ATOMIC_RELAXED);
-    q4_cpl_t cpl;
-    memset(&cpl, 0, sizeof(cpl));
-    cpl.seq        = cmd.seq;
-    cpl.status     = Q4_OK;
-    cpl.n_out      = tot_em;
-    cpl.out_val[0] = exit_r;
-    cpl.out_val[1] = done_s;
-    cpl.out_val[2] = shm->result.rtt_saved_count;
-    cpl.out_val[3] = (uint64_t)(uint32_t)anc;
-    r->cpls[chead & Q4_IPC_RING_MASK] = cpl;
-    __atomic_store_n(&r->cpl_head, chead + 1ULL, __ATOMIC_RELEASE);
-    return NULL;
-}
-
-typedef struct wave_cb_collect {
-    _Atomic uint32_t ple_calls;
-    _Atomic uint32_t ple_toks;
-    uint32_t         spsc_toks;
-    int32_t          emitted[256];
-    _Atomic bool    *abort_on_first_batch;
-} wave_cb_collect_t;
-
-static int test_ple_fetch_cb(void *user, uint32_t seq_pos, const int32_t *ids, uint32_t n) {
-    (void)seq_pos;
-    wave_cb_collect_t *c = (wave_cb_collect_t *)user;
-    if (!c || !ids || n == 0u) return Q4_WAVE_ERR_INVALID_ARG;
-    atomic_fetch_add_explicit(&c->ple_calls, 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&c->ple_toks, n, memory_order_relaxed);
-    return Q4_WAVE_OK;
-}
-
-static void test_spsc_tokens_cb(void *user, const q4_wave_spsc_entry_t *entries, uint32_t n) {
-    wave_cb_collect_t *c = (wave_cb_collect_t *)user;
-    if (!c || !entries) return;
-    for (uint32_t i = 0u; i < n && c->spsc_toks < 256u; i++) {
-        c->emitted[c->spsc_toks++] = entries[i].token_id;
-    }
-    if (c->abort_on_first_batch && c->spsc_toks > 0u) {
-        atomic_store_explicit(c->abort_on_first_batch, true, memory_order_release);
-    }
-}
-
 /* ============================================================================
- * 1. Live PR #239 DSP Opcode Callers: Q4_OP_SET_DF2_FRSPEC, SPEC_WAVE, B=16
+ * 1. Live PR #239 DSP Opcode Callers: Q4_OP_SET_DF2_FRSPEC, B=16
  * ============================================================================ */
 static void test_deliverable1_pr239_opcodes_and_b16(void) {
-    printf("[test 1] PR #239 Live DSP Opcodes (Q4_OP_SET_DF2_FRSPEC, SPEC_WAVE PLE Sync, B=16 DFlash2)\n");
+    printf("[test 1] PR #239 Live DSP Opcodes (Q4_OP_SET_DF2_FRSPEC, B=16 DFlash2)\n");
 
     /* 1A. Q4_OP_SET_DF2_FRSPEC (35) command builder & fail-closed validation */
     q4_cmd_t cmd;
@@ -307,9 +152,9 @@ static void test_deliverable1_pr239_opcodes_and_b16(void) {
           "legacy fallback tracks host vocab without issuing unsupported DSP opcode");
 
     /* PR #239 DSP skeleton (Q4_DSP_CAP_DF2_FRSPEC advertised): live ENABLE/OBSERVE/RESET/DISABLE */
-    q4_engine_set_mock_dsp_caps(eng, Q4_DSP_CAP_DF2_FRSPEC | Q4_DSP_CAP_SPEC_WAVE_MFD);
-    CHECK(q4_engine_supports_df2_frspec(eng) && q4_engine_supports_spec_wave(eng),
-          "cap advertised -> supports_df2_frspec & supports_spec_wave == true");
+    q4_engine_set_mock_dsp_caps(eng, Q4_DSP_CAP_DF2_FRSPEC);
+    CHECK(q4_engine_supports_df2_frspec(eng),
+          "cap advertised -> supports_df2_frspec == true");
     CHECK(q4_engine_frspec_attach_vocab(eng, &vp) == 0, "cap-enabled FR-Spec attach succeeds");
     int32_t oov_toks[4] = { (int32_t)m_static, (int32_t)(m_static + 1u),
                             (int32_t)(m_static + 2u), (int32_t)m_static };
@@ -351,112 +196,6 @@ static void test_deliverable1_pr239_opcodes_and_b16(void) {
     free(n2o);
     free(o2n);
 
-    /* 1C. Q4_OP_AUTONOMOUS_SPEC_WAVE (34) cmd builder + concurrent pthread PLE handshake + preempt */
-    q4_cmd_t wcmd;
-    CHECK(q4_engine_spec_wave_build_cmd(0x200000ULL, 0x300000ULL, 16u, 248320u,
-                                        0x400000ULL, true, true, 0u, &wcmd) == 0 &&
-          wcmd.opcode == Q4_OP_AUTONOMOUS_SPEC_WAVE &&
-          wcmd.aux_vaddr == 0x200000ULL && wcmd.logits_out_vaddr == 0x300000ULL &&
-          wcmd.batch_k == 16u && (wcmd.flags & Q4_STEP_FLAG_HAS_PLE_EMB) != 0u &&
-          wcmd.ple_emb_vaddr == 0x400000ULL && (wcmd.arg[7] & 2ULL) == 2ULL,
-          "Q4_OP_AUTONOMOUS_SPEC_WAVE cmd encodes Layer-1 PLE sync + BF16 flag + B=16");
-
-    CHECK(q4_engine_spec_wave_build_cmd(0ULL, 0x300000ULL, 16u, 248320u, 0ULL, false, false, 0u, &wcmd) == -1 &&
-          q4_engine_spec_wave_build_cmd(0x200000ULL, 0x300000ULL, 17u, 248320u, 0ULL, false, false, 0u, &wcmd) == -1 &&
-          q4_engine_spec_wave_build_cmd(0x200000ULL, 0x300000ULL, 8u, 248320u, 0ULL, true, false, 0u, &wcmd) == -1,
-          "Q4_OP_AUTONOMOUS_SPEC_WAVE cmd fails closed on NULL va / K>16 / PLE without va");
-
-    /* Multi-threaded IPC ring loopback testing Layer-1 PLE sync & live SPSC token stream (TSan!) */
-    {
-        q4_ipc_ring_t *ring = NULL;
-        q4_wave_shm_t *shm  = NULL;
-        CHECK(posix_memalign((void **)&ring, 4096u, sizeof(q4_ipc_ring_t)) == 0 && ring != NULL &&
-              posix_memalign((void **)&shm, 128u, sizeof(q4_wave_shm_t)) == 0 && shm != NULL,
-              "alloc aligned IPC ring & wave_shm for concurrent loopback");
-        if (ring && shm) {
-        memset(ring, 0, sizeof(*ring));
-        memset(shm, 0, sizeof(*shm));
-
-        q4_wave_host_ctx_t wctx;
-        CHECK(q4_wave_host_init(&wctx, 64u, true, 3.5f) == Q4_WAVE_OK &&
-              q4_wave_host_prepare_wave(&wctx, shm, 5, 10u, 3u, 48u, 0x1234ULL) == Q4_WAVE_OK,
-              "q4_wave_host_prepare_wave initializes 3-step K=16 wave");
-
-        CHECK(q4_engine_spec_wave_build_cmd((uint64_t)(uintptr_t)shm, 0x500000ULL,
-                                            16u, 64u, 0x600000ULL, true, false, 0u, &wcmd) == 0,
-              "build concurrent loopback spec-wave cmd");
-
-        mock_wave_dsp_arg_t darg;
-        memset(&darg, 0, sizeof(darg));
-        darg.ring         = ring;
-        darg.shm          = shm;
-        darg.steps_to_run = 3u;
-        darg.k_per_step   = 16u;
-
-        wave_cb_collect_t col;
-        memset(&col, 0, sizeof(col));
-
-        pthread_t th;
-        CHECK(pthread_create(&th, NULL, mock_wave_dsp_thread, &darg) == 0,
-              "spawn mock DSP spec-wave thread");
-        q4_cpl_t cpl;
-        memset(&cpl, 0, sizeof(cpl));
-        int prc = q4_ipc_ring_submit_and_pump_wave(
-            ring, NULL, NULL, NULL, &wctx, shm,
-            test_ple_fetch_cb, &col, test_spsc_tokens_cb, &col,
-            &wcmd, &cpl, NULL, NULL, NULL, 5000u);
-        pthread_join(th, NULL);
-
-        q4_wave_spsc_entry_t rem[32];
-        uint32_t rem_n = 0u;
-        int rrc = q4_wave_host_reap_wave(&wctx, shm, rem, 32u, &rem_n);
-        CHECK(prc == Q4_OK && rrc == Q4_WAVE_OK &&
-              atomic_load(&darg.saw_ple_flag) == 1u &&
-              atomic_load(&darg.ple_handshakes_ok) == 3u &&
-              atomic_load(&col.ple_calls) == 3u &&
-              atomic_load(&col.ple_toks) == 48u &&
-              col.spsc_toks + rem_n == 48u &&
-              shm->result.rtt_saved_count == 2u &&
-              shm->result.hmx_cliff_steps == 3u,
-              "concurrent SPEC_WAVE completes 3x K=16 steps w/ 3 Layer-1 PLE handshakes & 48 live SPSC tokens");
-
-        /* Cooperative host preemption via abort_flag -> shm->ctrl.host_preempt */
-        memset(ring, 0, sizeof(*ring));
-        CHECK(q4_wave_host_prepare_wave(&wctx, shm, 7, 60u, 4u, 64u, 0x5678ULL) == Q4_WAVE_OK,
-              "prepare preemption wave");
-        memset(&darg, 0, sizeof(darg));
-        darg.ring           = ring;
-        darg.shm            = shm;
-        darg.steps_to_run   = 4u;
-        darg.k_per_step     = 8u;
-        darg.expect_preempt = true;
-        _Atomic bool abort_f = false;
-        memset(&col, 0, sizeof(col));
-        col.abort_on_first_batch = &abort_f;
-        CHECK(pthread_create(&th, NULL, mock_wave_dsp_thread, &darg) == 0,
-              "spawn mock DSP preempt thread");
-        prc = q4_ipc_ring_submit_and_pump_wave(
-            ring, NULL, NULL, NULL, &wctx, shm,
-            test_ple_fetch_cb, &col, test_spsc_tokens_cb, &col,
-            &wcmd, &cpl, &abort_f, NULL, NULL, 5000u);
-        pthread_join(th, NULL);
-        CHECK(prc == Q4_OK && atomic_load(&darg.saw_preempt) == 1u &&
-              shm->result.exit_reason == Q4_WAVE_EXIT_PREEMPTED &&
-              shm->result.steps_executed == 1u,
-              "abort_flag triggers clean cooperative host_preempt exit at step boundary");
-        }
-        free(shm);
-        free(ring);
-    }
-
-    /* 1D. Engine-level q4_engine_run_spec_wave + B=16 DFlash2 draft batch (n_draft=15) */
-    q4_engine_set_mock_dsp_caps(eng, 0u);
-    q4_wave_result_t wres;
-    CHECK(q4_engine_run_spec_wave(eng, 1, 0u, 2u, 16u, NULL, NULL, true,
-                                  NULL, NULL, NULL, NULL, &wres) == -1,
-          "q4_engine_run_spec_wave fails closed without Q4_DSP_CAP_SPEC_WAVE_MFD");
-
-    q4_engine_set_mock_dsp_caps(eng, Q4_DSP_CAP_SPEC_WAVE_MFD | Q4_DSP_CAP_DF2_FRSPEC);
     q4_engine_set_mock_df2_block_size(eng, Q4_DF_BLOCK_SIZE);
     CHECK(!q4_engine_supports_df2_b16(eng) && q4_engine_dflash2_max_draft(eng) == Q4_DF_MAX_DRAFT,
           "B=8 DFlash2 clamps max_draft to 7");
@@ -479,63 +218,6 @@ static void test_deliverable1_pr239_opcodes_and_b16(void) {
         }
     }
     CHECK(b16_valid, "all 15 B=16 DFlash2 drafted tokens & probabilities are valid");
-
-    wave_cb_collect_t eng_col;
-    memset(&eng_col, 0, sizeof(eng_col));
-    CHECK(q4_engine_run_spec_wave(eng, 1, 0u, 2u, 32u, NULL, NULL, true,
-                                  test_ple_fetch_cb, &eng_col,
-                                  test_spsc_tokens_cb, &eng_col, &wres) == 0 &&
-          wres.steps_executed == 2u && wres.total_emitted == 32u &&
-          atomic_load(&eng_col.ple_calls) == 2u && eng_col.spsc_toks == 32u,
-          "q4_engine_run_spec_wave runs 2x B=16 steps w/ PLE sync & live SPSC stream");
-
-    /* Round-2 [P1] #1 regression: 2-step SPEC_WAVE rolling PLE 3-gram history & eng_hist_record
-     * alignment (both K=3 multi-token steps AND K=1 boundary where step 1 needs init_anchor_tok!) */
-    {
-        /* Case A: 2 steps of K=3 starting at seq_pos=2 after committed prompt [11, 22], anchor=33 */
-        q4_engine_reset_kv(eng);
-        const int32_t seed_p[2] = { 11, 22 };
-        q4_engine_sync_live_hist(eng, seed_p, 2u);
-        q4_wave_dspark_cfg_t dc3;
-        q4_wave_dspark_cfg_default(&dc3, true);
-        dc3.min_k = 3u; dc3.max_k = 3u;
-        wave_cb_collect_t c3;
-        memset(&c3, 0, sizeof(c3));
-        q4_wave_result_t r3;
-        CHECK(q4_engine_run_spec_wave(eng, 33, 2u, 2u, 6u, NULL, &dc3, true,
-                                      test_ple_fetch_cb, &c3,
-                                      test_spsc_tokens_cb, &c3, &r3) == 0 &&
-              r3.steps_executed == 2u && c3.spsc_toks == 6u,
-              "2-step K=3 wave executes cleanly with PLE history tracking");
-        int32_t prev2[2] = { -1, -1 };
-        q4_engine_wave_last_ple_prev2(eng, prev2);
-        /* Step 0 verified [33, D_3, D_4] and emitted [D_3=c3.emitted[0], D_4=c3.emitted[1], B_5=c3.emitted[2]].
-         * Step 1 at seq_pos=5 verifies [B_5, ...] so PLE prev2 MUST be [D_3, D_4] = [emitted[0], emitted[1]]! */
-        CHECK(prev2[0] == c3.emitted[0] && prev2[1] == c3.emitted[1],
-              "2-step K=3 wave Step-1 PLE prev2 == [emitted[0], emitted[1]] (0 off-by-one shift!)");
-        int32_t hcopy[16];
-        size_t hlen = q4_engine_copy_live_hist(eng, hcopy, 16u);
-        /* Committed KV inputs at [0..7] MUST be [11, 22, 33(anchor), emitted[0..4]]! */
-        CHECK(hlen == 8u && hcopy[0] == 11 && hcopy[1] == 22 && hcopy[2] == 33 &&
-              hcopy[3] == c3.emitted[0] && hcopy[4] == c3.emitted[1] &&
-              hcopy[5] == c3.emitted[2] && hcopy[6] == c3.emitted[3] &&
-              hcopy[7] == c3.emitted[4],
-              "2-step K=3 wave commits exact KV inputs [seed, anchor, emitted[0..n-2]] to eng->hist_tokens");
-
-        /* Case B: 2 steps of K=1 starting at seq_pos=2 after [11, 22], anchor=33 -> Step-1 prev2 == [22, 33]! */
-        q4_engine_reset_kv(eng);
-        q4_engine_sync_live_hist(eng, seed_p, 2u);
-        dc3.min_k = 1u; dc3.max_k = 1u;
-        memset(&c3, 0, sizeof(c3));
-        CHECK(q4_engine_run_spec_wave(eng, 33, 2u, 2u, 2u, NULL, &dc3, true,
-                                      test_ple_fetch_cb, &c3,
-                                      test_spsc_tokens_cb, &c3, &r3) == 0 &&
-              r3.steps_executed == 2u && c3.spsc_toks == 2u,
-              "2-step K=1 wave executes cleanly");
-        q4_engine_wave_last_ple_prev2(eng, prev2);
-        CHECK(prev2[0] == 22 && prev2[1] == 33,
-              "2-step K=1 wave Step-1 PLE prev2 == [seed_prev1=22, init_anchor=33]");
-    }
 
     /* 1E. E2E q4_generate() with B=16 DFlash2 (draft_n=15): greedy bit-exact parity + T>0 ASan safety */
     {
@@ -1217,111 +899,6 @@ static void test_deliverable4_ace_eq4_and_real_q4ac(const char *real_q4ac_path) 
     }
 }
 
-/* ============================================================================
- * 5. Tier-0 Lossless CodePLD-N6 Boost in q4_spec_turbo
- * ============================================================================ */
-static void test_deliverable5_codepld_n6(void) {
-    printf("[test 5] Tier-0 Lossless CodePLD-N6 (<=16 KiB L1d, n={5,4,3,2} 2-way, Q12 EWMA Cooldown)\n");
-
-    CHECK(sizeof(q4_codepld_n6_t) <= Q4_CODEPLD_N6_MAX_BYTES &&
-          Q4_CODEPLD_N6_MAX_BYTES == 16384u,
-          "q4_codepld_n6_t fits strictly inside 16 KiB L1d cache (0 extra heap/VRAM)");
-
-    q4_codepld_n6_t pld;
-    q4_codepld_n6_init(&pld, false);
-
-    /* 5A. Longest-first n={5,4,3,2} 2-way suffix drafting */
-    const int32_t code_ctx[16] = {
-        10, 20, 30, 40, 50, 60, 70, 80,
-        90, 100, 110, 120, 130, 140, 150, 160
-    };
-    q4_codepld_n6_ingest(&pld, code_ctx, 16u, 0u);
-
-    int32_t out_d[8];
-    uint32_t ord = 0u;
-    uint32_t got5 = q4_codepld_n6_draft(&pld, code_ctx, 5u, 6u, 2u, out_d, &ord);
-    CHECK(got5 == 6u && ord == 5u &&
-          out_d[0] == 60 && out_d[1] == 70 && out_d[5] == 110,
-          "CodePLD-N6 matches 5-gram suffix & drafts exact 6-token continuation");
-
-    const int32_t q4[4] = { 999, 20, 30, 40 };
-    uint32_t got4 = q4_codepld_n6_draft(&pld, q4, 4u, 4u, 2u, out_d, &ord);
-    CHECK(got4 == 4u && ord == 3u && out_d[0] == 50 && out_d[3] == 80,
-          "CodePLD-N6 falls back to exact 3-gram suffix when 4-gram mismatches");
-
-    /* 5B. Exact prefix verification rejects non-matching tail (no hash-collision hallucination) */
-    const int32_t unseen[5] = { 5001, 5002, 5003, 5004, 5005 };
-    CHECK(q4_codepld_n6_draft(&pld, unseen, 5u, 4u, 2u, out_d, &ord) == 0u,
-          "CodePLD-N6 exact prefix verification rejects unseen context (0 false hits)");
-
-    /* 5C. Order-gated 2-gram suppression & Q12 EWMA K=0 cooldown */
-    const int32_t q2[2] = { 10, 20 };
-    uint32_t got2 = q4_codepld_n6_draft(&pld, q2, 2u, 4u, 2u, out_d, &ord);
-    CHECK(got2 == 4u && ord == 2u && out_d[0] == 30,
-          "CodePLD-N6 allows 2-gram when Q12 EWMA is healthy");
-
-    /* Trigger 2-gram rejection suppression & K=0 high-entropy cooldown */
-    q4_codepld_n6_observe_verify(&pld, 2u, 4u, 0u);
-    q4_codepld_n6_observe_verify(&pld, 2u, 4u, 0u);
-    q4_codepld_n6_observe_verify(&pld, 2u, 4u, 0u);
-    /* Wait out cooldown, then probe q2 so 2-gram suppression fires too */
-    for (int s = 0; s < 12; s++) (void)q4_codepld_n6_draft(&pld, q2, 2u, 4u, 2u, out_d, &ord);
-    q4_codepld_n6_stats_t cst;
-    q4_codepld_n6_get_stats(&pld, &cst);
-    CHECK(cst.twogram_suppressed >= 1u && cst.cooldown_skips >= 1u,
-          "CodePLD-N6 triggers both order-gated 2-gram suppression & Q12 EWMA K=0 cooldown");
-
-    /* Verify recovery: 5-gram still drafts cleanly once cooldown expires! */
-    uint32_t got5_rec = q4_codepld_n6_draft(&pld, code_ctx, 5u, 4u, 2u, out_d, &ord);
-    CHECK(got5_rec == 4u && ord == 5u && out_d[0] == 60,
-          "CodePLD-N6 recovers cleanly from K=0 cooldown on high-order 5-gram match");
-
-    /* 5D. Embedded Tier-0 fast path inside q4_spec_turbo (0 extra heap, lossless verify!) */
-    q4_spec_turbo_cfg_t scfg;
-    q4_spec_turbo_cfg_default(&scfg);
-    q4_spec_turbo_t *st = q4_spec_turbo_create(&scfg);
-    CHECK(st != NULL && q4_spec_turbo_get_codepld(st) != NULL,
-          "q4_spec_turbo embeds CodePLD-N6 with 0 extra heap allocation");
-    if (st) {
-        CHECK(q4_spec_turbo_ingest_context(st, code_ctx, 16u,
-                                           Q4_SPEC_TURBO_SRC_PROMPT, 0u) == Q4_SPEC_TURBO_OK,
-              "q4_spec_turbo_ingest_context feeds embedded CodePLD-N6");
-        q4_spec_turbo_draft_t dr;
-        CHECK(q4_spec_turbo_draft(st, 50, code_ctx, 5u, 0.0f, 0.9f, &dr) == Q4_SPEC_TURBO_OK &&
-              dr.stage == Q4_SPEC_TURBO_CASCADE_PLD &&
-              dr.codepld_n6_hit && dr.codepld_order == 5u &&
-              dr.n_draft >= 4u && dr.tokens[0] == 60 && dr.tokens[1] == 70,
-              "q4_spec_turbo_draft hits Tier-0 CodePLD-N6 fast path (stage=PLD, order=5)");
-
-        /* Strictly lossless target verification: target agrees on first 2 (60,70), rejects 3rd -> emits 777! */
-        const uint32_t Vv = 1024u;
-        const uint32_t n_rows = dr.n_draft + 1u;
-        float *trows = (float *)calloc((size_t)n_rows * Vv, sizeof(float));
-        CHECK(trows != NULL, "alloc target logits rows for exact CodePLD-N6 verify");
-        if (trows) {
-            for (uint32_t r = 0u; r < n_rows; r++) {
-                int32_t want = (r == 0u) ? 60 : (r == 1u) ? 70 : 777;
-                trows[(size_t)r * Vv + (uint32_t)want] = 10.0f;
-            }
-            q4_spec_turbo_verify_result_t vout;
-            CHECK(q4_spec_turbo_verify_exact(st, &dr, trows, NULL, Vv, false,
-                                             Q4_SPEC_TURBO_VERIFY_GREEDY, 0.0f, 0.0f,
-                                             NULL, &vout) == Q4_SPEC_TURBO_OK &&
-                  vout.n_accepted == 2u && vout.n_emitted == 3u &&
-                  vout.emitted_tokens[0] == 60 && vout.emitted_tokens[1] == 70 &&
-                  vout.emitted_tokens[2] == 777,
-                  "q4_spec_turbo_verify_exact guarantees strictly lossless target-exact tokens");
-            free(trows);
-        }
-
-        q4_spec_turbo_stats_t tstats;
-        q4_spec_turbo_get_stats(st, &tstats);
-        CHECK(tstats.codepld_hits >= 1ULL && tstats.pld_hits >= 1ULL,
-              "q4_spec_turbo_get_stats records CodePLD-N6 telemetry alongside PLD");
-        q4_spec_turbo_destroy(st);
-    }
-}
-
 int main(int argc, char **argv) {
     const char *real_q4ac = getenv("Q4_TEST_REAL_Q4AC_PATH");
     for (int i = 1; i < argc; i++) {
@@ -1330,12 +907,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("=== Harmony v4.1 Track 5B Wave-2 Host Wiring + CECAR/ACE/FlashMoE/CodePLD-N6 ===\n");
+    printf("=== Harmony v4.1 Track 5B Wave-2 Host Wiring + CECAR/ACE/FlashMoE ===\n");
     test_deliverable1_pr239_opcodes_and_b16();
     test_deliverable2_adapt_k_preadv_lookahead();
     test_deliverable3_l1d_flashmoe_adapmoe_cecar();
     test_deliverable4_ace_eq4_and_real_q4ac(real_q4ac);
-    test_deliverable5_codepld_n6();
 
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

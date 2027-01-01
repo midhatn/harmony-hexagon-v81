@@ -15,7 +15,6 @@
  *           (canonical 123..134, legacy V8 121..132 remap, v4.0.0 121/122
  *           preserved), B=16 spec_draft + fused SwiGLU+FWHT64+Q8_G64 +
  *           Eagle3FiveTapFusion + DSparkConfidenceHead.
- *   Suite 4 (P0 #2 wave): q4_spec_wave greedy fast-path + Layer-1 PLE mailbox
  *           atomic req_seq/ack_seq handshake (multi-thread TSan on host).
  *   Suite 5 (P1): q4_qsa_tq_k4v3_attend_pages_gqa8 bit-exact parity after
  *           allocframe tightening (6144 B -> <= 4096 B).
@@ -42,7 +41,6 @@ extern void *memalign(size_t alignment, size_t size);
 #include "q4_dsp_internal.h"
 #include "q4_fitq_v81.h"
 #include "q4_flashadapter_kv.h"
-#include "q4_spec_wave.h"
 #include "q4_turboquant_kv.h"
 #include "q4_vtcm_layout.h"
 #include "../../hw_quant/v4/fitq2_ref.h"
@@ -1521,154 +1519,6 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
 }
 
 /* =========================================================================
- * Suite 4: Spec-Wave Greedy Fast-Path + Layer-1 PLE Mailbox Sync
- * ========================================================================= */
-typedef struct {
-    uint32_t step;
-    int32_t  target_seq[32];
-} wave_mock_t;
-
-static int wm_draft_s1(void *u, int32_t anc, uint32_t pos, uint32_t max_d,
-                       uint32_t vocab, uint64_t seed, int32_t *out_toks,
-                       float *out_confs, float *out_q, int *has_q) {
-    (void)u; (void)anc; (void)seed; (void)out_q;
-    *has_q = 0;
-    for (uint32_t i = 0u; i < max_d; ++i) {
-        out_toks[i]  = (int32_t)((pos + i + 1u) % (vocab - 1u)) + 1;
-        out_confs[i] = 0.95f;
-    }
-    return (int)max_d;
-}
-
-static int wm_verify(void *u, const int32_t *toks, uint32_t k, uint32_t pos,
-                     uint32_t vocab, float *out_lg,
-                     uint32_t *ml, uint32_t *me, uint32_t *mc) {
-    (void)u; (void)toks;
-    if (ml) *ml = 0u;
-    if (me) *me = 0u;
-    if (mc) *mc = 0u;
-    for (uint32_t i = 0u; i < k; ++i) {
-        float *row = out_lg + (size_t)i * vocab;
-        for (uint32_t v = 0u; v < vocab; ++v) row[v] = -2.0f;
-        /* Match first 3 drafts, mismatch slot 3 deterministically */
-        uint32_t win = (i < 3u) ? (((pos + i + 1u) % (vocab - 1u)) + 1u)
-                                : (((pos + i + 7u) % (vocab - 1u)) + 1u);
-        row[win] = 12.5f;
-    }
-    return Q4_WAVE_VERIFY_OK;
-}
-
-static int wm_commit(void *u, uint32_t pos, uint32_t n_keep, int32_t next_anc) {
-    (void)pos; (void)n_keep; (void)next_anc;
-    ((wave_mock_t *)u)->step++;
-    return Q4_WAVE_OK;
-}
-
-#ifndef __hexagon__
-typedef struct {
-    q4_wave_ple_mailbox_t *pmb;
-    float                 *ple_buf;
-    uint32_t               iters;
-    _Atomic int            stop;
-} ple_tsan_t;
-
-static void *ple_host_producer(void *arg) {
-    ple_tsan_t *pt = (ple_tsan_t *)arg;
-    uint32_t last_seen = 0u;
-    while (!atomic_load_explicit(&pt->stop, memory_order_acquire)) {
-        uint32_t req = atomic_load_explicit(&pt->pmb->req_seq, memory_order_acquire);
-        if (req != 0u && req != last_seen) {
-            for (uint32_t i = 0u; i < 64u; ++i) {
-                pt->ple_buf[i] = (float)req * 0.25f + (float)i;
-            }
-            pt->pmb->last_fetched_count = pt->pmb->n_tokens;
-            pt->pmb->last_status        = 0u;
-            atomic_store_explicit(&pt->pmb->ack_seq, req, memory_order_release);
-            last_seen = req;
-        } else {
-            sched_yield();
-        }
-    }
-    return NULL;
-}
-#endif
-
-static void run_suite4_spec_wave_and_ple(void) {
-    printf("=== [Suite 4] Spec-Wave Greedy Fast-Path + Layer-1 PLE Mailbox Sync ===\n");
-    const uint32_t V = 64u;
-    q4_wave_shm_t *shm = (q4_wave_shm_t *)xalloc128(sizeof(q4_wave_shm_t));
-    float *t_lg   = (float *)xalloc128((size_t)Q4_SPEC_WAVE_MAX_K * V * sizeof(float));
-    float *p_tmp  = (float *)xalloc128((size_t)V * sizeof(float));
-
-    q4_wave_sample_cfg_default(&shm->sample_cfg, V);
-    q4_wave_dspark_cfg_default(&shm->dspark_cfg, false);
-    shm->ctrl.magic           = Q4_SPEC_WAVE_MAGIC;
-    shm->ctrl.version         = Q4_SPEC_WAVE_ABI_VERSION;
-    shm->ctrl.opcode          = Q4_OP_AUTONOMOUS_SPEC_WAVE;
-    shm->ctrl.wave_id         = 1u;
-    shm->ctrl.max_steps       = 4u;
-    shm->ctrl.max_new_tokens  = 64u;
-    shm->ctrl.deadline_us     = 1000000u;
-    shm->ctrl.init_seq_pos    = 10u;
-    shm->ctrl.anchor_token_id = 5;
-    shm->spsc.capacity        = Q4_SPEC_WAVE_SPSC_CAP;
-    shm->sample_cfg.mode        = (uint32_t)Q4_WAVE_SAMPLE_GREEDY;
-    shm->sample_cfg.vocab_size  = V;
-    shm->sample_cfg.temperature = 0.0f;
-    shm->sample_cfg.eos_token_id = 0u;
-    shm->dspark_cfg.min_k       = 1u;
-    shm->dspark_cfg.max_k       = 8u;
-    shm->dspark_cfg.tau_lo      = 0.1f;
-    shm->dspark_cfg.tau_hi      = 0.99f;
-
-    wave_mock_t wm;
-    memset(&wm, 0, sizeof(wm));
-    q4_spec_wave_ops_t ops;
-    memset(&ops, 0, sizeof(ops));
-    ops.draft_stage1    = wm_draft_s1;
-    ops.verify_trunk    = wm_verify;
-    ops.commit_rollback = wm_commit;
-
-    /* Deliberately pass work_vals = NULL, work_ids = NULL: greedy fast-path must NOT touch softmax! */
-    q4_wave_scratch_t sc;
-    memset(&sc, 0, sizeof(sc));
-    sc.vocab_cap     = V;
-    sc.target_logits = t_lg;
-    sc.p_probs_tmp   = p_tmp;
-
-    int rc = q4_spec_wave_execute(shm, &ops, &wm, &sc);
-    V41_CHECK(rc == Q4_WAVE_OK && shm->result.steps_executed == 4u &&
-              shm->result.total_emitted == 16u && wm.step == 4u,
-              "q4_spec_wave_execute GREEDY fast-path emits exact 4x4=16 tokens without softmax");
-
-#ifndef __hexagon__
-    /* Multi-thread TSan check of Layer-1 PLE mailbox req_seq / ack_seq handshake */
-    float ple_buf[64];
-    memset(ple_buf, 0, sizeof(ple_buf));
-    memset(&shm->ple_mb, 0, sizeof(shm->ple_mb));
-    ple_tsan_t pt = { &shm->ple_mb, ple_buf, 200u, 0 };
-    pthread_t th;
-    V41_CHECK(pthread_create(&th, NULL, ple_host_producer, &pt) == 0, "spawn PLE producer");
-    int ple_ok = 1;
-    for (uint32_t s = 1u; s <= 200u; ++s) {
-        shm->ple_mb.n_tokens = 4u;
-        atomic_store_explicit(&shm->ple_mb.req_seq, s, memory_order_release);
-        while (atomic_load_explicit(&shm->ple_mb.ack_seq, memory_order_acquire) != s) {
-            sched_yield();
-        }
-        if (shm->ple_mb.last_status != 0u || shm->ple_mb.last_fetched_count < 4u ||
-            fabsf(ple_buf[31] - ((float)s * 0.25f + 31.0f)) > 1e-6f) {
-            ple_ok = 0;
-        }
-    }
-    atomic_store_explicit(&pt.stop, 1, memory_order_release);
-    pthread_join(th, NULL);
-    V41_CHECK(ple_ok, "Layer-1 PLE mailbox 200-iter req_seq/ack_seq handshake TSan-clean & exact");
-#endif
-    free(shm); free(t_lg); free(p_tmp);
-}
-
-/* =========================================================================
  * Suite 5 (P1): q4_qsa_tq_k4v3_attend_pages_gqa8 Bit-Exact Parity
  * ========================================================================= */
 static void run_suite5_qsa_tq_k4v3_parity(void) {
@@ -1820,7 +1670,6 @@ int main(void) {
 
     run_suite2_fitq2_moe_fast_paths(sess_ptr);
     run_suite3_frspec_and_v8_spec_draft(sess_ptr);
-    run_suite4_spec_wave_and_ple();
     run_suite5_qsa_tq_k4v3_parity();
 
     printf("V41 FITQ2+FRSPEC SIM SUMMARY: passed=%d fails=%d\n", g_pass, g_fail);

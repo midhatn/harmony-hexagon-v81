@@ -15,7 +15,6 @@
 #include <stdint.h>
 
 #include "q4_img_format.h"
-#include "q4_img_ocr.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -947,15 +946,6 @@ int               q4_img_fastrpc_single_block(q4_img_fastrpc_t *rpc,
 int               q4_img_fastrpc_te_layer(q4_img_fastrpc_t *rpc,
                                           const q4_img_te_layer_params_t *p,
                                           uint64_t *out_pcycles);
-int               q4_img_fastrpc_s3_block(q4_img_fastrpc_t *rpc,
-                                          const q4_img_s3_block_params_t *p,
-                                          uint64_t *out_pcycles);
-int               q4_img_fastrpc_moe_chunk(q4_img_fastrpc_t *rpc,
-                                           const q4_img_moe_chunk_params_t *p,
-                                           uint64_t *out_pcycles);
-int               q4_img_fastrpc_ocr_reader_run(q4_img_fastrpc_t *rpc,
-                                                const q4_img_ocr_reader_params_t *p,
-                                                uint64_t *out_pcycles);
 /* Flush+invalidate dirty DSP L2 lines for a 32-bit T1 FP32 [n_rows, row_floats] buffer
  * left DSP-resident by a prior Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT block. Bypasses host
  * yield/preempt gating so dirty L2 lines are drained on any error/fallback/preempt exit. */
@@ -983,96 +973,11 @@ int               q4_img_fastrpc_request_preempt(q4_img_fastrpc_t *rpc, bool aut
 int               q4_img_fastrpc_clear_preempt(q4_img_fastrpc_t *rpc);
 
 /* =========================================================================
- * 5b. Real Ming-Image-0.2-Design S3-DiT & BailingMoeV2 TE Forward Passes
- *     (q4_img_dit_ming.c / q4_img_te_ming.c)
+ * 5b. Shared DiT / TE Timing, Token-Cache Telemetry & Generic BPE Tokenizer
  * ========================================================================= */
 
-typedef struct q4_img_ming_dit q4_img_ming_dit_t;
+#define Q4_IMG_MAX_LAYERS 8u
 
-#define Q4_IMG_MING_MAX_LAYERS 8u
-
-typedef struct q4_img_ming_dit_layer_info {
-    uint32_t global_count;
-    bool     has_cap_pad_token;
-    bool     has_x_pad_token;
-} q4_img_ming_dit_layer_info_t;
-
-bool     q4_img_ming_dit_file_valid(const q4_img_file_t *dit_file);
-int      q4_img_ming_dit_inspect_layer_pack(const q4_img_file_t *dit_file,
-                                            q4_img_ming_dit_layer_info_t *out_info);
-int      q4_img_ming_dit_create(const q4_img_file_t *dit_file,
-                                q4_img_fastrpc_t *rpc,
-                                q4_img_ming_dit_t **out_dit);
-void     q4_img_ming_dit_destroy(q4_img_ming_dit_t *d);
-bool     q4_img_ming_dit_has_layer_pad_tokens(const q4_img_ming_dit_t *d);
-void     q4_img_ming_dit_get_pad_tokens(const q4_img_ming_dit_t *d,
-                                        const float **out_cap_pad,
-                                        const float **out_x_pad);
-void     q4_img_ming_dit_get_caption_state(const q4_img_ming_dit_t *d,
-                                           const float **out_cap_refined,
-                                           const uint8_t **out_cap_mask,
-                                           uint32_t *out_n_valid,
-                                           uint32_t *out_n_pad);
-bool     q4_img_ming_dit_cap_proj_resident(const q4_img_ming_dit_t *d);
-size_t   q4_img_ming_dit_calc_t1_need_bytes(uint32_t n_tok,
-                                            bool can_fuse_swiglu,
-                                            bool has_mask);
-int      q4_img_ming_dit_set_layer_count(q4_img_ming_dit_t *d, uint32_t g_cnt);
-uint32_t q4_img_ming_dit_get_layer_count(const q4_img_ming_dit_t *d);
-int      q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,
-                                         const float *scale_embeds,  /* [n_scale=256, 2560] */
-                                         uint32_t n_scale,
-                                         const float *cap_feats_2,   /* [n_direct, 3840] */
-                                         uint32_t n_direct,
-                                         uint64_t *io_pcycles);
-/* Optional multi-frame F=2 reference latent binding for Ming-Image-0.2-Design Image Edit:
- *   Frame 0..g_cnt-1 = noisy target layers (t = n_cap_pad + 1 + g),
- *   Frame g_cnt      = clean ref (t = n_cap_pad + 1 + g_cnt, when editing/decomposing).
- *   Pass ref_latents_chw = NULL to clear back to T2I / unconditioned mode. */
-int      q4_img_ming_dit_set_ref_latent(q4_img_ming_dit_t *d,
-                                        const float *ref_latents_chw, /* [16, h_lat, w_lat] or NULL */
-                                        uint32_t h_lat,
-                                        uint32_t w_lat);
-bool     q4_img_ming_dit_has_ref_latent(const q4_img_ming_dit_t *d,
-                                        uint32_t *out_h_lat,
-                                        uint32_t *out_w_lat);
-/* Multi-layer Ming-Image-0.2-Design-Layer step: latents_gchw & out_vpred_gchw have layout
- * [g_cnt, 16, h_lat, w_lat]. When g_cnt == 0 uses d->layer_count (default 1).
- * When g_cnt == 1 and pack has no pad tokens, bit-identical to q4_img_ming_dit_step_vpred_ex. */
-int      q4_img_ming_dit_step_vpred_layers(q4_img_ming_dit_t *d,
-                                           const float *latents_gchw, /* [g_cnt, 16, h_lat, w_lat] */
-                                           uint32_t g_cnt,
-                                           uint32_t h_lat,
-                                           uint32_t w_lat,
-                                           float sigma,
-                                           uint32_t step_idx,
-                                           uint32_t total_steps,
-                                           float *out_vpred_gchw,     /* [g_cnt, 16, h_lat, w_lat] */
-                                           uint64_t *io_pcycles);
-int      q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
-                                       const float *latents_chw,      /* [16, h_lat, w_lat] */
-                                       uint32_t h_lat,
-                                       uint32_t w_lat,
-                                       float sigma,
-                                       uint32_t step_idx,
-                                       uint32_t total_steps,
-                                       float *out_vpred_chw,          /* [16, h_lat, w_lat] */
-                                       uint64_t *io_pcycles);
-int  q4_img_ming_dit_step_vpred(q4_img_ming_dit_t *d,
-                                const float *latents_chw,        /* [16, h_lat, w_lat] */
-                                uint32_t h_lat,
-                                uint32_t w_lat,
-                                float sigma,
-                                float *out_vpred_chw,            /* [16, h_lat, w_lat] */
-                                uint64_t *io_pcycles);
-int  q4_img_ming_dit_run_single_block_test(q4_img_ming_dit_t *d,
-                                           int16_t blk_id,
-                                           float *X_io,
-                                           uint32_t n_tok,
-                                           float sigma,
-                                           const float *pos_3,
-                                           const uint8_t *mask,
-                                           uint64_t *io_pcycles);
 typedef struct q4_img_dit_timing {
     double   io_ms;
     double   dsp_ms;
@@ -1086,15 +991,6 @@ typedef struct q4_img_te_timing {
     double   compute_ms;
 } q4_img_te_timing_t;
 
-void q4_img_ming_dit_set_cache_budget_mb(q4_img_ming_dit_t *d, int32_t budget_mb);
-void q4_img_ming_dit_set_fbcache_thresh(q4_img_ming_dit_t *d, float thresh);
-void q4_img_ming_dit_get_timing(const q4_img_ming_dit_t *d, q4_img_dit_timing_t *out);
-void q4_img_ming_dit_get_stream_stats(const q4_img_ming_dit_t *d,
-                                      q4_img_stream_stats_t *out);
-
-/* Opt-in Token-Selective Edge & Arabic-Typography-Protected Residual Caching (default OFF) */
-struct q4_img_tokcache_cfg;
-struct q4_img_tokcache_plan;
 typedef struct q4_img_tokcache_stats {
     uint32_t hits;
     uint64_t tokens_reused;
@@ -1106,42 +1002,6 @@ typedef struct q4_img_tokcache_stats {
     float    last_cache_ratio;
 } q4_img_tokcache_stats_t;
 
-void q4_img_ming_dit_set_tokcache_cfg(q4_img_ming_dit_t *d,
-                                      const struct q4_img_tokcache_cfg *cfg);
-void q4_img_ming_dit_get_tokcache_stats(const q4_img_ming_dit_t *d,
-                                        q4_img_tokcache_stats_t *out);
-
-#define Q4_IMG_MING_MAX_PROMPT_TOKENS 2048u
-#define Q4_IMG_MING_TOK_ROLE_END      156895 /* <|role_end|> */
-#define Q4_IMG_MING_TOK_ROLE_START    157151 /* <role> */
-#define Q4_IMG_MING_TOK_ROLE_CLOSE    157152 /* </role> */
-#define Q4_IMG_MING_TOK_IMG_PATCH     157157 /* <imagePatch> */
-#define Q4_IMG_MING_TOK_IMG_START     157158 /* <image> */
-#define Q4_IMG_MING_TOK_IMG_END       157159 /* </image> */
-
-void q4_img_ming_build_expert_lex_rank(uint16_t out_rank[256]);
-int  q4_img_ming_format_chat_prompt(const char *prompt, char *out_buf, size_t out_cap);
-void q4_img_ming_build_t_scale_pos_ids(uint32_t n_prompt,
-                                       uint32_t n_queries,
-                                       bool has_img_delim,
-                                       float *out_pos_thw); /* [T_tot, 3] */
-void q4_img_apply_ming_video_rope_partial(float *x,
-                                          const float *pos_thw, /* [n_tok, 3] (t, h, w) */
-                                          uint32_t n_tok,
-                                          uint32_t n_heads,
-                                          uint32_t head_dim,
-                                          uint32_t rot_dim,
-                                          float rope_theta);
-void q4_img_ming_route_tokens(const float *h_buf,        /* [n_tok, dim] */
-                              const bool *is_img_tok,    /* [n_tok] */
-                              const float *txt_w,        /* [256, dim] mlp.gate.weight */
-                              const float *txt_bias,     /* [256]      mlp.gate.expert_bias */
-                              const float *img_w,        /* [256, dim] mlp.image_gate.weight */
-                              const float *img_bias,     /* [256]      mlp.image_gate.expert_bias */
-                              uint32_t n_tok,
-                              uint32_t dim,
-                              uint16_t *out_eidx,        /* [n_tok, 8] */
-                              float *out_ew);            /* [n_tok, 8] */
 int  q4_img_bpe_encode_segment(const char *tokenizer_json_path,
                                const char *text,
                                bool qwen_ws_nl_regex,
@@ -1155,79 +1015,6 @@ int  q4_img_bpe_encode_ex(const char *tokenizer_json_path,
                           int32_t *out_ids,
                           uint32_t max_ids,
                           uint32_t *out_count);
-int  q4_img_ming_bpe_encode(const char *tokenizer_json_path,
-                            const char *prompt,
-                            int32_t *out_ids,
-                            uint32_t max_ids,
-                            uint32_t *out_count);
-bool q4_img_ming_te_file_valid(const q4_img_file_t *te_file);
-/* Optional Stage-1 Qwen2_5_VisionTransformer + linear_proj (Ming-Image-0.2-Design v3.1):
- *   Auto-detected from Q4_IMG_ROLE_TE_VISION (77) tensors in te_file; zero extra RAM when absent. */
-typedef struct q4_img_ming_vision_info {
-    bool     has_vision;
-    bool     has_linear_proj;
-    uint32_t depth;
-    uint32_t embed_dim;
-    uint32_t mlp_dim;
-    uint32_t out_dim;
-    uint32_t llm_dim;
-    uint32_t patch_size;
-    uint32_t spatial_merge_size;
-    uint32_t window_size;
-} q4_img_ming_vision_info_t;
-
-bool q4_img_ming_te_has_vision(const q4_img_file_t *te_file);
-int  q4_img_ming_te_inspect_vision(const q4_img_file_t *te_file,
-                                   q4_img_ming_vision_info_t *out_info);
-int  q4_img_ming_te_encode_vision_rgba(const q4_img_file_t *te_file,
-                                       q4_img_fastrpc_t *rpc,
-                                       const uint8_t *rgba_u8,
-                                       uint32_t img_w,
-                                       uint32_t img_h,
-                                       uint32_t max_pixels,
-                                       float **out_vis_embs,   /* caller free: [n_vis, llm_dim] */
-                                       uint32_t *out_n_vis,
-                                       uint32_t *out_grid_h_m,
-                                       uint32_t *out_grid_w_m,
-                                       uint64_t *io_pcycles);
-int  q4_img_ming_splice_vision_tokens(const int32_t *base_prompt_ids,
-                                      uint32_t n_base,
-                                      uint32_t n_vis,
-                                      uint32_t grid_h_m,
-                                      uint32_t grid_w_m,
-                                      uint32_t n_queries,
-                                      int32_t **out_prompt_ids, /* caller free: [n_prompt_out] */
-                                      uint32_t *out_n_prompt,
-                                      uint32_t *out_vis_start,
-                                      bool **out_is_img,        /* caller free: [n_prompt_out + 1 + n_queries] */
-                                      float **out_pos_thw);     /* caller free: [(n_prompt_out + 1 + n_queries)*3] */
-int  q4_img_ming_te_encode_with_image_ex(const q4_img_file_t *te_file,
-                                         q4_img_fastrpc_t *rpc,
-                                         const int32_t *prompt_ids,
-                                         uint32_t n_prompt,
-                                         const uint8_t *ref_rgba_u8, /* optional reference edit image */
-                                         uint32_t ref_w,
-                                         uint32_t ref_h,
-                                         float **out_scale_embeds,   /* caller free: [256, 2560] */
-                                         float **out_cap_feats_2,    /* caller free: [*out_n_direct, 3840] */
-                                         uint32_t *out_n_direct,
-                                         uint64_t *io_pcycles,
-                                         q4_img_te_timing_t *out_timing);
-int  q4_img_ming_te_encode_ex(const q4_img_file_t *te_file,
-                              q4_img_fastrpc_t *rpc,
-                              const int32_t *prompt_ids,
-                              uint32_t n_prompt,
-                              float **out_scale_embeds,  /* caller free: [256, 2560] */
-                              float **out_cap_feats_2,   /* caller free: [n_prompt, 3840] */
-                              uint64_t *io_pcycles,
-                              q4_img_te_timing_t *out_timing);
-int  q4_img_ming_te_encode(const q4_img_file_t *te_file,
-                           q4_img_fastrpc_t *rpc,
-                           const int32_t *prompt_ids,
-                           uint32_t n_prompt,
-                           float **out_scale_embeds,  /* caller free: [256, 2560] */
-                           float **out_cap_feats_2,   /* caller free: [n_prompt, 3840] */
-                           uint64_t *io_pcycles);
 
 /* =========================================================================
  * 5c. Real FLUX.2-klein-4B DiT & Qwen3-4B 27L Text Encoder

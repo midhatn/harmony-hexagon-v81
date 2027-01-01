@@ -26,7 +26,7 @@ Enforced Rules:
   5. static-mutable-scratch
        Non-`const`, non-`_Atomic`, non-sync-primitive `static` array buffers (`>= 64`
        elements/bytes) inside runtime library code (`src/`, `dsp/`, `src_img/`,
-       `src_audio/`, `src_ocr/`, `src_reflex/`, `src_av_video/`) that break thread
+       `src_audio/`, `src_ocr/`, `src_av_video/`) that break thread
        and multi-agent reentrancy.
   6. unguarded-idx-gather
        Signed `int`/`int32_t` token/expert/block index used directly as an array
@@ -68,7 +68,6 @@ DEFAULT_SCAN_DIRS: Tuple[str, ...] = (
     "src_img",
     "src_ocr",
     "src_audio",
-    "src_reflex",
     "src_av_video",
     "tests",
 )
@@ -80,7 +79,6 @@ RUNTIME_LIB_DIRS: Set[str] = {
     "src_img",
     "src_ocr",
     "src_audio",
-    "src_reflex",
     "src_av_video",
 }
 

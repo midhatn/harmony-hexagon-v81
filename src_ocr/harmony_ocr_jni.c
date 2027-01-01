@@ -1,12 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * harmony_ocr_jni.c — JNI Bridge for Harmony Arabic & Vision-Language OCR
+ * harmony_ocr_jni.c — JNI Bridge for Harmony Bare-Metal Waraqa Arabic OCR
  *
  * Matches com.harmony.qwen4.ocr.WaraqaNativeBridge 1:1 (preserving 100% binary &
- * signature compatibility on all 9 frozen exports while adding live Q4VLOCR v1
- * ("Q4VO") auto-dispatch AND 5 additive dedicated VLOCR JNI methods):
- *
- * Frozen Legacy Exports (LEGACY_JNI_SIG_DIFF = 0; auto-dispatch Q4VO vs Q4OCR001!):
+ * signature compatibility on all 9 frozen Waraqa exports):
  *   - JNI_OnLoad / JNI_OnUnload (balanced NewGlobalRef / DeleteGlobalRef lifecycle)
  *   - nativeInit(q4ocrPath, numThreads) -> handle
  *   - nativeInitEx(q4ocrPath, numThreads, dspLibDir) -> handle
@@ -15,17 +12,9 @@
  *   - nativeSetUthmaniNormalize(handle, enable) -> void (default OFF = NFC-safe Uthmani)
  *   - nativeExportSearchablePdf(handle, imageBytes, outputPdfPath) -> Int
  *   - nativeDestroy(handle) -> void
- *
- * Additive Q4VLOCR Exports (Nuqta-0.8B / OvisOCR3 / 15-Line Mushaf Strip-Tiling):
- *   - nativeVlocrOpen(q4vlocrPath, numThreads, verifyCrc32) -> handle
- *   - nativeVlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens) -> JSON
- *   - nativeVlocrRecognizeTiledRgba(handle, rgbaBytes, width, height, maxTokens, maxStrips) -> JSON
- *   - nativeVlocrClose(handle) -> void
- *   - nativeVlocrCapabilities(handle) -> JSON
  */
 
 #include "q4_ocr.h"
-#include "q4_vlocr.h"
 
 #ifdef Q4_OCR_JNI_MOCK_HEADER
 #include Q4_OCR_JNI_MOCK_HEADER
@@ -56,9 +45,15 @@
 #endif
 
 #define OCR_JNI_MAX_HANDLES      32u
-#define OCR_JNI_MAX_VLOCR_DIM    8192u
-#define OCR_JNI_MAX_TOKENS_CAP   32768
-#define OCR_JNI_MAX_STRIPS_CAP   32
+
+static bool jni_validate_rgba_dims(int64_t w, int64_t h, int64_t arr_len) {
+    if (w <= 0 || h <= 0 || arr_len < 0) return false;
+    const uint64_t uw = (uint64_t)w;
+    const uint64_t uh = (uint64_t)h;
+    if (uh > UINT64_MAX / 4ULL || uw > (UINT64_MAX / 4ULL) / uh) return false;
+    const uint64_t need = uw * uh * 4ULL;
+    return (uint64_t)arr_len >= need;
+}
 
 /* =========================================================================
  * 1. RFC 3629 UTF-8 <-> UTF-16 JNI String Helpers
@@ -214,16 +209,14 @@ static char *jni_get_string_utf8(JNIEnv *env, jstring jstr) {
  * ========================================================================= */
 
 typedef struct ocr_jni_slot {
-    jlong                     id;
-    q4_vlocr_container_kind_t kind;
-    q4_ocr_engine_t          *waraqa_eng;
-    q4_vlocr_engine_t        *vlocr_eng;
-    bool                      normalize_uthmani;
-    pthread_mutex_t           exec_mu;
-    bool                      exec_mu_init;
-    uint32_t                  active_calls;
-    bool                      closing;
-    bool                      in_use;
+    jlong            id;
+    q4_ocr_engine_t *waraqa_eng;
+    bool             normalize_uthmani;
+    pthread_mutex_t  exec_mu;
+    bool             exec_mu_init;
+    uint32_t         active_calls;
+    bool             closing;
+    bool             in_use;
 } ocr_jni_slot_t;
 
 static pthread_mutex_t g_ocr_jni_mu         = PTHREAD_MUTEX_INITIALIZER;
@@ -244,13 +237,8 @@ static ocr_jni_slot_t *ocr_slot_find_locked(jlong handle) {
     return NULL;
 }
 
-static jlong ocr_slot_register(q4_vlocr_container_kind_t kind,
-                               q4_ocr_engine_t *waraqa_eng,
-                               q4_vlocr_engine_t *vlocr_eng) {
-    if ((kind == Q4_VLOCR_CONTAINER_WARAQA && !waraqa_eng) ||
-        (kind == Q4_VLOCR_CONTAINER_VLOCR  && !vlocr_eng)) {
-        return (jlong)0;
-    }
+static jlong ocr_slot_register(q4_ocr_engine_t *waraqa_eng) {
+    if (!waraqa_eng) return (jlong)0;
 
     pthread_mutex_lock(&g_ocr_jni_mu);
     ocr_jni_slot_t *slot = NULL;
@@ -277,9 +265,7 @@ static jlong ocr_slot_register(q4_vlocr_container_kind_t kind,
     } while (ocr_slot_find_locked(id) != NULL);
 
     slot->id                = id;
-    slot->kind              = kind;
     slot->waraqa_eng        = waraqa_eng;
-    slot->vlocr_eng         = vlocr_eng;
     slot->normalize_uthmani = false; /* NFC-safe Uthmani preserved by default */
     slot->exec_mu_init      = true;
     slot->active_calls      = 0u;
@@ -294,9 +280,7 @@ static ocr_jni_slot_t *ocr_slot_acquire(jlong handle) {
     if (handle <= 0) return NULL;
     pthread_mutex_lock(&g_ocr_jni_mu);
     ocr_jni_slot_t *slot = ocr_slot_find_locked(handle);
-    if (!slot || slot->closing ||
-        (slot->kind == Q4_VLOCR_CONTAINER_WARAQA && !slot->waraqa_eng) ||
-        (slot->kind == Q4_VLOCR_CONTAINER_VLOCR  && !slot->vlocr_eng)) {
+    if (!slot || slot->closing || !slot->waraqa_eng) {
         pthread_mutex_unlock(&g_ocr_jni_mu);
         return NULL;
     }
@@ -330,8 +314,6 @@ static void ocr_slot_destroy(jlong handle) {
         return;
     }
     if (slot->closing) {
-        /* Concurrent close() or JNI_OnUnload: wait until active teardown finishes
-         * so callers never return while q4_ocr_destroy/q4_vlocr_close is still running. */
         while (slot->in_use && slot->id == handle) {
             pthread_cond_wait(&g_ocr_jni_cv, &g_ocr_jni_mu);
         }
@@ -344,20 +326,15 @@ static void ocr_slot_destroy(jlong handle) {
         pthread_cond_wait(&g_ocr_jni_cv, &g_ocr_jni_mu);
     }
 
-    q4_ocr_engine_t   *weng = slot->waraqa_eng;
-    q4_vlocr_engine_t *veng = slot->vlocr_eng;
+    q4_ocr_engine_t *weng = slot->waraqa_eng;
     slot->waraqa_eng = NULL;
-    slot->vlocr_eng  = NULL;
     if (slot->exec_mu_init) {
         (void)pthread_mutex_destroy(&slot->exec_mu);
         slot->exec_mu_init = false;
     }
-    /* Keep slot occupied (in_use=true, closing=true, id=handle) while tearing down
-     * outside g_ocr_jni_mu so concurrent waiters block until teardown completes. */
     pthread_mutex_unlock(&g_ocr_jni_mu);
 
     if (weng) q4_ocr_destroy(weng);
-    if (veng) q4_vlocr_close(veng);
 
     pthread_mutex_lock(&g_ocr_jni_mu);
     memset(slot, 0, sizeof(*slot));
@@ -392,111 +369,12 @@ static void ocr_slots_destroy_all(void) {
     }
 }
 
-/* Shared VLOCR recognition helper (caller holds slot via ocr_slot_acquire) */
-static char *jni_run_vlocr_rgba_locked(ocr_jni_slot_t *slot,
-                                       const uint8_t *rgba,
-                                       uint32_t width,
-                                       uint32_t height,
-                                       bool use_tiled,
-                                       bool force_tile,
-                                       uint32_t max_tokens,
-                                       uint32_t max_strips) {
-    q4_vlocr_engine_t *veng = slot->vlocr_eng;
-    q4_vlocr_header_t hdr;
-    q4_vlocr_get_header(veng, &hdr);
-
-    q4_vlocr_gen_opts_t gopts;
-    q4_vlocr_gen_opts_default(&gopts);
-    if (max_tokens > 0u) gopts.max_new_tokens = max_tokens;
-
-    q4_vlocr_strip_opts_t sopts;
-    q4_vlocr_strip_opts_for_page(&hdr, width, height, force_tile, max_strips, &sopts);
-
-    q4_vlocr_result_t res;
-    memset(&res, 0, sizeof(res));
-    const uint64_t t0 = q4_ocr_now_ns();
-    int rc = use_tiled
-           ? q4_vlocr_recognize_tiled_rgba(veng, rgba, width, height, &sopts,
-                                           NULL, 0u, NULL, 0u, &gopts, NULL, NULL, &res)
-           : q4_vlocr_recognize_rgba(veng, rgba, width, height,
-                                     NULL, 0u, NULL, 0u, &gopts, NULL, NULL, &res);
-    const double elapsed_ms = (double)(q4_ocr_now_ns() - t0) * 1e-6;
-    if (rc != Q4_VLOCR_OK) {
-        q4_vlocr_result_free(&res);
-        return NULL;
-    }
-
-    if (slot->normalize_uthmani && res.text && res.text[0]) {
-        char *norm = q4_ocr_normalize_uthmani_to_imlai(res.text);
-        if (norm) {
-            free(res.text);
-            res.text = norm;
-        }
-    }
-
-    char *json = q4_vlocr_format_result_json(veng, &res, width, height, elapsed_ms);
-    q4_vlocr_result_free(&res);
-    return json;
-}
-
-static jlong jni_open_auto_dispatch(const char *path,
-                                    jint numThreads,
-                                    const char *dsp_dir_opt,
-                                    bool explicit_ex,
-                                    bool force_vlocr_only,
-                                    bool verify_crc32) {
+static jlong jni_open_waraqa(const char *path,
+                             jint numThreads,
+                             const char *dsp_dir_opt,
+                             bool explicit_ex) {
     if (!path || !path[0]) {
         OCR_LOGE("OCR open failed: empty model path");
-        return (jlong)0;
-    }
-
-    q4_vlocr_container_kind_t kind = Q4_VLOCR_CONTAINER_UNKNOWN;
-    const int probe_rc = q4_vlocr_probe_file_magic(path, &kind);
-    if (probe_rc != Q4_VLOCR_OK) {
-        OCR_LOGE("OCR open failed: probe magic error (rc=%d) for '%s'", probe_rc, path);
-        return (jlong)0;
-    }
-
-    if (kind == Q4_VLOCR_CONTAINER_VLOCR) {
-        q4_vlocr_opts_t vopts;
-        q4_vlocr_opts_default(&vopts);
-        if (numThreads > 0) {
-            vopts.num_threads = (numThreads > 64) ? 64u : (uint32_t)numThreads;
-        }
-        vopts.verify_sha256       = true;
-        vopts.verify_tensor_crc32 = verify_crc32;
-
-        q4_vlocr_engine_t *veng = NULL;
-        const int vrc = q4_vlocr_open(path, &vopts, &veng);
-        if (vrc != Q4_VLOCR_OK || !veng) {
-            OCR_LOGE("Q4VLOCR open failed (rc=%d, verify_crc32=%d) for '%s'",
-                     vrc, verify_crc32 ? 1 : 0, path);
-            return (jlong)0;
-        }
-#if defined(__ANDROID__)
-        /* Capture stats BEFORE publishing veng into the handle registry so veng is never
-         * dereferenced after another JNI thread can close it. */
-        q4_vlocr_stats_t vstats;
-        q4_vlocr_get_stats(veng, &vstats);
-#endif
-        jlong hid = ocr_slot_register(Q4_VLOCR_CONTAINER_VLOCR, NULL, veng);
-        if (hid == 0) {
-            OCR_LOGE("Q4VLOCR open failed: JNI handle registry full (%u slots)",
-                     (unsigned int)OCR_JNI_MAX_HANDLES);
-            q4_vlocr_close(veng);
-            return (jlong)0;
-        }
-#if defined(__ANDROID__)
-        OCR_LOGI("Q4VLOCR opened '%s' in %.2f ms (threads=%u, sha256_verified=%d, verify_crc32=%d)",
-                 path, vstats.load_ms, (unsigned int)vopts.num_threads,
-                 vstats.sha256_verified ? 1 : 0, verify_crc32 ? 1 : 0);
-#endif
-        return hid;
-    }
-
-    if (force_vlocr_only || kind != Q4_VLOCR_CONTAINER_WARAQA) {
-        OCR_LOGE("OCR open failed: unsupported container kind=%d (vlocr_only=%d) for '%s'",
-                 (int)kind, force_vlocr_only ? 1 : 0, path);
         return (jlong)0;
     }
 
@@ -510,7 +388,7 @@ static jlong jni_open_auto_dispatch(const char *path,
                  orc, (int)numThreads, (int)opts.dsp_mode, path);
         return (jlong)0;
     }
-    jlong hid = ocr_slot_register(Q4_VLOCR_CONTAINER_WARAQA, eng, NULL);
+    jlong hid = ocr_slot_register(eng);
     if (hid == 0) {
         OCR_LOGE("Waraqa OCR init failed: JNI handle registry full (%u slots)",
                  (unsigned int)OCR_JNI_MAX_HANDLES);
@@ -592,7 +470,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInit(
         return (jlong)0;
     }
 
-    jlong hid = jni_open_auto_dispatch(path, numThreads, NULL, false, false, false);
+    jlong hid = jni_open_waraqa(path, numThreads, NULL, false);
     free(path);
     return hid;
 }
@@ -621,7 +499,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInitEx(
         }
     }
 
-    jlong hid = jni_open_auto_dispatch(path, numThreads, dsp_dir, true, false, false);
+    jlong hid = jni_open_waraqa(path, numThreads, dsp_dir, true);
     free(dsp_dir);
     free(path);
     return hid;
@@ -638,19 +516,13 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizePageRgba(
     }
 
     const jsize arr_len = (*env)->GetArrayLength(env, rgbaBytes);
-    if (!q4_vlocr_validate_rgba_dims((int64_t)width, (int64_t)height, (int64_t)arr_len, 0u, NULL)) {
+    if (!jni_validate_rgba_dims((int64_t)width, (int64_t)height, (int64_t)arr_len)) {
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"rgba buffer size mismatch\"}");
     }
 
     ocr_jni_slot_t *slot = ocr_slot_acquire(handle);
     if (!slot) {
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"invalid handle\"}");
-    }
-
-    if (slot->kind == Q4_VLOCR_CONTAINER_VLOCR &&
-        ((uint32_t)width > OCR_JNI_MAX_VLOCR_DIM || (uint32_t)height > OCR_JNI_MAX_VLOCR_DIM)) {
-        ocr_slot_release(slot);
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"image dimensions exceed limit\"}");
     }
 
     jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
@@ -660,34 +532,21 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizePageRgba(
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"oom\"}");
     }
 
-    char *json = NULL;
-    if (slot->kind == Q4_VLOCR_CONTAINER_VLOCR) {
-        const bool auto_tile = q4_vlocr_should_auto_tile((uint32_t)width, (uint32_t)height);
-        json = jni_run_vlocr_rgba_locked(slot, (const uint8_t *)ptr,
-                                         (uint32_t)width, (uint32_t)height,
-                                         auto_tile, false, 0u, 0u);
-        (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
-        ocr_slot_release(slot);
-        if (!json) {
-            return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"vlocr recognition failed\"}");
-        }
-    } else {
-        q4_ocr_page_result_t res;
-        memset(&res, 0, sizeof(res));
-        int rc = q4_ocr_recognize_page_rgba(slot->waraqa_eng, (const uint8_t *)ptr,
-                                            (uint32_t)width, (uint32_t)height,
-                                            (autoOrient != JNI_FALSE), &res);
-        (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
-        ocr_slot_release(slot);
-        if (rc != Q4_OCR_OK) {
-            q4_ocr_page_result_free(&res);
-            return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"ocr page recognition failed\"}");
-        }
-        json = q4_ocr_format_page_json(&res);
+    q4_ocr_page_result_t res;
+    memset(&res, 0, sizeof(res));
+    int rc = q4_ocr_recognize_page_rgba(slot->waraqa_eng, (const uint8_t *)ptr,
+                                        (uint32_t)width, (uint32_t)height,
+                                        (autoOrient != JNI_FALSE), &res);
+    (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
+    ocr_slot_release(slot);
+    if (rc != Q4_OCR_OK) {
         q4_ocr_page_result_free(&res);
-        if (!json) {
-            return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"json oom\"}");
-        }
+        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"ocr page recognition failed\"}");
+    }
+    char *json = q4_ocr_format_page_json(&res);
+    q4_ocr_page_result_free(&res);
+    if (!json) {
+        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"json oom\"}");
     }
 
     jstring jout = jni_new_string_utf8(env, json);
@@ -706,19 +565,13 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba(
     }
 
     const jsize arr_len = (*env)->GetArrayLength(env, rgbaBytes);
-    if (!q4_vlocr_validate_rgba_dims((int64_t)width, (int64_t)height, (int64_t)arr_len, 0u, NULL)) {
+    if (!jni_validate_rgba_dims((int64_t)width, (int64_t)height, (int64_t)arr_len)) {
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"rgba buffer size mismatch\"}");
     }
 
     ocr_jni_slot_t *slot = ocr_slot_acquire(handle);
     if (!slot) {
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"invalid handle\"}");
-    }
-
-    if (slot->kind == Q4_VLOCR_CONTAINER_VLOCR &&
-        ((uint32_t)width > OCR_JNI_MAX_VLOCR_DIM || (uint32_t)height > OCR_JNI_MAX_VLOCR_DIM)) {
-        ocr_slot_release(slot);
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"image dimensions exceed limit\"}");
     }
 
     jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
@@ -728,43 +581,31 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba(
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"oom\"}");
     }
 
-    char *json = NULL;
-    if (slot->kind == Q4_VLOCR_CONTAINER_VLOCR) {
-        json = jni_run_vlocr_rgba_locked(slot, (const uint8_t *)ptr,
-                                         (uint32_t)width, (uint32_t)height,
-                                         false, false, 0u, 0u);
-        (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
-        ocr_slot_release(slot);
-        if (!json) {
-            return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"vlocr line recognition failed\"}");
-        }
-    } else {
-        q4_ocr_line_result_t line;
-        memset(&line, 0, sizeof(line));
-        double elapsed_ms = 0.0;
-        int rc = q4_ocr_recognize_line_rgba(slot->waraqa_eng, (const uint8_t *)ptr,
-                                            (uint32_t)width, (uint32_t)height,
-                                            &line, &elapsed_ms);
-        (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
+    q4_ocr_line_result_t line;
+    memset(&line, 0, sizeof(line));
+    double elapsed_ms = 0.0;
+    int rc = q4_ocr_recognize_line_rgba(slot->waraqa_eng, (const uint8_t *)ptr,
+                                        (uint32_t)width, (uint32_t)height,
+                                        &line, &elapsed_ms);
+    (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
 
-        q4_ocr_stats_t stats;
-        memset(&stats, 0, sizeof(stats));
-        if (rc == Q4_OCR_OK) q4_ocr_get_last_stats(slot->waraqa_eng, &stats);
-        ocr_slot_release(slot);
+    q4_ocr_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    if (rc == Q4_OCR_OK) q4_ocr_get_last_stats(slot->waraqa_eng, &stats);
+    ocr_slot_release(slot);
 
-        if (rc != Q4_OCR_OK) {
-            q4_ocr_line_result_free(&line);
-            return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"ocr line recognition failed\"}");
-        }
-
-        const char *backend = (stats.read_backend && stats.read_backend[0])
-                            ? stats.read_backend
-                            : q4_ocr_backend_name(q4_ocr_detect_cpu_backend());
-        json = q4_ocr_format_line_json(&line, elapsed_ms, backend);
+    if (rc != Q4_OCR_OK) {
         q4_ocr_line_result_free(&line);
-        if (!json) {
-            return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"json oom\"}");
-        }
+        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"ocr line recognition failed\"}");
+    }
+
+    const char *backend = (stats.read_backend && stats.read_backend[0])
+                        ? stats.read_backend
+                        : q4_ocr_backend_name(q4_ocr_detect_cpu_backend());
+    char *json = q4_ocr_format_line_json(&line, elapsed_ms, backend);
+    q4_ocr_line_result_free(&line);
+    if (!json) {
+        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"json oom\"}");
     }
 
     jstring jout = jni_new_string_utf8(env, json);
@@ -780,7 +621,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeSetUthmaniNormalize(
     ocr_jni_slot_t *slot = ocr_slot_acquire(handle);
     if (!slot) return;
     slot->normalize_uthmani = (enable != JNI_FALSE);
-    if (slot->kind == Q4_VLOCR_CONTAINER_WARAQA && slot->waraqa_eng) {
+    if (slot->waraqa_eng) {
         q4_ocr_set_uthmani_normalize(slot->waraqa_eng, slot->normalize_uthmani);
     }
     ocr_slot_release(slot);
@@ -816,62 +657,8 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf(
         return (jint)Q4_OCR_ERR_OOM;
     }
 
-    int rc = Q4_OCR_ERR_FORMAT;
-    if (slot->kind == Q4_VLOCR_CONTAINER_WARAQA) {
-        rc = q4_ocr_recognize_and_export_pdf(slot->waraqa_eng, (const uint8_t *)ptr,
+    int rc = q4_ocr_recognize_and_export_pdf(slot->waraqa_eng, (const uint8_t *)ptr,
                                              (size_t)arr_len, true, out_path);
-    } else if (slot->kind == Q4_VLOCR_CONTAINER_VLOCR) {
-        static const uint8_t k_png[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
-        const uint8_t *raw = (const uint8_t *)ptr;
-        const size_t raw_len = (size_t)arr_len;
-        uint8_t *rgba = NULL;
-        uint32_t w = 0u, h = 0u;
-        bool is_jpeg = false;
-
-        if (raw_len >= 8u && memcmp(raw, k_png, 8u) == 0) {
-            rc = q4_ocr_decode_png_mem(raw, raw_len, &rgba, &w, &h);
-        } else if (raw_len >= 4u && raw[0] == 0xFFu && raw[1] == 0xD8u) {
-            is_jpeg = true;
-            rc = q4_ocr_decode_jpeg_mem(raw, raw_len, &rgba, &w, &h);
-        }
-
-        if (rc == Q4_OCR_OK && rgba && w > 0u && h > 0u &&
-            w <= OCR_JNI_MAX_VLOCR_DIM && h <= OCR_JNI_MAX_VLOCR_DIM) {
-            q4_vlocr_header_t hdr;
-            q4_vlocr_get_header(slot->vlocr_eng, &hdr);
-            q4_vlocr_gen_opts_t gopts;
-            q4_vlocr_gen_opts_default(&gopts);
-            q4_vlocr_strip_opts_t sopts;
-            q4_vlocr_strip_opts_for_page(&hdr, w, h, false, 0u, &sopts);
-
-            q4_vlocr_result_t vres;
-            memset(&vres, 0, sizeof(vres));
-            const bool auto_tile = q4_vlocr_should_auto_tile(w, h);
-            rc = auto_tile
-               ? q4_vlocr_recognize_tiled_rgba(slot->vlocr_eng, rgba, w, h, &sopts,
-                                               NULL, 0u, NULL, 0u, &gopts, NULL, NULL, &vres)
-               : q4_vlocr_recognize_rgba(slot->vlocr_eng, rgba, w, h,
-                                         NULL, 0u, NULL, 0u, &gopts, NULL, NULL, &vres);
-            if (rc == Q4_VLOCR_OK) {
-                if (slot->normalize_uthmani && vres.text && vres.text[0]) {
-                    char *norm = q4_ocr_normalize_uthmani_to_imlai(vres.text);
-                    if (norm) {
-                        free(vres.text);
-                        vres.text = norm;
-                    }
-                }
-                const uint8_t *embed_ptr = is_jpeg ? raw : rgba;
-                const size_t   embed_len = is_jpeg ? raw_len : ((size_t)w * (size_t)h * 4u);
-                rc = q4_vlocr_export_searchable_pdf(vres.text ? vres.text : "",
-                                                    embed_ptr, embed_len,
-                                                    (int)w, (int)h, out_path);
-            }
-            q4_vlocr_result_free(&vres);
-        } else if (rc == Q4_OCR_OK) {
-            rc = Q4_OCR_ERR_FORMAT;
-        }
-        free(rgba);
-    }
 
     (*env)->ReleaseByteArrayElements(env, imageBytes, ptr, JNI_ABORT);
     ocr_slot_release(slot);
@@ -885,161 +672,6 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeDestroy(
     (void)env;
     (void)clazz;
     ocr_slot_destroy(handle);
-}
-
-/* =========================================================================
- * 5. Additive Q4VLOCR v1 ("Q4VO") Dedicated JNI Exports
- *    (Nuqta-0.8B / OvisOCR3 / LightOnOCR-3 / 15-Line Mushaf Strip-Tiling)
- * ========================================================================= */
-
-JNIEXPORT jlong JNICALL
-Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrOpen(
-    JNIEnv *env, jclass clazz, jstring q4vlocrPath, jint numThreads, jboolean verifyCrc32) {
-    (void)clazz;
-    if (!env || !q4vlocrPath) {
-        OCR_LOGE("nativeVlocrOpen failed: null env or q4vlocrPath");
-        return (jlong)0;
-    }
-    char *path = jni_get_string_utf8(env, q4vlocrPath);
-    if (!path) {
-        OCR_LOGE("nativeVlocrOpen failed: unable to decode q4vlocrPath jstring");
-        return (jlong)0;
-    }
-
-    jlong hid = jni_open_auto_dispatch(path, numThreads, NULL, false, true,
-                                       (verifyCrc32 != JNI_FALSE));
-    free(path);
-    return hid;
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeRgba(
-    JNIEnv *env, jclass clazz, jlong handle, jbyteArray rgbaBytes,
-    jint width, jint height, jint maxTokens) {
-    (void)clazz;
-    if (!env) return NULL;
-    if (handle <= 0 || !rgbaBytes || width <= 0 || height <= 0 ||
-        maxTokens < 0 || maxTokens > OCR_JNI_MAX_TOKENS_CAP) {
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"invalid arguments\"}");
-    }
-
-    const jsize arr_len = (*env)->GetArrayLength(env, rgbaBytes);
-    if (!q4_vlocr_validate_rgba_dims((int64_t)width, (int64_t)height, (int64_t)arr_len,
-                                     OCR_JNI_MAX_VLOCR_DIM, NULL)) {
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"rgba buffer size mismatch\"}");
-    }
-
-    ocr_jni_slot_t *slot = ocr_slot_acquire(handle);
-    if (!slot || slot->kind != Q4_VLOCR_CONTAINER_VLOCR) {
-        if (slot) ocr_slot_release(slot);
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"invalid vlocr handle\"}");
-    }
-
-    jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
-    if (!ptr) {
-        jni_clear_pending_exception(env);
-        ocr_slot_release(slot);
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"oom\"}");
-    }
-
-    char *json = jni_run_vlocr_rgba_locked(slot, (const uint8_t *)ptr,
-                                           (uint32_t)width, (uint32_t)height,
-                                           false, false, (uint32_t)maxTokens, 0u);
-    (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
-    ocr_slot_release(slot);
-
-    if (!json) {
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"vlocr recognition failed\"}");
-    }
-    jstring jout = jni_new_string_utf8(env, json);
-    free(json);
-    return jout;
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeTiledRgba(
-    JNIEnv *env, jclass clazz, jlong handle, jbyteArray rgbaBytes,
-    jint width, jint height, jint maxTokens, jint maxStrips) {
-    (void)clazz;
-    if (!env) return NULL;
-    if (handle <= 0 || !rgbaBytes || width <= 0 || height <= 0 ||
-        maxTokens < 0 || maxTokens > OCR_JNI_MAX_TOKENS_CAP ||
-        maxStrips < 0 || maxStrips > OCR_JNI_MAX_STRIPS_CAP) {
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"invalid arguments\"}");
-    }
-
-    const jsize arr_len = (*env)->GetArrayLength(env, rgbaBytes);
-    if (!q4_vlocr_validate_rgba_dims((int64_t)width, (int64_t)height, (int64_t)arr_len,
-                                     OCR_JNI_MAX_VLOCR_DIM, NULL)) {
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"rgba buffer size mismatch\"}");
-    }
-
-    ocr_jni_slot_t *slot = ocr_slot_acquire(handle);
-    if (!slot || slot->kind != Q4_VLOCR_CONTAINER_VLOCR) {
-        if (slot) ocr_slot_release(slot);
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"invalid vlocr handle\"}");
-    }
-
-    jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
-    if (!ptr) {
-        jni_clear_pending_exception(env);
-        ocr_slot_release(slot);
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"oom\"}");
-    }
-
-    char *json = jni_run_vlocr_rgba_locked(slot, (const uint8_t *)ptr,
-                                           (uint32_t)width, (uint32_t)height,
-                                           true, true, (uint32_t)maxTokens, (uint32_t)maxStrips);
-    (*env)->ReleaseByteArrayElements(env, rgbaBytes, ptr, JNI_ABORT);
-    ocr_slot_release(slot);
-
-    if (!json) {
-        return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"vlocr tiled recognition failed\"}");
-    }
-    jstring jout = jni_new_string_utf8(env, json);
-    free(json);
-    return jout;
-}
-
-JNIEXPORT void JNICALL
-Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrClose(
-    JNIEnv *env, jclass clazz, jlong handle) {
-    (void)env;
-    (void)clazz;
-    ocr_slot_destroy(handle);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrCapabilities(
-    JNIEnv *env, jclass clazz, jlong handle) {
-    (void)clazz;
-    if (!env) return NULL;
-
-    if (handle == 0) {
-        char *js = q4_vlocr_format_capabilities_json(NULL);
-        if (!js) return jni_new_string_utf8(env, "{\"error\":\"oom\"}");
-        jstring jout = jni_new_string_utf8(env, js);
-        free(js);
-        return jout;
-    }
-
-    ocr_jni_slot_t *slot = ocr_slot_acquire(handle);
-    if (!slot) {
-        return jni_new_string_utf8(env, "{\"loaded\":false,\"error\":\"invalid handle\"}");
-    }
-
-    char *js = NULL;
-    if (slot->kind == Q4_VLOCR_CONTAINER_VLOCR) {
-        js = q4_vlocr_format_capabilities_json(slot->vlocr_eng);
-    } else {
-        js = q4_vlocr_format_capabilities_json(NULL);
-    }
-    ocr_slot_release(slot);
-
-    if (!js) return jni_new_string_utf8(env, "{\"error\":\"oom\"}");
-    jstring jout = jni_new_string_utf8(env, js);
-    free(js);
-    return jout;
 }
 
 #if defined(__aarch64__) && defined(__clang__)

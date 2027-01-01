@@ -423,6 +423,18 @@ class TestEvalHarmonySuite(unittest.TestCase):
         self.assertGreater(boot["ci_low_pp"], 0.0)
         self.assertLess(boot["p_value"], 0.05)
 
+        # Issue #429: Centered null distribution must return p=1.0 on exact null and
+        # calibrated non-significant p on small noisy deltas (never anti-conservative).
+        b_null = [0.0, 1.0] * 10
+        c_null = [1.0, 0.0] * 10
+        boot_null = ehs.paired_bootstrap_delta(b_null, c_null, n_resamples=2000, seed=2026)
+        self.assertEqual(boot_null["delta_pp"], 0.0)
+        self.assertEqual(boot_null["p_value"], 1.0)
+        b_small = [0.0] * 10 + [1.0] * 10
+        c_small = [1.0] * 11 + [0.0] * 9
+        boot_small = ehs.paired_bootstrap_delta(b_small, c_small, n_resamples=2000, seed=2026)
+        self.assertGreater(boot_small["p_value"], 0.5)
+
         # 8-gram overlap check: 0.0% disjoint vs >0% leak caught
         self.assertEqual(
             ehs.compute_8gram_overlap_pct(

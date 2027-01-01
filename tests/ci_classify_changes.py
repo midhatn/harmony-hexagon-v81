@@ -11,8 +11,7 @@ Safety guarantees:
   - Workflow/CI, shared header (include/), test harness (tests/), build/tool
     script (tools/, scripts/), and unknown paths ALWAYS fail open to all suites.
   - Cross-pillar dependencies are explicitly tracked:
-      * src_reflex/** -> run_host + run_hw_quant + run_fuzz (hw_quant/reflex builds it)
-      * hw_quant/v4/** and hw_quant/engram/** -> ALL suites (shared C headers)
+          * hw_quant/v4/** and hw_quant/engram/** -> ALL suites (shared C headers)
       * Cross-language C ABI headers (src_audio/*.h, src_ocr/*.h, dsp/*.h, dsp_img/*.h)
         and dsp/{q4_dequant_ref,q4_iq_tables,q4_fitq_ops}.c -> also trigger run_hw_quant
       * dsp/** and dsp_img/** -> run_dsp + run_host + run_fuzz (host links DSP ref & analyzes dsp/)
@@ -165,15 +164,8 @@ def classify_changes(event_name: str, changed_files: Iterable[str]) -> Dict[str,
                 flags["run_hw_quant"] = True
             continue
 
-        # src_reflex is compiled & tested by BOTH host C11 AND hw_quant/reflex
-        if f.startswith("src_reflex/"):
-            flags["run_host"] = True
-            flags["run_hw_quant"] = True
-            flags["run_fuzz"] = True
-            continue
-
         # Host C11 pillars & embedded web UI; audio/ocr C ABI headers are parsed by hw_quant tests
-        # (e.g. src_audio/q4_audio_format.h, src_audio/q4_eager_duplex.h, src_ocr/q4_vlocr.h).
+        # (e.g. src_audio/q4_audio_format.h, src_audio/q4_eager_duplex.h, src_ocr/q4_ocr.h).
         if (
             f.startswith("src/")
             or f.startswith("src_img/")
@@ -215,12 +207,6 @@ def run_self_test() -> int:
             "pull_request",
             ["src/http_server.c", "src_audio/q4_asr_cohere2.c", "web/index.html"],
             {"run_host": True, "run_dsp": False, "run_hw_quant": False, "run_fuzz": True},
-        ),
-        (
-            "reflex_triggers_hwquant_too",
-            "pull_request",
-            ["src_reflex/q4_reflex.c"],
-            {"run_host": True, "run_dsp": False, "run_hw_quant": True, "run_fuzz": True},
         ),
         (
             "dsp_triggers_dsp_host_fuzz_not_hwquant",
@@ -291,7 +277,7 @@ def run_self_test() -> int:
         (
             "cross_lang_ocr_header_triggers_hwquant",
             "pull_request",
-            ["src_ocr/q4_vlocr.h"],
+            ["src_ocr/q4_ocr.h"],
             {"run_host": True, "run_dsp": False, "run_hw_quant": True, "run_fuzz": True},
         ),
         (

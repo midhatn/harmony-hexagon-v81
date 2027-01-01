@@ -1,6 +1,6 @@
 /*
- * tier2_gpu_internal.h - Internal vtable & shared helpers for Tier-2 GPU backends
- *                        (Vulkan 1.4 primary + OpenCL 3.0 fallback behind q4_tier2_gpu_t)
+ * tier2_gpu_internal.h - Internal vtable & shared helpers for Tier-2 GPU backend
+ *                        (Vulkan 1.4 primary behind q4_tier2_gpu_t; OpenCL LLM backend removed in v5.0)
  *
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2026 Harmony Contributors
@@ -107,12 +107,6 @@ struct q4_tier2_gpu {
     uint32_t                  inter_dim;
     bool                      verbose;
 };
-
-/* OpenCL backend factory (implemented in src/tier2_gpu_cl.c) */
-void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim,
-                                  const char *opencl_so_path,
-                                  bool verbose,
-                                  const q4_tier2_gpu_ops_t **out_ops);
 
 /* Vulkan 1.4 backend factory (implemented in src/tier2_gpu_vk.c) */
 void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim,

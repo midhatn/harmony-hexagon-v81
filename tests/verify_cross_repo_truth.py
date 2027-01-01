@@ -17,8 +17,8 @@ Checks:
       ImageModelCatalog.kt, AudioModelCatalog.kt) match live HF tree,
       manifest.json, and SHA256SUMS.
   (c) harmony_mcp release checksums.txt matches GitHub Release asset digests.
-  (d) Canonical Apache-2.0 LICENSE and AUDARAI_OPEN_LICENSE_1_0.txt byte-parity
-      across Engine, Android, and HF repositories.
+  (d) Canonical Apache-2.0 LICENSE byte-parity across Engine, Android, and HF
+      repositories (plus MIT LICENSE in harmony_mcp).
   (e) Zero broken local Markdown links/anchors (and optional --check-urls
       live HTTP 200 verification for core external URLs).
 
@@ -59,7 +59,6 @@ DEFAULT_ANDROID_TAG = "v3.0.1"
 DEFAULT_MCP_TAG = "v1.2.0"
 
 CANONICAL_APACHE2_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-CANONICAL_AUDARAI_SHA256 = "c7e7c38af48d7750bc2afba214d7b4e6d769fd7887ec4d9bffcfbfaf1766d16e"
 
 USER_AGENT = "Harmony-CrossRepo-Truth-Verifier/1.0 (+https://github.com/midhatn/harmony-hexagon-v81)"
 
@@ -677,7 +676,6 @@ def verify_mcp_release_checksums(
 
 def verify_license_parity(
     apache_files: Dict[str, Optional[bytes]],
-    audar_files: Dict[str, Optional[bytes]],
     mcp_license: Optional[bytes] = None,
 ) -> CheckResult:
     failures: List[str] = []
@@ -694,17 +692,6 @@ def verify_license_parity(
                 f"{label} LICENSE sha256={dig[:12]} (size={len(data)}) != canonical Apache-2.0 {CANONICAL_APACHE2_SHA256[:12]}"
             )
 
-    for label, data in audar_files.items():
-        if data is None:
-            failures.append(f"{label} AUDARAI_OPEN_LICENSE_1_0.txt missing or unreachable")
-            continue
-        dig = sha256_bytes(data)
-        details[f"{label}:AUDAR"] = {"size": len(data), "sha256": dig}
-        if dig != CANONICAL_AUDARAI_SHA256:
-            failures.append(
-                f"{label} AUDARAI_OPEN_LICENSE_1_0.txt sha256={dig[:12]} != canonical {CANONICAL_AUDARAI_SHA256[:12]}"
-            )
-
     if mcp_license is not None:
         txt = mcp_license.decode("utf-8", errors="replace")
         details["mcp:LICENSE"] = {"size": len(mcp_license), "sha256": sha256_bytes(mcp_license)}
@@ -714,7 +701,7 @@ def verify_license_parity(
     return CheckResult(
         name="license_byte_parity",
         passed=(len(failures) == 0),
-        summary=f"apache={len(apache_files)} audar={len(audar_files)} failures={len(failures)}",
+        summary=f"apache={len(apache_files)} failures={len(failures)}",
         failures=failures,
         details=details,
     )
@@ -875,19 +862,14 @@ def run_verification(args: argparse.Namespace) -> List[CheckResult]:
         else:
             results.append(verify_mcp_release_checksums(mcp_sums, mcp_assets))
 
-    # 5. Check (d): Canonical Apache-2.0 LICENSE & AUDARAI_OPEN_LICENSE_1_0.txt byte-parity
+    # 5. Check (d): Canonical Apache-2.0 LICENSE byte-parity (+ MIT in harmony_mcp)
     apache_files = {
         "engine": read_repo_file(engine_dir, ENGINE_REPO, args.engine_ref, "LICENSE"),
         "android": read_repo_file(android_dir, ANDROID_REPO, args.android_ref, "LICENSE"),
         "hf": read_hf_file("LICENSE"),
     }
-    audar_files = {
-        "engine": read_repo_file(engine_dir, ENGINE_REPO, args.engine_ref, "LICENSES/AUDARAI_OPEN_LICENSE_1_0.txt"),
-        "android": read_repo_file(android_dir, ANDROID_REPO, args.android_ref, "app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt"),
-        "hf": read_hf_file("AUDARAI_OPEN_LICENSE_1_0.txt"),
-    }
     mcp_lic = read_repo_file(mcp_dir, MCP_REPO, args.mcp_ref, "LICENSE")
-    results.append(verify_license_parity(apache_files, audar_files, mcp_license=mcp_lic))
+    results.append(verify_license_parity(apache_files, mcp_license=mcp_lic))
 
     # 6. Check (e): Local markdown links + optional live external URL audit
     local_broken: List[Dict[str, str]] = []
@@ -1122,11 +1104,10 @@ def run_self_test() -> int:
     )
     expect(not mcp_nodig.passed, "MCP missing GitHub API digest must fail closed")
 
-    # 5. License byte parity (catches corrupted Apache-2.0 text)
+    # 5. License byte parity (catches corrupted Apache-2.0 / MIT text)
     r_lic_bad = verify_license_parity(
         {"engine": b"corrupted apache text"},
-        {"engine": b"corrupted audar text"},
-        mcp_license=b"MIT License\n",
+        mcp_license=b"not mit\n",
     )
     expect(not r_lic_bad.passed and len(r_lic_bad.failures) == 2, "Corrupted licenses caught")
 

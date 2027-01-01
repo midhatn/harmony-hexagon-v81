@@ -5,21 +5,14 @@
  *   - #358 #1/#3/#4: src/engram_ufs.c (lock-gap UAF / 2-plane 64B OOB / worker scratch growth /
  *                    Q4E1 validation / O_NOFOLLOW|O_CLOEXEC / S_ISREG / odirect st_dev+st_ino /
  *                    n_rows overflow guard)
- *   - #358 #5/#6/#7: src/q4_mokv.c (reject ".." shard traversal, UINT32_MAX guard,
- *                    atomic .mokv before .meta upsert preserving existing .meta)
  *   - #358 #8:       src/q4_moe_lookahead.c (no needless speculative admit/eviction on in-flight promotion)
- *   - #358 #9:       src/q4_spec_turbo.c (CodePLD-N6 min_match_len > 5 does not drop to 2 or cool Stage 2B)
- *   - #358 #10 a-e:  src/q4_v8_endpoints.c (16 MiB salient/scan & 413, "{}" merge comma,
- *                    notes_db_path >= 1024 fail-closed, \u0000 NUL injection rejection)
+ *   - #358 #10 b,e: src/q4_v8_endpoints.c ("{}" merge comma, \u0000 NUL injection rejection)
  */
 #define _GNU_SOURCE
 
 #include "q4_runtime.h"
-#include "q4_mokv.h"
 #include "q4_moe_lookahead.h"
-#include "q4_spec_turbo.h"
 #include "q4_v8_endpoints.h"
-#include "q4_salient_kv.h"
 #include "q4_fastrpc_va_ledger.h"
 
 #include <errno.h>
@@ -316,131 +309,6 @@ static void test_engram_ufs_358(void) {
 }
 
 /* =========================================================================
- * 2. q4_mokv.c (#358 #5, #6, #7)
- * ========================================================================= */
-
-static void test_mokv_358(void) {
-    printf("[test] 2. q4_mokv.c (#358 #5 '..' traversal escape, #6 UINT32_MAX guard, #7 atomic .mokv->.meta)...\n");
-
-    char base[256];
-    snprintf(base, sizeof(base), "/tmp/q4_e4_mokv_%ld", (long)getpid());
-    char root_dir[320];
-    snprintf(root_dir, sizeof(root_dir), "%s/store", base);
-    (void)mkdir(base, 0755);
-    (void)mkdir(root_dir, 0755);
-
-    const uint32_t lids[1] = { 3u };
-    uint8_t mid[32];
-    char mid_hex[65];
-    CHECK(q4_mokv_compute_model_identify("qwen4", "v422", "h2_d256", lids, 1u,
-                                         Q4_MOKV_QT_INT4_G32, mid, mid_hex) == 0,
-          "compute model_identify");
-
-    q4_mokv_store_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.root_dir          = root_dir;
-    memcpy(cfg.model_identify, mid, 32u);
-    cfg.lru_max_bytes     = 1024ULL * 1024ULL;
-    cfg.supersede_jaccard = 0.0;
-
-    q4_mokv_store_t *st = q4_mokv_store_open(&cfg);
-    CHECK(st != NULL, "open MoKV store");
-    if (!st) return;
-
-    /* Create a minimal valid snapshot */
-    q4_mokv_snapshot_t snap;
-    memset(&snap, 0, sizeof(snap));
-    memcpy(snap.model_identify, mid, 32u);
-    snap.quant_format  = Q4_MOKV_QT_INT4_G32;
-    snap.n_layers      = 1u;
-    snap.seq_len       = 2u;
-    snap.n_key_tokens  = 2u;
-    snap.addr_dim      = 8u;
-    snap.key_matrix    = (float *)calloc(2u * 8u, sizeof(float));
-    for (size_t i = 0u; i < 16u; i++) snap.key_matrix[i] = 0.25f;
-    snap.layers        = (q4_mokv_layer_kv_t *)calloc(1u, sizeof(q4_mokv_layer_kv_t));
-    snap.layers[0].layer_id = 3u;
-    snap.layers[0].n_heads  = 2u;
-    snap.layers[0].seq_len  = 2u;
-    snap.layers[0].head_dim = 64u;
-    const size_t k_elems = 2u * 2u * 64u;
-    snap.layers[0].k        = (float *)calloc(k_elems, sizeof(float));
-    snap.layers[0].v        = (float *)calloc(k_elems, sizeof(float));
-    for (size_t i = 0u; i < k_elems; i++) {
-        snap.layers[0].k[i] = 0.1f * (float)(i % 7u);
-        snap.layers[0].v[i] = -0.1f * (float)(i % 5u);
-    }
-
-    q4_mokv_meta_t meta;
-    memset(&meta, 0, sizeof(meta));
-    snprintf(meta.namespace_name, sizeof(meta.namespace_name), "default");
-    snprintf(meta.source, sizeof(meta.source), "doc.txt");
-    const char *txt = "alpha beta gamma delta";
-    meta.text     = (char *)(uintptr_t)txt;
-    meta.text_len = strlen(txt);
-
-    const char *real_id = "a1b2c3d4e5f60718";
-    char out_id[65] = {0};
-    CHECK(q4_mokv_store_upsert(st, &snap, real_id, &meta, out_id, NULL, NULL) == 0 &&
-          strcmp(out_id, real_id) == 0,
-          "upsert real MoKV entry");
-
-    /* Plant decoy .mokv files reachable via '..' traversal (base/, root_dir/, ns_root/, wrong shard!) */
-    char decoy1[512], decoy2[512], decoy3[512], wrong_shard[512];
-    snprintf(decoy1,      sizeof(decoy1),      "%s/deadbeef00000001.mokv", base);
-    snprintf(decoy2,      sizeof(decoy2),      "%s/deadbeef00000002.mokv", root_dir);
-    snprintf(decoy3,      sizeof(decoy3),      "%s/%s/deadbeef00000003.mokv", root_dir, mid_hex);
-    snprintf(wrong_shard, sizeof(wrong_shard), "%s/%s/a1/b2/ffff000011112222.mokv", root_dir, mid_hex);
-    (void)write_all_file(decoy1, "x", 1u);
-    (void)write_all_file(decoy2, "x", 1u);
-    (void)write_all_file(decoy3, "x", 1u);
-    (void)write_all_file(wrong_shard, "x", 1u);
-
-    char (*ids)[65] = NULL;
-    uint32_t n_ids = 0u;
-    CHECK(q4_mokv_store_list_ids(st, NULL, &ids, &n_ids) == 0 &&
-          n_ids == 1u && strcmp(ids[0], real_id) == 0,
-          "#358 #5 q4_mokv_store_list_ids rejects '..' traversal and mismatched shard IDs");
-    free(ids);
-
-    /* #7: upsert with failing .mokv write (chmod 0555 shard dir) preserves pre-existing .meta intact */
-    char shard_dir[512];
-    snprintf(shard_dir, sizeof(shard_dir), "%s/%s/a1/b2", root_dir, mid_hex);
-    bool chmod_tested = false;
-    if (geteuid() != 0 && chmod(shard_dir, 0555) == 0) {
-        q4_mokv_meta_t meta2 = meta;
-        const char *txt2 = "overwritten text should fail";
-        meta2.text     = (char *)(uintptr_t)txt2;
-        meta2.text_len = strlen(txt2);
-        int urc = q4_mokv_store_upsert(st, &snap, real_id, &meta2, NULL, NULL, NULL);
-        (void)chmod(shard_dir, 0755);
-        q4_mokv_meta_t check_m;
-        int lrc = q4_mokv_store_load_meta(st, real_id, &check_m);
-        CHECK(urc != 0 && lrc == 1 && check_m.text != NULL && strcmp(check_m.text, txt) == 0,
-              "#358 #7 failed upsert preserves pre-existing .meta intact");
-        q4_mokv_meta_free(&check_m);
-        chmod_tested = true;
-    }
-    if (!chmod_tested) {
-        /* Root user fallback: verify overwrite succeeds atomically and keeps exact latest meta */
-        q4_mokv_meta_t meta2 = meta;
-        const char *txt2 = "updated text";
-        meta2.text     = (char *)(uintptr_t)txt2;
-        meta2.text_len = strlen(txt2);
-        CHECK(q4_mokv_store_upsert(st, &snap, real_id, &meta2, NULL, NULL, NULL) == 0,
-              "#358 #7 upsert .mokv->.meta succeeds");
-    }
-
-    (void)unlink(decoy1);
-    (void)unlink(decoy2);
-    (void)unlink(decoy3);
-    (void)unlink(wrong_shard);
-    (void)q4_mokv_store_forget(st, real_id);
-    q4_mokv_store_close(st);
-    q4_mokv_snapshot_free(&snap);
-}
-
-/* =========================================================================
  * 3. q4_moe_lookahead.c (#358 #8)
  * ========================================================================= */
 
@@ -526,75 +394,16 @@ static void test_moe_lookahead_358(void) {
 }
 
 /* =========================================================================
- * 4. q4_spec_turbo.c (#358 #9)
- * ========================================================================= */
-
-static void test_spec_turbo_358(void) {
-    printf("[test] 4. q4_spec_turbo.c (#358 #9 CodePLD-N6 min_match_len > 5 does not drop to 2)...\n");
-
-    q4_spec_turbo_cfg_t cfg;
-    q4_spec_turbo_cfg_default(&cfg);
-    cfg.enable_grammar    = false;
-    cfg.enable_codepld_n6 = true;
-    cfg.enable_pld        = true;
-    cfg.pld.min_match_len = 6u; /* > Q4_CODEPLD_N6_MAX_N (5) */
-    cfg.pld.max_match_len = 12u;
-
-    q4_spec_turbo_t *st = q4_spec_turbo_create(&cfg);
-    CHECK(st != NULL, "create spec_turbo with min_match_len=6");
-    if (!st) return;
-
-    /* Ingest a 4-gram pattern and a 6-gram pattern */
-    const int32_t doc[24] = {
-        101, 102, 103, 104, 199, 200, 201, 202,
-        301, 302, 303, 304, 305, 306, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410
-    };
-    CHECK(q4_spec_turbo_ingest_context(st, doc, 24u, Q4_SPEC_TURBO_SRC_PROMPT, 0u) == Q4_SPEC_TURBO_OK,
-          "ingest prompt tokens");
-
-    /* Querying only a 4-gram (shorter than min_match_len=6) MUST return 0 draft tokens */
-    const int32_t q4[4] = { 101, 102, 103, 104 };
-    q4_spec_turbo_draft_t d4;
-    CHECK(q4_spec_turbo_draft(st, 104, q4, 4u, 0.0f, 0.0f, &d4) == Q4_SPEC_TURBO_OK &&
-          d4.n_draft == 0u && !d4.codepld_n6_hit,
-          "#358 #9 CodePLD-N6 does not drop min_match_len=6 to 2 and emit unwanted 4-gram drafts");
-
-    /* Querying the 6-gram MUST match via Stage 2B PLD+ without CodePLD interference */
-    const int32_t q6[6] = { 301, 302, 303, 304, 305, 306 };
-    q4_spec_turbo_draft_t d6;
-    CHECK(q4_spec_turbo_draft(st, 306, q6, 6u, 0.0f, 0.0f, &d6) == Q4_SPEC_TURBO_OK &&
-          d6.stage == Q4_SPEC_TURBO_CASCADE_PLD && !d6.codepld_n6_hit &&
-          d6.pld_match_len == 6u && d6.n_draft >= 4u && d6.tokens[0] == 401,
-          "#358 #9 6-gram match cleanly served by Stage 2B PLD+ with match_len=6");
-
-    q4_spec_turbo_destroy(st);
-}
-
-/* =========================================================================
  * 5. q4_v8_endpoints.c (#358 #10 a-e)
  * ========================================================================= */
 
 static void test_v8_endpoints_358(void) {
-    printf("[test] 5. q4_v8_endpoints.c (#358 #10a 16MiB/413, #10b '{}', #10d path>=1024, #10e \\u0000)...\n");
-
-    /* #10d: notes_db_path >= 1024 fails closed in q4_v8_endpoints_create() */
-    {
-        char long_path[1100];
-        memset(long_path, 'a', 1024u);
-        long_path[0]    = '/';
-        long_path[1024] = '\0';
-        q4_v8_ep_cfg_t bad_cfg;
-        q4_v8_ep_cfg_default(&bad_cfg);
-        bad_cfg.notes_db_path = long_path;
-        CHECK(q4_v8_endpoints_create(&bad_cfg) == NULL,
-              "#358 #10d q4_v8_endpoints_create rejects notes_db_path >= 1024");
-    }
+    printf("[test] 5. q4_v8_endpoints.c (#358 #10b '{}', #10e \\u0000)...\n");
 
     q4_v8_ep_cfg_t cfg;
     q4_v8_ep_cfg_default(&cfg);
-    cfg.notes_in_memory = true;
     q4_v8_endpoints_t *ep = q4_v8_endpoints_create(&cfg);
-    CHECK(ep != NULL, "create in-memory v8 endpoints");
+    CHECK(ep != NULL, "create v8 endpoints");
     if (!ep) return;
 
     /* #10b: merge_status_json on "{}" and "{   }" omits leading comma */
@@ -610,58 +419,17 @@ static void test_v8_endpoints_358(void) {
               "#358 #10b merge_status_json('{   }') omits leading comma");
     }
 
-    /* #10e: \u0000 NUL injection in keys and values rejected with 400 across handlers */
+    /* #10e: \u0000 NUL injection in keys and values rejected with 400 */
     {
         const char *nul_key = "{\"text\\u0000junk\":\"hello\"}";
         const char *nul_val = "{\"text\":\"hello\\u0000world\"}";
-        const char *nul_note = "{\"subject\":\"ok\",\"body\":\"secret\\u0000tail\"}";
-        q4_v8_ep_resp_t r1, r2, r3, r4;
-        (void)q4_v8_ep_handle_salient_scan(ep, nul_key, strlen(nul_key), &r1);
-        (void)q4_v8_ep_handle_salient_scan(ep, nul_val, strlen(nul_val), &r2);
-        (void)q4_v8_ep_handle_notes_post(ep, nul_note, strlen(nul_note), &r3);
-        (void)q4_v8_ep_handle_quran_tajweed(ep, nul_val, strlen(nul_val), &r4);
-        CHECK(r1.http_status == 400 && r2.http_status == 400 &&
-              r3.http_status == 400 && r4.http_status == 400,
+        q4_v8_ep_resp_t r1, r2;
+        (void)q4_v8_ep_handle_quran_tajweed(ep, nul_key, strlen(nul_key), &r1);
+        (void)q4_v8_ep_handle_quran_tajweed(ep, nul_val, strlen(nul_val), &r2);
+        CHECK(r1.http_status == 400 && r2.http_status == 400,
               "#358 #10e \\u0000 NUL injection rejected with HTTP 400 in keys & values");
         q4_v8_ep_resp_free(&r1);
         q4_v8_ep_resp_free(&r2);
-        q4_v8_ep_resp_free(&r3);
-        q4_v8_ep_resp_free(&r4);
-    }
-
-    /* #10a: salient/scan accepts 9 MiB (>8 MiB old cap) with 200 OK and rejects 16 MiB+1KB with 413 */
-    {
-        const size_t len_9m = 9u * 1024u * 1024u;
-        char *req_9m = (char *)malloc(len_9m + 32u);
-        CHECK(req_9m != NULL, "alloc 9 MiB request");
-        if (req_9m) {
-            memcpy(req_9m, "{\"text\":\"", 9u);
-            memset(req_9m + 9u, 'a', len_9m);
-            memcpy(req_9m + 9u + len_9m, "\"}", 3u);
-            q4_v8_ep_resp_t resp;
-            (void)q4_v8_ep_handle_salient_scan(ep, req_9m, len_9m + 11u, &resp);
-            CHECK(resp.http_status == 200 && resp.body != NULL &&
-                  strstr(resp.body, "\"status\":\"ok\"") != NULL,
-                  "#358 #10a salient/scan accepts 9 MiB (>8 MiB) text with 200 OK");
-            q4_v8_ep_resp_free(&resp);
-            free(req_9m);
-        }
-
-        const size_t len_17m = (size_t)Q4_SKV_MAX_DOC_BYTES + 1024u;
-        char *req_17m = (char *)malloc(len_17m + 32u);
-        CHECK(req_17m != NULL, "alloc >16 MiB request");
-        if (req_17m) {
-            memcpy(req_17m, "{\"text\":\"", 9u);
-            memset(req_17m + 9u, 'b', len_17m);
-            memcpy(req_17m + 9u + len_17m, "\"}", 3u);
-            q4_v8_ep_resp_t resp;
-            (void)q4_v8_ep_handle_salient_scan(ep, req_17m, len_17m + 11u, &resp);
-            CHECK(resp.http_status == 413 && resp.body != NULL &&
-                  strstr(resp.body, "\"text_too_large\"") != NULL,
-                  "#358 #10a salient/scan rejects >16 MiB text with HTTP 413 text_too_large");
-            q4_v8_ep_resp_free(&resp);
-            free(req_17m);
-        }
     }
 
     q4_v8_endpoints_destroy(ep);
@@ -670,9 +438,7 @@ static void test_v8_endpoints_358(void) {
 int main(void) {
     printf("=== v4.2.2 Batch E-4 Core Native Regression Suite ===\n");
     test_engram_ufs_358();
-    test_mokv_358();
     test_moe_lookahead_358();
-    test_spec_turbo_358();
     test_v8_endpoints_358();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -236,7 +236,6 @@ _Static_assert(sizeof(qvk_qsa_push_t) == 96, "qvk_qsa_push_t must be 96 bytes");
 const char *q4_tier2_gpu_parse_backend(const char *env_val) {
     if (!env_val || !env_val[0]) return "auto";
     if (strcmp(env_val, "vulkan") == 0 || strcmp(env_val, "vk") == 0) return "vulkan";
-    if (strcmp(env_val, "opencl") == 0 || strcmp(env_val, "cl") == 0) return "opencl";
     if (strcmp(env_val, "off") == 0 || strcmp(env_val, "none") == 0 || strcmp(env_val, "0") == 0) {
         return "off";
     }
@@ -9482,4 +9481,341 @@ int q4_tier2_gpu_vk_bench_qsa_tile(bool verbose,
     free(k_f16); free(v_f16);
     free(k_i8);  free(v_i4); free(s_f16);
     return all_pass ? 0 : 1;
+}
+
+/* ============================================================================
+ * Vulkan 1.4 Public Tier-2 GPU Vtable Facade & Pure-C Helpers
+ * (OpenCL 3.0 LLM backend removed in v5.0; Vulkan 1.4 is the sole GPU backend)
+ * ============================================================================ */
+
+#define Q4_GPU_DIM              Q4_HIDDEN_SIZE
+#define Q4_GPU_MAX_INTER        1024u
+#define Q4_GPU_FITQ_STRIP_MAX_T 4u
+
+static inline bool qvk_facade_qtype_is_fitq(uint16_t qt) {
+    return qt >= Q4_QT_HVX_FITQ_T2 && qt <= Q4_QT_HVX_FITQ_T4;
+}
+
+static inline bool qvk_facade_qtype_is_fitq2(uint16_t qt) {
+    switch (qt) {
+        case Q4_QT_HVX_FITQ2_FQ1P5:
+        case Q4_QT_HVX_FITQ2_FQ2:
+        case Q4_QT_HVX_FITQ2_FQ2P5:
+        case Q4_QT_HVX_FITQ2_FQ3:
+        case Q4_QT_HVX_FITQ2_FQ4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool qvk_facade_tile32_qt_ok(uint16_t qt, uint8_t layout, uint32_t K) {
+    if (layout == Q4_LAYOUT_HVX_FITQ32 && qvk_facade_qtype_is_fitq(qt)) {
+        return (K % 16u) == 0u;
+    }
+    if (layout == Q4_LAYOUT_HVX_TRELLIS32 && q4_qtype_is_fnt_i8(qt)) {
+        return (K % 512u) == 0u;
+    }
+    if (layout != Q4_LAYOUT_HVX_TILE32 && layout != Q4_LAYOUT_HVX_TRELLIS32) return false;
+    switch (qt) {
+        case Q4_QT_HVX_Q8_G64:
+        case Q4_QT_HVX_W4_G64: return (K % 256u) == 0u;
+        case Q4_QT_HVX_W6_G64:
+        case Q4_QT_HVX_W3_G64:
+        case Q4_QT_HVX_W2_G64: return (K % 512u) == 0u;
+        default:               return false;
+    }
+}
+
+bool q4_tier2_gpu_supports_desc(const q4_expert_desc_t *ed, uint32_t inter_dim) {
+    if (!ed) return false;
+    if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ32) {
+        if (inter_dim != 512u) return false;
+        return qvk_facade_qtype_is_fitq(ed->gate_qtype) &&
+               qvk_facade_qtype_is_fitq(ed->up_qtype) &&
+               qvk_facade_qtype_is_fitq(ed->down_qtype);
+    }
+    if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+        if (inter_dim != 512u) return false;
+        return qvk_facade_qtype_is_fitq2(ed->gate_qtype) &&
+               qvk_facade_qtype_is_fitq2(ed->up_qtype) &&
+               qvk_facade_qtype_is_fitq2(ed->down_qtype);
+    }
+    if (inter_dim == 0u || inter_dim > Q4_GPU_MAX_INTER || (inter_dim % 64u) != 0u) return false;
+    return qvk_facade_tile32_qt_ok(ed->gate_qtype, ed->layout_mode, Q4_GPU_DIM) &&
+           qvk_facade_tile32_qt_ok(ed->up_qtype,   ed->layout_mode, Q4_GPU_DIM) &&
+           qvk_facade_tile32_qt_ok(ed->down_qtype, ed->layout_mode, inter_dim);
+}
+
+uint32_t q4_tier2_gpu_pick_count(uint32_t n_eligible, uint32_t batch_k, uint32_t share_pct) {
+    if (n_eligible == 0u || share_pct == 0u) return 0u;
+    if (share_pct >= 100u) return n_eligible;
+    if (batch_k <= 1u && n_eligible < 2u) return 0u;
+    uint32_t g = (n_eligible * share_pct + 50u) / 100u;
+    if (n_eligible >= 2u) {
+        if (g == 0u) g = 1u;
+        if (g >= n_eligible) g = n_eligible - 1u;
+    }
+    return g;
+}
+
+uint32_t q4_tier2_gpu_parse_max_strip(const char *env_val) {
+    if (!env_val || !env_val[0]) return Q4_GPU_FITQ_STRIP_MAX_T;
+    if (strcmp(env_val, "1") == 0) return 1u;
+    if (strcmp(env_val, "2") == 0) return 2u;
+    if (strcmp(env_val, "3") == 0) return 3u;
+    if (strcmp(env_val, "4") == 0) return 4u;
+    return Q4_GPU_FITQ_STRIP_MAX_T;
+}
+
+void q4_tier2_gpu_hash128(const uint8_t *p, size_t n, uint64_t *out_lo, uint64_t *out_hi) {
+    uint64_t h1 = 0xCBF29CE484222325ULL ^ ((uint64_t)n * 0x9E3779B97F4A7C15ULL);
+    uint64_t h2 = 0x84222325CBF29CE4ULL ^ ((uint64_t)n * 0xBF58476D1CE4E5B9ULL);
+    if (p && n > 0u) {
+        size_t i = 0u;
+        for (; i + 8u <= n; i += 8u) {
+            uint64_t v = 0ULL;
+            memcpy(&v, p + i, 8u);
+            h1 ^= v;
+            h1 *= 0x100000001B3ULL;
+            h1 ^= (h1 >> 33);
+            h2 += v ^ (h1 >> 17);
+            h2 = (h2 << 27) | (h2 >> 37);
+            h2 *= 0x94D049BB133111EBULL;
+        }
+        for (; i < n; i++) {
+            uint64_t v = (uint64_t)p[i];
+            h1 ^= v;
+            h1 *= 0x100000001B3ULL;
+            h2 ^= (v + 0x9E3779B97F4A7C15ULL);
+            h2 *= 0x94D049BB133111EBULL;
+        }
+    }
+    h1 ^= (h1 >> 33);
+    h1 *= 0xFF51AFD7ED558CCDULL;
+    h1 ^= (h1 >> 33);
+    h2 ^= (h2 >> 33);
+    h2 *= 0xC4CEB9FE1A85EC53ULL;
+    h2 ^= (h2 >> 33);
+    if (out_lo) *out_lo = h1;
+    if (out_hi) *out_hi = h2;
+}
+
+uint32_t q4_parse_prefill_gpu_share_env(const char *env_val, uint32_t default_pct) {
+    uint32_t def = (default_pct > 80u) ? 80u : default_pct;
+    if (!env_val || !env_val[0]) return def;
+    char *endp = NULL;
+    long v = strtol(env_val, &endp, 10);
+    if (!endp || endp == env_val || *endp != '\0' || v < 0L) return def;
+    if (v > 80L) return 80u;
+    return (uint32_t)v;
+}
+
+q4_tier2_gpu_t *q4_tier2_gpu_create(uint32_t inter_dim, bool verbose) {
+    if (inter_dim == 0u) inter_dim = Q4_EXPERT_INTER;
+    if (inter_dim > Q4_GPU_MAX_INTER || (inter_dim % 64u) != 0u) return NULL;
+    const char *mode = q4_tier2_gpu_parse_backend(getenv("HARMONY_GPU_BACKEND"));
+    if (strcmp(mode, "off") == 0) {
+        if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: disabled by HARMONY_GPU_BACKEND=off\n");
+        return NULL;
+    }
+    const q4_tier2_gpu_ops_t *ops = NULL;
+    void *impl = q4_tier2_gpu_vk_create_impl(inter_dim, verbose, &ops);
+    if (!impl || !ops) return NULL;
+    q4_tier2_gpu_t *g = (q4_tier2_gpu_t *)calloc(1u, sizeof(*g));
+    if (!g) {
+        if (ops->destroy) ops->destroy(impl);
+        return NULL;
+    }
+    g->ops       = ops;
+    g->impl      = impl;
+    g->inter_dim = inter_dim;
+    g->verbose   = verbose;
+    return g;
+}
+
+void q4_tier2_gpu_destroy(q4_tier2_gpu_t *gpu) {
+    if (!gpu) return;
+    if (gpu->ops && gpu->ops->destroy && gpu->impl) {
+        gpu->ops->destroy(gpu->impl);
+    }
+    free(gpu);
+}
+
+uint32_t q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
+                                      const q4_rpc_chunk_desc_t *chunks,
+                                      uint32_t num_chunks,
+                                      bool verbose) {
+    if (!gpu || !gpu->ops || !gpu->ops->register_chunks || !gpu->impl) return 0u;
+    return gpu->ops->register_chunks(gpu->impl, chunks, num_chunks, verbose);
+}
+
+bool q4_tier2_gpu_is_iocoherent(const q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->is_iocoherent || !gpu->impl) return false;
+    return gpu->ops->is_iocoherent(gpu->impl);
+}
+
+void q4_tier2_gpu_set_idle(q4_tier2_gpu_t *gpu) {
+    if (gpu && gpu->ops && gpu->ops->set_idle && gpu->impl) {
+        gpu->ops->set_idle(gpu->impl);
+    }
+}
+
+void q4_tier2_gpu_set_active(q4_tier2_gpu_t *gpu) {
+    if (gpu && gpu->ops && gpu->ops->set_active && gpu->impl) {
+        gpu->ops->set_active(gpu->impl);
+    }
+}
+
+int q4_tier2_gpu_set_thermal_status(q4_tier2_gpu_t *gpu, int android_thermal_status) {
+    if (!gpu || !gpu->ops || !gpu->impl || !gpu->ops->set_thermal_status) return 0;
+    return gpu->ops->set_thermal_status(gpu->impl, android_thermal_status);
+}
+
+bool q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
+                                  const q4_expert_desc_t *ed,
+                                  const uint8_t *weights_ptr,
+                                  uint32_t inter_dim) {
+    if (!gpu || !gpu->ops || !gpu->ops->supports_expert || !gpu->impl) return false;
+    return gpu->ops->supports_expert(gpu->impl, ed, weights_ptr, inter_dim);
+}
+
+int q4_tier2_gpu_submit_async(q4_tier2_gpu_t *gpu,
+                              const float *x_in,
+                              const float *weights_in,
+                              uint32_t batch_k,
+                              const q4_tier2_job_t *jobs,
+                              uint32_t n_jobs) {
+    if (!gpu || !gpu->ops || !gpu->ops->submit_async || !gpu->impl) return -1;
+    return gpu->ops->submit_async(gpu->impl, x_in, weights_in, batch_k, jobs, n_jobs);
+}
+
+int q4_tier2_gpu_wait_and_accum(q4_tier2_gpu_t *gpu, float *y_out, uint32_t batch_k) {
+    if (!gpu || !gpu->ops || !gpu->ops->wait_and_accum || !gpu->impl) return -1;
+    return gpu->ops->wait_and_accum(gpu->impl, y_out, batch_k);
+}
+
+void q4_tier2_gpu_get_stats(const q4_tier2_gpu_t *gpu, q4_tier2_gpu_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!gpu || !gpu->ops || !gpu->ops->get_stats || !gpu->impl) return;
+    gpu->ops->get_stats(gpu->impl, out);
+}
+
+bool q4_tier2_gpu_supports_coop_pass_b(const q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->supports_coop_pass_b || !gpu->impl) return false;
+    return gpu->ops->supports_coop_pass_b(gpu->impl);
+}
+
+bool q4_tier2_gpu_supports_coop_pass_b_fitq2(const q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->supports_coop_pass_b_fitq2 || !gpu->impl) return false;
+    return gpu->ops->supports_coop_pass_b_fitq2(gpu->impl);
+}
+
+int q4_tier2_gpu_bind_pass_b_buffers(q4_tier2_gpu_t *gpu,
+                                     int32_t arena_dmabuf_fd,
+                                     size_t  arena_size_bytes,
+                                     size_t  x_moe_byte_off,
+                                     int32_t ygpu_dmabuf_fd,
+                                     size_t  ygpu_byte_off,
+                                     size_t  ygpu_size_bytes,
+                                     bool    verbose) {
+    if (!gpu || !gpu->ops || !gpu->ops->bind_pass_b_buffers || !gpu->impl) return -1;
+    return gpu->ops->bind_pass_b_buffers(gpu->impl, arena_dmabuf_fd, arena_size_bytes,
+                                         x_moe_byte_off, ygpu_dmabuf_fd, ygpu_byte_off,
+                                         ygpu_size_bytes, verbose);
+}
+
+int q4_tier2_gpu_submit_pass_b_async(q4_tier2_gpu_t *gpu,
+                                     uint32_t s_tok,
+                                     const q4_pass_b_gpu_expert_t *experts,
+                                     uint32_t n_experts,
+                                     const uint16_t *csr_tok,
+                                     const float *csr_w) {
+    if (!gpu || !gpu->ops || !gpu->ops->submit_pass_b_async || !gpu->impl) return -1;
+    return gpu->ops->submit_pass_b_async(gpu->impl, s_tok, experts, n_experts, csr_tok, csr_w);
+}
+
+int q4_tier2_gpu_submit_pass_b_async_ex(q4_tier2_gpu_t *gpu,
+                                        uint32_t s_tok,
+                                        uint32_t x_moe_tok_off,
+                                        size_t   ygpu_byte_off,
+                                        const q4_pass_b_gpu_expert_t *experts,
+                                        uint32_t n_experts,
+                                        const uint16_t *csr_tok,
+                                        const float *csr_w) {
+    if (!gpu || !gpu->ops || !gpu->impl) return -1;
+    if (gpu->ops->submit_pass_b_async_ex) {
+        return gpu->ops->submit_pass_b_async_ex(gpu->impl, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                                experts, n_experts, csr_tok, csr_w);
+    }
+    if (x_moe_tok_off == 0u && ygpu_byte_off == 0u && gpu->ops->submit_pass_b_async) {
+        return gpu->ops->submit_pass_b_async(gpu->impl, s_tok, experts, n_experts, csr_tok, csr_w);
+    }
+    return -1;
+}
+
+int q4_tier2_gpu_wait_pass_b(q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->wait_pass_b || !gpu->impl) return -1;
+    return gpu->ops->wait_pass_b(gpu->impl);
+}
+
+int q4_tier2_gpu_audit_pass_b_ex(q4_tier2_gpu_t *gpu,
+                                 uint32_t layer_id,
+                                 uint32_t s_tok,
+                                 uint32_t x_moe_tok_off,
+                                 size_t   ygpu_byte_off,
+                                 const float *x_moe_host,
+                                 const float *ygpu_host,
+                                 int32_t  ygpu_dmabuf_fd,
+                                 void   (*sync_dmabuf_read)(int32_t fd),
+                                 const q4_pass_b_gpu_expert_t *experts,
+                                 uint32_t n_experts,
+                                 const uint16_t *csr_tok,
+                                 const float *csr_w) {
+    if (!gpu || !gpu->ops || !gpu->ops->audit_pass_b_ex || !gpu->impl) return 0;
+    return gpu->ops->audit_pass_b_ex(gpu->impl, layer_id, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                     x_moe_host, ygpu_host, ygpu_dmabuf_fd, sync_dmabuf_read,
+                                     experts, n_experts, csr_tok, csr_w);
+}
+
+void q4_tier2_gpu_get_pass_b_prof(const q4_tier2_gpu_t *gpu, q4_pass_b_gpu_prof_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!gpu || !gpu->ops || !gpu->ops->get_pass_b_prof || !gpu->impl) return;
+    gpu->ops->get_pass_b_prof(gpu->impl, out);
+}
+
+void q4_tier2_gpu_reset_pass_b_prof(q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->reset_pass_b_prof || !gpu->impl) return;
+    gpu->ops->reset_pass_b_prof(gpu->impl);
+}
+
+bool q4_tier2_gpu_supports_qsa_tile(const q4_tier2_gpu_t *gpu, bool *out_tile_heap_active) {
+    if (out_tile_heap_active) *out_tile_heap_active = false;
+    if (!gpu || !gpu->ops || !gpu->ops->supports_qsa_tile || !gpu->impl) return false;
+    return gpu->ops->supports_qsa_tile(gpu->impl, out_tile_heap_active);
+}
+
+int q4_tier2_gpu_run_qsa_attn(q4_tier2_gpu_t *gpu,
+                              const float *q_f32,
+                              const void *k_raw,
+                              const void *v_raw,
+                              const uint16_t *scales_f16,
+                              const float *v_center,
+                              uint32_t m_tokens,
+                              uint32_t n_kv,
+                              uint32_t pos_start,
+                              uint32_t kv_fmt,
+                              bool causal,
+                              float attn_scale,
+                              float *o_f32,
+                              double *out_gpu_ms,
+                              bool *out_tile_heap_active) {
+    if (out_gpu_ms) *out_gpu_ms = 0.0;
+    if (out_tile_heap_active) *out_tile_heap_active = false;
+    if (!gpu || !gpu->ops || !gpu->ops->run_qsa_attn || !gpu->impl) return -1;
+    return gpu->ops->run_qsa_attn(gpu->impl, q_f32, k_raw, v_raw, scales_f16, v_center,
+                                  m_tokens, n_kv, pos_start, kv_fmt, causal, attn_scale,
+                                  o_f32, out_gpu_ms, out_tile_heap_active);
 }

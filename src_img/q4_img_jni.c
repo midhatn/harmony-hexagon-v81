@@ -250,7 +250,7 @@ static jint jni_image_generate_impl(JNIEnv  *env,
                                     jboolean outputRgba,
                                     jstring  jOutPngPath,
                                     jobject  jCallback) {
-    if (layerCount < 0 || (uint32_t)layerCount > Q4_IMG_MING_MAX_LAYERS) {
+    if (layerCount < 0 || (uint32_t)layerCount > Q4_IMG_MAX_LAYERS) {
         return (jint)Q4_IMG_ERR_ARG;
     }
 

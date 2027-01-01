@@ -21,7 +21,6 @@
 #include "q4_agent_pool.h"
 #include "q4_8gb_stream.h"
 #include "q4_8gb_ace_skip.h"
-#include "q4_spec_wave_host.h"
 #include "vision_enc.h"
 
 #ifdef __cplusplus
@@ -414,119 +413,8 @@ typedef enum q4_spec_mode {
     Q4_SPEC_AUTO    = 3,
     Q4_SPEC_NGRAM   = 4,  /* #204: lossless greedy prompt/output suffix n-gram self-speculation */
     Q4_SPEC_SAM     = 5,  /* #1469: native online O(n) LCT Suffix Automaton zero-draft speculation */
-    Q4_SPEC_DMTP    = 6,  /* #1701 D4b (sglang#55468): MTP T1 lookahead + dual-anchor DFlash2 */
-    Q4_SPEC_DFLY2   = 7   /* #1744 EG-B5: Q4DY DFly2 zero-KV QSA drafter (Shisuiki HC3-4L / Aktor 5L) */
+    Q4_SPEC_DMTP    = 6   /* #1701 D4b (sglang#55468): MTP T1 lookahead + dual-anchor DFlash2 */
 } q4_spec_mode_t;
-
-/* #1744 EG-B5: Q4DY DFly2 host binary ABI mirror (1:1 with dsp/q4_dfly2.h, zero header collision) */
-#ifndef Q4_MAGIC_DFLY2
-#define Q4_MAGIC_DFLY2                   0x59443451u /* "Q4DY" little-endian */
-#endif
-#ifndef Q4DY_FORMAT_VERSION
-#define Q4DY_FORMAT_VERSION              0x00010000u /* v1.0 */
-#endif
-#ifndef Q4DY_HEADER_BYTES
-#define Q4DY_HEADER_BYTES                4096u
-#endif
-#ifndef Q4_DFLY2_VARIANT_AKTOR_5L
-#define Q4_DFLY2_VARIANT_AKTOR_5L        1u /* aktor-lab/DFly2-QSA-Qwen4-35B-A3B (73 tensors) */
-#endif
-#ifndef Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L
-#define Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L 2u /* shisuiki/Qwen4-35B-A3B-DFly2 v2   (99 tensors) */
-#endif
-#ifndef Q4DY_FLAG_HAS_CRC32
-#define Q4DY_FLAG_NORMS_PREFOLDED        (1u << 0)
-#define Q4DY_FLAG_HAS_CRC32              (1u << 1)
-#define Q4DY_FLAG_HAS_PAYLOAD_SHA256     (1u << 2)
-#define Q4DY_FLAG_USE_OUTPUT_GATE        (1u << 3)
-#define Q4DY_FLAG_HC3_NATIVE             (1u << 4)
-#define Q4DY_FLAG_STAGE_C_HOISTED        (1u << 5)
-#define Q4DY_FLAG_HAS_CONFIDENCE_HEAD    (1u << 6)
-#endif
-#ifndef Q4_DFLY2_MAX_LAYERS
-#define Q4_DFLY2_MAX_LAYERS              5u
-#endif
-#ifndef Q4_DFLY2_BLOCK_SIZE
-#define Q4_DFLY2_BLOCK_SIZE              8u
-#endif
-#ifndef Q4_DFLY2_MAX_DRAFT
-#define Q4_DFLY2_MAX_DRAFT               7u
-#endif
-#define Q4_DFLY2_AUTO_CROSSOVER_POS      32768u /* --spec auto: <32K DFlash2+Astra-Tree, >=32K DFly2 */
-
-typedef struct q4_dfly2_host_hdr_s {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t header_bytes;
-    uint32_t flags;
-    uint64_t total_file_bytes;
-    uint32_t header_crc32;
-    uint32_t default_layout_mode;
-
-    uint32_t variant_id;
-    uint32_t n_layers;
-    uint32_t hidden_size;
-    uint32_t intermediate_size;
-    uint32_t correction_inter_size;
-    uint32_t n_heads_q;
-    uint32_t n_heads_kv;
-    uint32_t head_dim;
-    uint32_t rotary_dim;
-    uint32_t hc_count;
-    uint32_t hc_lowrank;
-    uint32_t stage_a_rank;
-    uint32_t block_size;
-    uint32_t n_draft_tokens;
-    uint32_t vocab_size;
-    uint32_t mask_token_id;
-    uint32_t n_qsa_kv_layers;
-    uint32_t correction_kv_layer;
-    uint32_t qsa_kv_layer_ids[8];
-    uint32_t mrope_sections[4];
-    double   rope_theta;
-    float    rms_norm_eps;
-    float    attn_scale;
-    uint32_t has_confidence_head;
-    uint32_t norms_prefolded_plus_one;
-    uint32_t fwht_block_size;
-    uint32_t fwht_seed;
-    uint32_t rsv_geom[2];
-
-    uint64_t tensor_dir_off;
-    uint64_t tensor_count;
-    uint64_t quant_slab_off;
-    uint64_t quant_slab_bytes;
-    uint64_t ctrl_slab_off;
-    uint64_t ctrl_slab_bytes;
-    uint64_t stage_c_slab_off;
-    uint64_t stage_c_slab_bytes;
-    uint64_t meta_json_off;
-    uint64_t meta_json_bytes;
-    uint32_t payload_crc32;
-    uint32_t rsv_dir;
-
-    char     model_name[128];
-    char     quant_profile[64];
-    uint8_t  source_sha256[32];
-    uint8_t  payload_sha256[32];
-
-    uint32_t sa_nan;
-    uint32_t sa_inf;
-    uint32_t sa_overflow;
-    uint32_t sa_subnormal;
-    uint32_t sa_zero;
-    uint32_t sa_flags;
-    float    sa_min_abs_nonzero;
-    float    sa_max_abs_scale;
-
-    uint8_t  reserved[3528];
-} q4_dfly2_host_hdr_t;
-_Static_assert(sizeof(q4_dfly2_host_hdr_t) == Q4DY_HEADER_BYTES, "q4_dfly2_host_hdr_t must be 4096 bytes");
-_Static_assert(offsetof(q4_dfly2_host_hdr_t, variant_id) == 32u, "variant_id offset");
-_Static_assert(offsetof(q4_dfly2_host_hdr_t, rope_theta) == 152u, "rope_theta offset");
-_Static_assert(offsetof(q4_dfly2_host_hdr_t, tensor_dir_off) == 192u, "tensor_dir_off offset");
-_Static_assert(offsetof(q4_dfly2_host_hdr_t, sa_nan) == 536u, "sa_nan offset");
-_Static_assert(offsetof(q4_dfly2_host_hdr_t, reserved) == 568u, "reserved offset");
 
 /* #407: Zero-training DSpark (arXiv:2607.05147 §3.2 + App. A) MoE-aware causal verify scheduler */
 typedef enum q4_spec_schedule {
@@ -1851,7 +1739,7 @@ void q4_tier2_plan_thermal_policy(const uint64_t *max_freq_khz,
                                   int android_thermal_status,
                                   q4_tier2_thermal_policy_t *out);
 
-/* Dynamic Adreno 840v2 OpenCL Tier-2 Engine (src/tier2_gpu_cl.c, #196) */
+/* Dynamic Adreno Vulkan Tier-2 Engine (src/tier2_gpu_vk.c) */
 typedef struct q4_tier2_gpu q4_tier2_gpu_t;
 
 /* Wave-10F: Opt-in OpenCL event profiler stages (HARMONY_GPU_PROF=1) */
@@ -2004,7 +1892,6 @@ typedef struct q4_pass_b_gpu_expert {
 } q4_pass_b_gpu_expert_t;
 
 q4_tier2_gpu_t *q4_tier2_gpu_create(uint32_t inter_dim, bool verbose);
-q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_so_path, bool verbose);
 void            q4_tier2_gpu_destroy(q4_tier2_gpu_t *gpu);
 uint32_t        q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
                                              const q4_rpc_chunk_desc_t *chunks,
@@ -2013,11 +1900,6 @@ uint32_t        q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
 bool            q4_tier2_gpu_is_iocoherent(const q4_tier2_gpu_t *gpu);
 void            q4_tier2_gpu_set_idle(q4_tier2_gpu_t *gpu);
 void            q4_tier2_gpu_set_active(q4_tier2_gpu_t *gpu);
-/* v4.2 [N3]: Adreno cl_qcom_perf_hint thermal step-down (HIGH -> NORMAL -> LOW, 0 DT_NEEDED) */
-#define Q4_QCL_PERF_HINT_HIGH_QCOM    0x40C3u
-#define Q4_QCL_PERF_HINT_NORMAL_QCOM  0x40C4u
-#define Q4_QCL_PERF_HINT_LOW_QCOM     0x40C5u
-uint32_t        q4_tier2_gpu_thermal_to_qcom_perf_hint(int android_thermal_status);
 int             q4_tier2_gpu_set_thermal_status(q4_tier2_gpu_t *gpu, int android_thermal_status);
 const char     *q4_tier2_gpu_parse_backend(const char *env_val);
 uint32_t        q4_parse_prefill_gpu_share_env(const char *env_val, uint32_t default_pct);
@@ -2304,7 +2186,6 @@ int             q4_tier2_gpu_audit_pass_b_ex(q4_tier2_gpu_t *gpu,
                                              const float *csr_w);
 void            q4_tier2_gpu_get_pass_b_prof(const q4_tier2_gpu_t *gpu, q4_pass_b_gpu_prof_t *out);
 void            q4_tier2_gpu_reset_pass_b_prof(q4_tier2_gpu_t *gpu);
-const char     *q4_tier2_gpu_parse_slab_policy(const char *env_val);
 uint32_t        q4_tier2_gpu_parse_max_strip(const char *env_val);
 void            q4_tier2_gpu_hash128(const uint8_t *data, size_t n, uint64_t *out_lo, uint64_t *out_hi);
 bool            q4_tier2_gpu_supports_desc(const q4_expert_desc_t *ed, uint32_t inter_dim);
@@ -2313,17 +2194,6 @@ bool            q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
                                              const uint8_t *weights_ptr,
                                              uint32_t inter_dim);
 uint32_t        q4_tier2_gpu_pick_count(uint32_t n_eligible, uint32_t batch_k, uint32_t share_pct);
-uint64_t        q4_tier2_gpu_select_fast_cores_mask(const uint32_t *caps, uint32_t n_cpus);
-const char     *q4_tier2_gpu_kernel_source(void);
-const char     *q4_tier2_gpu_fitq_kernel_source(void);
-/* Wave-10 V5 host-C reference matching the OpenCL FITQ_TILE32 (t2/t2p5/t3/t4) pipeline
- * bit-for-bit across K=1..64 via cw[] (used for host unit parity tests vs fitq_ref.h!) */
-int             q4_tier2_gpu_fitq_eval_host_ref(const float *x_in,
-                                                const float *weights_in,
-                                                uint32_t batch_k,
-                                                const q4_tier2_job_t *jobs,
-                                                uint32_t n_jobs,
-                                                float *y_out);
 int             q4_tier2_gpu_submit_async(q4_tier2_gpu_t *gpu,
                                           const float *x_in,
                                           const float *weights_in,
@@ -2518,7 +2388,6 @@ typedef struct q4_kv_stats {
 } q4_kv_stats_t;
 
 /* Wave-9 Pillar 1: host context for Q4_MB_FLAG_KV_EVICT / Q4_MB_FLAG_KV_FETCH mailbox service */
-struct q4_stridekv;
 typedef struct q4_kv_paging_host_ctx {
     q4_kv_cache_t *kv;
     uint8_t       *kv_slab_host;
@@ -2540,7 +2409,6 @@ typedef struct q4_kv_paging_host_ctx {
     size_t         desc_off;
     size_t         slab_bytes;
     void         (*sync_cb)(int32_t fd, bool is_write);
-    struct q4_stridekv *stridekv; /* Optional StrideKV cold working-set cache & evict hook (NULL=off) */
 } q4_kv_paging_host_ctx_t;
 
 void           q4_rope_sincos_f64(uint32_t pos, uint32_t pair_idx, uint32_t rotary_dim,
@@ -3348,10 +3216,6 @@ typedef struct q4_engine_config {
     /* #1718 EG-B11 (llama.cpp#34784): Opt-in Vulkan VK_QCOM_tile_memory_heap QSA FlashAttention (--vk-qsa-tile / Q4_VK_QSA_TILE=1) */
     bool                   vk_qsa_tile;
     bool                   vk_qsa_tile_explicit;
-    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter (--dfly2 / Q4_DFLY2_PATH, shortlist M=32..128 def 64) */
-    const char            *dfly2_path;
-    uint32_t               dfly2_shortlist_m;
-    bool                   dfly2_shortlist_m_explicit;
     /* P0-1 / P0-2: Explicit overrides for low-RAM fixed-floor sizing & HyperOS churn guard */
     bool                   engram_cache_mb_explicit;
     bool                   kv_resident_toks_explicit;
@@ -3495,12 +3359,6 @@ typedef struct q4_hw_info {
     bool     has_fitq2_experts;
     bool     has_loop;
     uint64_t loop_bytes;
-    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter metadata */
-    bool     has_dfly2;
-    uint32_t dfly2_variant_id;
-    uint32_t dfly2_n_layers;
-    uint32_t dfly2_shortlist_m;
-    uint64_t dfly2_bytes;
 } q4_hw_info_t;
 
 typedef struct q4_turn_timings {
@@ -3584,8 +3442,6 @@ typedef struct q4_turn_timings {
     /* #1718 EG-B10 (vllm#75424): Dual-anchor coarse + fine prefix cache telemetry */
     uint32_t prefix_saved_tokens;
     uint8_t  prefix_hit_kind;
-    /* #1744 EG-B5: Q4DY DFly2 zero-KV QSA draft steps in turn */
-    uint64_t dfly2_steps;
     /* v4.1 GAP-6: Live CECAR + PD-LRU + ACE Eq. 4 MoE cache & routing counters */
     uint64_t cecar_hits;
     uint64_t cecar_evictions_saved;
@@ -4101,11 +3957,8 @@ void         q4_engine_set_tier0_proposer(q4_engine_t *eng, const q4_spec_tier0_
 bool         q4_engine_get_tier0_proposer(const q4_engine_t *eng, q4_spec_tier0_proposer_t *out);
 
 struct q4_v8_orchestrator;
-struct q4_spec_turbo;
 void                       q4_engine_set_v8_orchestrator(q4_engine_t *eng, struct q4_v8_orchestrator *orch);
 struct q4_v8_orchestrator *q4_engine_v8_orchestrator(const q4_engine_t *eng);
-void                       q4_engine_set_spec_turbo(q4_engine_t *eng, struct q4_spec_turbo *st);
-struct q4_spec_turbo      *q4_engine_spec_turbo(const q4_engine_t *eng);
 
 int          q4_engine_state_checkpoint(q4_engine_t *eng, uint32_t pos);
 int          q4_engine_state_rollback(q4_engine_t *eng, uint32_t target_pos);
@@ -5235,35 +5088,6 @@ int          q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos);
 uint32_t     q4_engine_dflash2_kv_pos(const q4_engine_t *eng);
 uint32_t     q4_engine_dflash2_sink_tokens(const q4_engine_t *eng);
 
-/* #1744 EG-B5: Q4DY DFly2 zero-KV QSA drafter host validation, sibling discovery, load/unload & draft */
-int          q4_dfly2_validate_header(const q4_dfly2_host_hdr_t *hdr, uint64_t file_bytes);
-uint32_t     q4_parse_dfly2_shortlist_m(const char *s, uint32_t def_val);
-bool         q4_resolve_sibling_dfly2_path(const char *model_path,
-                                           const char *env_path,
-                                           const char *env_enable,
-                                           char *out_buf,
-                                           size_t out_cap);
-bool         q4_engine_supports_dfly2(const q4_engine_t *eng);
-bool         q4_engine_has_dfly2(const q4_engine_t *eng);
-uint32_t     q4_engine_dfly2_shortlist_m(const q4_engine_t *eng);
-#ifdef Q4_ENABLE_TEST_MOCKS
-void         q4_engine_set_mock_dfly2(q4_engine_t *eng, bool enable);
-#endif
-int          q4_engine_dfly2_load_buffer(q4_engine_t *eng,
-                                         const void *q4dy_buf,
-                                         size_t q4dy_bytes,
-                                         uint64_t load_flags);
-int          q4_engine_dfly2_unload(q4_engine_t *eng);
-int          q4_engine_dfly2_draft(q4_engine_t *eng,
-                                   int32_t anchor_token,
-                                   uint32_t anchor_pos,
-                                   uint32_t n_draft,
-                                   uint32_t shortlist_m,
-                                   int32_t *out_sel_tokens,
-                                   float *out_sel_probs,
-                                   float *out_conf_probs,
-                                   bool *out_used_w2);
-
 /* EG-A5 (#1643): On-DSP DFlash2 grammar FSM valid-token bitmasking (32 KiB lazy rpcmem,
  * strictly 0 B allocated when --grammar off or Q4_DSP_CAP_DF2_GRAMMAR_MASK unavailable!) */
 bool         q4_engine_supports_df2_grammar_mask(const q4_engine_t *eng);
@@ -5580,10 +5404,6 @@ q4_spec_mode_t q4_spec_resolve_drafter_auto(q4_drafter_policy_t policy,
 struct q4_sam_session;
 struct q4_sam_session *q4_engine_sam_session(q4_engine_t *eng);
 
-/* v4.2: Clean-room zero-VRAM <= 1.5 MiB dual Local+Global SuffixDecoding trie (lazy-init) */
-struct q4_suffix_tree;
-struct q4_suffix_tree *q4_engine_suffix_tree(q4_engine_t *eng);
-
 void q4_gen_params_default(q4_gen_params_t *p);
 const char *q4_spec_schedule_to_str(q4_spec_schedule_t s);
 bool        q4_spec_schedule_from_str(const char *s, q4_spec_schedule_t *out);
@@ -5624,12 +5444,6 @@ void q4_spec_auto_choose(const q4_hw_info_t *hw,
                          double ema_accept_rate,
                          q4_spec_mode_t *out_mode,
                          uint32_t *out_draft_n);
-/* #1744 EG-B5: --spec auto long-context crossover (<32768 DFlash2+Astra-Tree, >=32768 DFly2, or DFly2 standalone) */
-q4_spec_mode_t q4_spec_resolve_auto_dfly2_crossover(const q4_hw_info_t *hw,
-                                                    uint32_t pos,
-                                                    q4_spec_mode_t base_mode,
-                                                    uint32_t *io_draft_n,
-                                                    bool *out_use_tree);
 
 /* Stage-4 HeteroSpec (#134): dynamic K in {0, 2, 4, 8} DFlash2 throttling
  * via cumulative draft-logit entropy / confidence (returns total K; draft_n = K ? K-1 : 0). */
@@ -6141,7 +5955,6 @@ int      q4_frspec_build_dsp_cmd(uint32_t action,
                                  uint32_t n_extra,
                                  q4_cmd_t *out_cmd);
 bool     q4_engine_supports_df2_frspec(const q4_engine_t *eng);
-bool     q4_engine_supports_spec_wave(const q4_engine_t *eng);
 bool     q4_engine_supports_df2_b16(const q4_engine_t *eng);
 uint32_t q4_engine_dflash2_max_draft(const q4_engine_t *eng);
 int      q4_engine_dsp_set_df2_frspec(q4_engine_t *eng,
@@ -6151,50 +5964,6 @@ int      q4_engine_dsp_set_df2_frspec(q4_engine_t *eng,
                                       const uint32_t *extra_ids,
                                       uint32_t n_extra,
                                       q4_cpl_t *out_cpl);
-
-typedef void (*q4_wave_tokens_cb_t)(void *user,
-                                    const q4_wave_spsc_entry_t *entries,
-                                    uint32_t n_entries);
-
-int      q4_engine_spec_wave_build_cmd(uint64_t wave_shm_va,
-                                       uint64_t logits_out_va,
-                                       uint32_t max_verify_k,
-                                       uint32_t vocab_size,
-                                       uint64_t ple_emb_va,
-                                       bool want_ple_sync,
-                                       bool ple_bf16,
-                                       uint32_t extra_step_flags,
-                                       q4_cmd_t *out_cmd);
-int      q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
-                                          q4_expert_cache_t *ec,
-                                          q4_kv_paging_host_ctx_t *kv_mb_ctx,
-                                          q4_engram_ctx_t *engram,
-                                          q4_wave_host_ctx_t *wave_ctx,
-                                          q4_wave_shm_t *wave_shm,
-                                          q4_wave_ple_fetch_fn ple_fetch_fn,
-                                          void *ple_fetch_user,
-                                          q4_wave_tokens_cb_t on_tokens_cb,
-                                          void *on_tokens_user,
-                                          const q4_cmd_t *cmd,
-                                          q4_cpl_t *out_cpl,
-                                          _Atomic bool *abort_flag,
-                                          const _Atomic bool *loop_exited,
-                                          const _Atomic int *loop_rc,
-                                          uint64_t timeout_ms);
-int      q4_engine_run_spec_wave(q4_engine_t *eng,
-                                 int32_t anchor_token_id,
-                                 uint32_t seq_pos,
-                                 uint32_t max_steps,
-                                 uint32_t max_new_tokens,
-                                 const q4_wave_sample_cfg_t *sample_cfg_opt,
-                                 const q4_wave_dspark_cfg_t *dspark_cfg_opt,
-                                 bool want_ple_sync,
-                                 q4_wave_ple_fetch_fn custom_ple_fn_opt,
-                                 void *custom_ple_user_opt,
-                                 q4_wave_tokens_cb_t on_tokens_cb_opt,
-                                 void *on_tokens_user_opt,
-                                 q4_wave_result_t *out_result);
-void     q4_engine_wave_last_ple_prev2(const q4_engine_t *eng, int32_t out_prev2[2]);
 size_t   q4_engine_copy_live_hist(const q4_engine_t *eng, int32_t *out_toks, size_t cap);
 #ifdef Q4_ENABLE_TEST_MOCKS
 void     q4_engine_set_mock_dsp_caps(q4_engine_t *eng, uint32_t caps);

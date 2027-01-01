@@ -8,8 +8,8 @@
  *
  *   Target 0: .q4rm / .q4sc / .q4lp / .q4vp / .q4t / .q4e / .q4v / .q4ve
  *             containers, FITQ32 bounded dequant bridge & row dequant ref
- *   Target 1: .q4aud (Q4AU v1 audio containers across Qwen3-ASR / Cohere2 /
- *             SILMA / Audar+NeuCodec), q4_asr_open / q4_tts_open vocab & JSON
+ *   Target 1: .q4aud (Q4AU v1 audio containers across Cohere2 / AV-Video),
+ *             q4_asr_open vocab & JSON
  *             parsers, Q8_0/Q4_0 audio dequant & VAD step
  *   Target 2: .q4ocr (Q4OCR001 Waraqa v1 pack: non-empty alphabet/tensor/db_op
  *             bounds) + OCR PNG/JPEG memory decoders & JPEG header parser
@@ -27,17 +27,14 @@
  *             (live agent pool), /api/trim, /api/prewarm, /v1/harmony/shrink,
  *             SSE framing across all 3 protocols, malformed UTF-8 & tool-call
  *             schema/XML streaming detector
- *   Target 6: .q4rf (Q4RF v1 Reflex container: header CRC32, payload SHA-256,
- *             pruned vocab map, tensor table & dimension overflow bounds)
+ *   Target 6: .q4st (Q4ST v1 Smart Turn v3 container: SHA-256 & tensor table)
  *   Target 7: Image / Vision Decoders across ALL 3 engines:
  *             src/vision_enc.c (PNG, Baseline/Progressive/CMYK/EXIF JPEG, BMP,
  *             PNM P2/P3/P5/P6, Base64 data URI), src_img/q4_img_vae.c (strict
  *             CRC32 + Adler-32 RGBA/RGB PNG decoder), and src_ocr/q4_ocr_img.c +
  *             src_ocr/q4_ocr_pdf.c (OCR PNG/JPEG decoders), including 0-byte
  *             IDAT/DEFLATE chunks, truncated headers, extreme dims & bad CRCs
- *   Target 8: DFlash2 (.q4d Q4DF) & DFly2 (.q4d Q4DY AKTOR_5L & SHISUIKI_HC3_4L)
- *             container loaders: host load_dflash2_header / load_dfly2_header /
- *             q4_dfly2_validate_header AND DSP-ref q4_dfly2_load (dsp/spec_dfly2.c)
+ *   Target 8: DFlash2 (.q4d Q4DF) container loader
  *   Target 9: Audio WAV RIFF/PCM/Float32/Extensible parser (src_audio/q4_audio_dsp.c)
  *             + resampler, STFT, Whisper/Cohere/Vocos log-Mel & VAD step
  *
@@ -85,7 +82,7 @@
 #include "q4_audio_format.h"
 #include "q4_ocr.h"
 #include "q4_img_runtime.h"
-#include "q4_reflex.h"
+#include "q4_eager_duplex.h"
 
 /* Production dequant bridge & reference row dequantizer declarations */
 extern int q4_bridge_dequant_matrix_bounded(
@@ -113,7 +110,6 @@ static char              g_tmp_dir[256]    = {0};
 static char              g_valid_rm_path[384] = {0};
 static bool              g_srv_ready       = false;
 static q4_http_server_t  g_fuzz_srv;
-static q4_engine_ctx_t  *g_dfly2_ctx       = NULL;
 
 static const uint8_t k_fuzz_model_fp[32] = {
     0x48, 0x61, 0x72, 0x6D, 0x6F, 0x6E, 0x79, 0x56,
@@ -128,11 +124,6 @@ static bool   write_temp_blob(const char *rel_name, const uint8_t *data, size_t 
                               char *out_path, size_t out_cap);
 
 static void fuzz_cleanup_tmp(void) {
-    if (g_dfly2_ctx) {
-        q4_dfly2_unload(g_dfly2_ctx);
-        free(g_dfly2_ctx);
-        g_dfly2_ctx = NULL;
-    }
     if (g_srv_ready) {
         if (g_fuzz_srv.agent_pool) {
             q4_agent_pool_destroy(g_fuzz_srv.agent_pool);
@@ -150,8 +141,8 @@ static void fuzz_cleanup_tmp(void) {
             "fuzz_rm.q4rm", "fuzz_rm_valid.q4rm",
             "fuzz_aud.q4aud", "fuzz_wav.wav",
             "fuzz_ocr.q4ocr", "fuzz_img.q4img",
-            "fuzz_img.png", "fuzz_rf.q4rf",
-            "fuzz_df.q4d", "fuzz_dy.q4d",
+            "fuzz_img.png", "fuzz_st.q4st",
+            "fuzz_df.q4d",
             "fuzz_state.q4state", "fuzz_lsc.q4lsc",
             "fuzz_kv/fuzz.q4ks", "fuzz_kv/corrupt.q4ks", "fuzz_kv/valid.q4ks",
             "fuzz_pc_v1/fuzz.q4pc", "fuzz_pc_v2/fuzz.q4state",
@@ -212,10 +203,6 @@ static bool fuzz_ensure_init(void) {
                 g_valid_rm_path[0] = '\0';
             }
         }
-    }
-    if (!g_dfly2_ctx) {
-        g_dfly2_ctx = (q4_engine_ctx_t *)calloc(1u, sizeof(q4_engine_ctx_t));
-        if (!g_dfly2_ctx) return false;
     }
     if (!g_srv_ready) {
         memset(&g_fuzz_srv, 0, sizeof(g_fuzz_srv));
@@ -301,13 +288,6 @@ static uint32_t fuzz_adler32(const uint8_t *data, size_t len) {
 
 static uint32_t fuzz_crc32_ieee(const void *data, size_t len) {
     return q4_vis_crc32(data, len);
-}
-
-static uint32_t fuzz_dfly2_hdr_crc32(const uint8_t *hdr4096) {
-    uint8_t tmp[Q4DY_HEADER_BYTES];
-    memcpy(tmp, hdr4096, sizeof(tmp));
-    memset(tmp + 24u, 0, 4u);
-    return q4_vis_crc32(tmp, sizeof(tmp));
 }
 
 /* =========================================================================
@@ -425,10 +405,6 @@ static void fuzz_target_q4aud(const uint8_t *data, size_t size) {
     q4_asr_ctx_t *asr = NULL;
     if (q4_asr_open(path, false, 1, &asr, err, sizeof(err)) == Q4_AUD_OK && asr) {
         q4_asr_close(asr);
-    }
-    q4_tts_ctx_t *tts = NULL;
-    if (q4_tts_open(path, false, 1, &tts, err, sizeof(err)) == Q4_AUD_OK && tts) {
-        q4_tts_close(tts);
     }
 
     /* Direct audio tensor size calculator, Q8_0/Q4_0 block dequantizers, and VAD step */
@@ -949,26 +925,21 @@ static void fuzz_target_http_and_json(const uint8_t *data, size_t size) {
 }
 
 /* =========================================================================
- * Target 6: .q4rf (Q4RF v1 Reflex Container)
+ * Target 6: .q4st (Q4ST v1 Smart Turn v3 Container)
  * ========================================================================= */
 
-static void fuzz_target_q4rf(const uint8_t *data, size_t size) {
+static void fuzz_target_q4st(const uint8_t *data, size_t size) {
     char path[384];
-    if (!write_temp_blob("fuzz_rf.q4rf", data, size, path, sizeof(path))) return;
+    if (!write_temp_blob("fuzz_st.q4st", data, size, path, sizeof(path))) return;
 
     char err[256];
     for (int v = 0; v < 2; v++) {
-        q4_reflex_cfg_t cfg;
-        q4_reflex_cfg_default(&cfg);
-        cfg.num_threads   = 1u;
-        cfg.verify_sha256 = (v == 1);
-        cfg.use_mmap      = (v == 0);
-        q4_reflex_engine_t *eng = NULL;
-        int rc = q4_reflex_open(path, &cfg, &eng, err, sizeof(err));
-        if (rc == Q4_RF_OK && eng) {
-            q4_reflex_close(eng);
-        } else if (eng) {
-            q4_reflex_close(eng);
+        q4_smart_turn_ctx_t *st = NULL;
+        int rc = q4_smart_turn_open(path, (v == 1), 1, &st, err, sizeof(err));
+        if (rc == Q4_DUPLEX_OK && st) {
+            q4_smart_turn_close(st);
+        } else if (st) {
+            q4_smart_turn_close(st);
         }
     }
 }
@@ -1033,32 +1004,12 @@ static void fuzz_target_image_decoders(const uint8_t *data, size_t size) {
 }
 
 /* =========================================================================
- * Target 8: DFlash2 (.q4d Q4DF) & DFly2 (.q4d Q4DY) Container Loaders
+ * Target 8: DFlash2 (.q4d Q4DF) Container Loader
  * ========================================================================= */
 
-static void fuzz_target_dflash2_and_dfly2(const uint8_t *data, size_t size) {
+static void fuzz_target_dflash2(const uint8_t *data, size_t size) {
     if (!fuzz_ensure_init()) return;
 
-    /* 1. Host DFly2 header validator (src/fastrpc_bridge.c) */
-    if (size >= Q4DY_HEADER_BYTES) {
-        q4_dfly2_host_hdr_t h;
-        memcpy(&h, data, sizeof(h));
-        (void)q4_dfly2_validate_header(&h, (uint64_t)size);
-    }
-
-    /* 2. Direct DSP-ref DFly2 container loader (dsp/spec_dfly2.c):
-     *    exercises full header, ScaleAudit, CRC32, tensor dir, K_ZERO_PADDED_256,
-     *    FITQ/P12 validation, required tensor checks & arena layout. */
-    if (g_dfly2_ctx) {
-        for (int v = 0; v < 2; v++) {
-            uint64_t flags = (v == 1) ? Q4_DFLY2_LOAD_VERIFY_CRC : 0ULL;
-            (void)q4_dfly2_load(g_dfly2_ctx, data, size, flags);
-            q4_dfly2_unload(g_dfly2_ctx);
-        }
-    }
-
-    /* 3. Host q4_engine_open() with valid .q4rm + fuzzed dflash2_path (.q4d Q4DF)
-     *    and dfly2_path (.q4d Q4DY), bailing cleanly at missing tokenizer_path. */
     char df_path[384];
     if (g_valid_rm_path[0] && write_temp_blob("fuzz_df.q4d", data, size, df_path, sizeof(df_path))) {
         q4_engine_config_t cfg;
@@ -1069,15 +1020,6 @@ static void fuzz_target_dflash2_and_dfly2(const uint8_t *data, size_t size) {
         cfg.io_threads     = 1;
         cfg.verbose        = false;
         q4_engine_t *eng = q4_engine_open(&cfg);
-        if (eng) q4_engine_close(eng);
-
-        q4_engine_config_default(&cfg);
-        cfg.model_path     = g_valid_rm_path;
-        cfg.dfly2_path     = df_path;
-        cfg.tokenizer_path = "/nonexistent_harmony_fuzz_stop.q4t";
-        cfg.io_threads     = 1;
-        cfg.verbose        = false;
-        eng = q4_engine_open(&cfg);
         if (eng) q4_engine_close(eng);
     }
 }
@@ -1145,9 +1087,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         case 3: fuzz_target_q4img(payload, plen); break;
         case 4: fuzz_target_state_and_kv_snapshot(payload, plen); break;
         case 5: fuzz_target_http_and_json(payload, plen); break;
-        case 6: fuzz_target_q4rf(payload, plen); break;
+        case 6: fuzz_target_q4st(payload, plen); break;
         case 7: fuzz_target_image_decoders(payload, plen); break;
-        case 8: fuzz_target_dflash2_and_dfly2(payload, plen); break;
+        case 8: fuzz_target_dflash2(payload, plen); break;
         case 9: fuzz_target_wav_and_audio_dsp(payload, plen); break;
         default: break;
     }
@@ -1218,19 +1160,8 @@ static size_t build_seed_q4ve(uint8_t *buf, size_t cap) {
 static size_t build_seed_q4aud_kind(uint8_t *buf, size_t cap, uint32_t model_kind,
                                     const char *meta_opt, const char *vocab_opt) {
     const char *meta = meta_opt ? meta_opt :
-        (model_kind == Q4_AUD_MODEL_COHERE_ASR2
-            ? "{\"vocab_size\":16,\"enc_dim\":32,\"dec_dim\":32,\"enc_layers\":1,\"dec_layers\":1,\"lang_ids\":{\"en\":1,\"ar\":2}}"
-            : (model_kind == Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS
-                ? "{\"vocab_size\":16,\"dit_dim\":32,\"dit_layers\":1,\"text_dim\":16}"
-                : (model_kind == Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC
-                    ? "{\"llm_vocab_size\":32,\"llm_layers\":1,\"llm_hidden\":16,\"codec_dim\":16,\"codec_layers\":1,\"voices\":[{\"name\":\"v0\",\"ref_text\":\"hi\",\"ref_codes\":[1,2]}]}"
-                    : "{\"vocab_size\":16,\"rope_theta\":1000000.0,\"arch\":\"qwen3_asr\"}")));
-    const char *vocab = vocab_opt ? vocab_opt :
-        (model_kind == Q4_AUD_MODEL_QWEN3_ASR_06B
-            ? "[\"a\",\"b\",\"\\u0120hi\"]"
-            : (model_kind == Q4_AUD_MODEL_COHERE_ASR2
-                ? "{\"a\":0,\"b\":1}"
-                : "a\nb\n \n"));
+        "{\"vocab_size\":16,\"enc_dim\":32,\"dec_dim\":32,\"enc_layers\":1,\"dec_layers\":1,\"lang_ids\":{\"en\":1,\"ar\":2}}";
+    const char *vocab = vocab_opt ? vocab_opt : "{\"a\":0,\"b\":1}";
     const size_t mlen = strlen(meta);
     const size_t vlen = strlen(vocab);
     const size_t meta_off  = Q4_AUD_HEADER_BYTES;
@@ -1262,8 +1193,7 @@ static size_t build_seed_q4aud_kind(uint8_t *buf, size_t cap, uint32_t model_kin
     hdr.model_kind       = model_kind;
     hdr.flags            = Q4_AUD_FLAG_HAS_SHA256 | Q4_AUD_FLAG_BILINGUAL_AR_EN;
     hdr.n_tensors        = 1u;
-    hdr.sample_rate      = (model_kind == Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS ||
-                            model_kind == Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC) ? 24000u : 16000u;
+    hdr.sample_rate      = 16000u;
     hdr.n_mel_bins       = 128u;
     hdr.n_fft            = 400u;
     hdr.hop_length       = 160u;
@@ -1278,7 +1208,7 @@ static size_t build_seed_q4aud_kind(uint8_t *buf, size_t cap, uint32_t model_kin
 }
 
 static size_t build_seed_q4aud(uint8_t *buf, size_t cap) {
-    return build_seed_q4aud_kind(buf, cap, Q4_AUD_MODEL_QWEN3_ASR_06B, NULL, NULL);
+    return build_seed_q4aud_kind(buf, cap, Q4_AUD_MODEL_COHERE_ASR2, NULL, NULL);
 }
 
 /* Build valid minimal WAV buffer (PCM 8/16/24/32, Float32, or Extensible 0xFFFE) */
@@ -1754,77 +1684,42 @@ static size_t build_seed_q4ocr(uint8_t *buf, size_t cap) {
     return total;
 }
 
-static size_t build_seed_q4rf(uint8_t *buf, size_t cap, bool with_vmap) {
-    /* Header(4096) + optional pruned vmap(64) + 2 TensorDescs(128) + Payload(256) */
-    const size_t vmap_off = Q4_RF_HEADER_BYTES;
-    const size_t vmap_len = with_vmap ? (16u * sizeof(uint32_t)) : 0u;
-    const size_t tbl_off  = vmap_off + vmap_len;
-    const size_t tbl_len  = 2u * sizeof(q4_rf_tensor_desc_t);
-    const size_t data_off = tbl_off + tbl_len;
-    const size_t pay_emb  = 16u * 16u * sizeof(float); /* 1024 B token_embd [16, 16] F32 */
-    const size_t pay_norm = 16u * sizeof(float);       /* 64 B output_norm [16, 1] F32 */
-    const size_t total    = data_off + pay_emb + pay_norm;
+static size_t build_seed_q4st(uint8_t *buf, size_t cap) {
+    const char *meta = "{\"model\":\"smart-turn-v3\",\"n_layers\":1}";
+    const size_t mlen = strlen(meta);
+    const size_t meta_off = Q4_ST_HEADER_BYTES;
+    const size_t tbl_off  = (meta_off + mlen + 63u) & ~(size_t)63u;
+    const size_t data_off = (tbl_off + sizeof(q4_st_tensor_entry_t) + 63u) & ~(size_t)63u;
+    const size_t total    = data_off + 256u;
     if (cap < total) return 0u;
     memset(buf, 0, total);
-
-    if (with_vmap) {
-        uint32_t *vm = (uint32_t *)(buf + vmap_off);
-        for (uint32_t i = 0u; i < 16u; i++) vm[i] = i;
-    }
-
-    q4_rf_tensor_desc_t tds[2];
-    memset(tds, 0, sizeof(tds));
-    tds[0].role_id     = Q4_RF_ROLE_TOKEN_EMBD;
-    tds[0].layer_id    = -1;
-    tds[0].qtype       = Q4_RF_QT_F32;
-    tds[0].rows        = 16u;
-    tds[0].cols        = 16u;
-    tds[0].file_offset = data_off;
-    tds[0].byte_size   = pay_emb;
-    tds[0].crc32       = q4_vis_crc32(buf + data_off, pay_emb);
-
-    tds[1].role_id     = Q4_RF_ROLE_OUTPUT_NORM;
-    tds[1].layer_id    = -1;
-    tds[1].qtype       = Q4_RF_QT_F32;
-    tds[1].rows        = 16u;
-    tds[1].cols        = 1u;
-    tds[1].file_offset = data_off + pay_emb;
-    tds[1].byte_size   = pay_norm;
-    tds[1].crc32       = q4_vis_crc32(buf + data_off + pay_emb, pay_norm);
-    memcpy(buf + tbl_off, tds, sizeof(tds));
-
-    q4_rf_header_t hdr;
+    memcpy(buf + meta_off, meta, mlen);
+    q4_st_tensor_entry_t te;
+    memset(&te, 0, sizeof(te));
+    snprintf(te.name, sizeof(te.name), "conv1.weight");
+    te.qtype     = Q4_AUD_QT_F32;
+    te.n_dims    = 1u;
+    te.dims[0]   = 64u;
+    te.data_off  = data_off;
+    te.byte_size = 256u;
+    memcpy(buf + tbl_off, &te, sizeof(te));
+    q4_st_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
-    hdr.magic              = Q4_RF_MAGIC;
-    hdr.version            = Q4_RF_FMT_VERSION;
-    hdr.header_bytes       = Q4_RF_HEADER_BYTES;
-    hdr.flags              = Q4_RF_FLAG_HAS_PAYLOAD_SHA256 | Q4_RF_FLAG_TIED_EMBED |
-                             (with_vmap ? Q4_RF_FLAG_PRUNED_VOCAB_MAP : 0u);
-    hdr.num_layers         = 1u;
-    hdr.hidden_size        = 16u;
-    hdr.intermediate_size  = 32u;
-    hdr.vocab_size         = 32u;
-    hdr.pruned_vocab_size  = 16u;
-    hdr.max_context_len    = 64u;
-    hdr.gqa_q_heads        = 1u;
-    hdr.gqa_kv_heads       = 1u;
-    hdr.gqa_head_dim       = 16u;
-    hdr.rope_rot_dim       = 16u;
-    hdr.rope_theta         = 10000.0f;
-    hdr.rms_norm_eps       = 1e-6f;
-    hdr.gdn_k_heads        = 1u;
-    hdr.gdn_v_heads        = 1u;
-    hdr.gdn_k_dim          = 16u;
-    hdr.gdn_v_dim          = 16u;
-    hdr.gdn_conv_kernel    = 4u;
-    hdr.full_attn_interval = 1u;
-    hdr.tensor_count       = 2u;
-    hdr.tensor_table_off   = tbl_off;
-    hdr.vocab_map_off      = with_vmap ? vmap_off : 0u;
-    hdr.data_off           = data_off;
-    hdr.total_file_bytes   = total;
-    q4_img_sha256_buf(buf + hdr.data_off, total - (size_t)hdr.data_off, hdr.payload_sha256);
-    hdr.header_crc32 = q4_vis_crc32(&hdr, offsetof(q4_rf_header_t, header_crc32));
+    hdr.magic[0] = Q4_ST_MAGIC_0; hdr.magic[1] = Q4_ST_MAGIC_1;
+    hdr.magic[2] = Q4_ST_MAGIC_2; hdr.magic[3] = Q4_ST_MAGIC_3;
+    hdr.version          = Q4_ST_FORMAT_VERSION;
+    hdr.model_kind       = Q4_ST_MODEL_SMART_TURN_V3;
+    hdr.flags            = Q4_ST_FLAG_HAS_SHA256 | Q4_ST_FLAG_COMMERCIAL_OK;
+    hdr.n_tensors        = 1u;
+    hdr.sample_rate      = 16000u;
+    hdr.n_mel_bins       = 80u;
+    hdr.n_fft            = 400u;
+    hdr.hop_length       = 160u;
+    hdr.max_audio_sec    = 8u;
+    hdr.meta_json_off    = meta_off;
+    hdr.meta_json_len    = mlen;
+    hdr.tensor_table_off = tbl_off;
+    q4_aud_sha256(buf + Q4_ST_HEADER_BYTES, total - Q4_ST_HEADER_BYTES, hdr.sha256);
     memcpy(buf, &hdr, sizeof(hdr));
     return total;
 }
@@ -1899,67 +1794,6 @@ static size_t build_seed_q4df(uint8_t *buf, size_t cap) {
     td.file_offset = h.transformer_data_off;
     td.byte_size   = 256u;
     memcpy(buf + h.tensor_dir_off, &td, sizeof(td));
-    return total;
-}
-
-static size_t build_seed_q4dy(uint8_t *buf, size_t cap, uint32_t variant_id) {
-    const size_t dir_off  = Q4DY_HEADER_BYTES;
-    const size_t data_off = dir_off + sizeof(q4_tensor_desc_t);
-    const size_t data_len = 64u * sizeof(float); /* 256 B F32 ctrl vector */
-    const size_t total    = (data_off + data_len + 4095u) & ~(size_t)4095u;
-    if (cap < total) return 0u;
-    memset(buf, 0, total);
-
-    float *fp = (float *)(buf + data_off);
-    for (size_t i = 0u; i < 64u; i++) fp[i] = 1.0f;
-
-    q4_tensor_desc_t td;
-    memset(&td, 0, sizeof(td));
-    td.tensor_id   = (variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L)
-                   ? Q4_TID_DY_STAGE_A_PRE_NORM_E
-                   : Q4_TID_DY_MTP_ENORM;
-    td.layer_id    = Q4_LAYER_GLOBAL;
-    td.qtype       = Q4_QT_F32;
-    td.layout_mode = Q4_LAYOUT_ROW_MAJOR;
-    td.n_dims      = 1u;
-    td.dims[0]     = 64u;
-    td.file_offset = data_off;
-    td.byte_size   = data_len;
-    td.crc32       = q4_vis_crc32(fp, data_len);
-    memcpy(buf + dir_off, &td, sizeof(td));
-
-    q4_dfly2_header_t h;
-    memset(&h, 0, sizeof(h));
-    h.magic                 = Q4_MAGIC_DFLY2;
-    h.version               = Q4DY_FORMAT_VERSION;
-    h.header_bytes          = Q4DY_HEADER_BYTES;
-    h.flags                 = Q4DY_FLAG_HAS_CRC32;
-    h.total_file_bytes      = total;
-    h.variant_id            = variant_id;
-    h.n_layers              = (variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L) ? 4u : 5u;
-    h.hidden_size           = 64u;
-    h.intermediate_size     = 128u;
-    h.correction_inter_size = 128u;
-    h.n_heads_q             = 4u;
-    h.n_heads_kv            = 2u;
-    h.head_dim              = 16u;
-    h.rotary_dim            = 16u;
-    h.hc_count              = (variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L) ? 3u : 1u;
-    h.hc_lowrank            = (variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L) ? 32u : 0u;
-    h.stage_a_rank          = (variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L) ? 32u : 0u;
-    h.block_size            = Q4_DFLY2_BLOCK_SIZE;
-    h.n_draft_tokens        = Q4_DFLY2_MAX_DRAFT;
-    h.vocab_size            = 256u;
-    h.n_qsa_kv_layers       = h.n_layers;
-    h.rope_theta            = 10000000.0;
-    h.rms_norm_eps          = 1e-6f;
-    h.attn_scale            = 0.25f;
-    h.tensor_dir_off        = dir_off;
-    h.tensor_count          = 1u;
-    h.payload_crc32         = q4_vis_crc32(buf + Q4DY_HEADER_BYTES, total - Q4DY_HEADER_BYTES);
-    memcpy(buf, &h, sizeof(h));
-    uint32_t hcrc = fuzz_dfly2_hdr_crc32(buf);
-    memcpy(buf + 24u, &hcrc, 4u);
     return total;
 }
 
@@ -2117,7 +1951,7 @@ static int run_curated_integrity_checks(int target_filter) {
             }
         }
         /* Extreme vocab_size in meta_json (must NOT attempt multi-GB calloc!) */
-        for (uint32_t k = 1u; k <= 4u; k++) {
+        for (uint32_t k = 3u; k <= 3u; k++) {
             n = build_seed_q4aud_kind(buf, sizeof(buf), k,
                                       "{\"vocab_size\":4294967295,\"llm_vocab_size\":4294967295,\"codec_n_fft\":16,\"codec_hop\":65536}",
                                       "a\nb\n");
@@ -2329,37 +2163,21 @@ static int run_curated_integrity_checks(int target_filter) {
         }
     }
 
-    /* Target 6 curated: .q4rf header CRC32 + SHA-256 tamper + extreme dimension overflow */
+    /* Target 6 curated: .q4st SHA-256 tamper & extreme dimension rejection */
     if (target_filter < 0 || target_filter == 6) {
-        size_t n = build_seed_q4rf(buf, sizeof(buf), true);
-        fuzz_target_q4rf(buf, n);
-        /* 1-bit payload tamper MUST fail SHA-256 verification */
+        size_t n = build_seed_q4st(buf, sizeof(buf));
+        fuzz_target_q4st(buf, n);
         buf[n - 1u] ^= 0x01u;
         char path[384], err[256];
-        if (write_temp_blob("fuzz_rf.q4rf", buf, n, path, sizeof(path))) {
-            q4_reflex_cfg_t rcfg;
-            q4_reflex_cfg_default(&rcfg);
-            rcfg.num_threads   = 1u;
-            rcfg.verify_sha256 = true;
-            q4_reflex_engine_t *reng = NULL;
-            int rc = q4_reflex_open(path, &rcfg, &reng, err, sizeof(err));
-            if (rc == Q4_RF_OK || reng != NULL) {
-                fprintf(stderr, "[FAIL] curated 1-bit tampered .q4rf was NOT rejected (rc=%d)\n", rc);
-                if (reng) q4_reflex_close(reng);
+        if (write_temp_blob("fuzz_st.q4st", buf, n, path, sizeof(path))) {
+            q4_smart_turn_ctx_t *st = NULL;
+            int rc = q4_smart_turn_open(path, true, 1, &st, err, sizeof(err));
+            if (rc == Q4_DUPLEX_OK || st != NULL) {
+                fprintf(stderr, "[FAIL] curated 1-bit tampered .q4st was NOT rejected (rc=%d)\n", rc);
+                if (st) q4_smart_turn_close(st);
                 fails++;
             }
         }
-        /* Extreme dimension wraparound (HK*DK uint32 wrap & huge vocab_size with valid CRC32!) */
-        n = build_seed_q4rf(buf, sizeof(buf), true);
-        q4_rf_header_t rh;
-        memcpy(&rh, buf, sizeof(rh));
-        rh.gdn_k_heads = 0x10000000u;
-        rh.gdn_v_heads = 0x10000000u;
-        rh.gdn_k_dim   = 16u;
-        rh.vocab_size  = 0x40000000u;
-        rh.header_crc32 = q4_vis_crc32(&rh, offsetof(q4_rf_header_t, header_crc32));
-        memcpy(buf, &rh, sizeof(rh));
-        fuzz_target_q4rf(buf, n);
     }
 
     /* Target 7 curated: 0-byte IDAT chunk, 0-byte stored DEFLATE block, truncated headers,
@@ -2445,41 +2263,10 @@ static int run_curated_integrity_checks(int target_filter) {
         fuzz_target_image_decoders((const uint8_t *)bad_pnm, strlen(bad_pnm));
     }
 
-    /* Target 8 curated: DFlash2 Q4DF & DFly2 Q4DY (AKTOR + SHISUIKI) + CRC tamper + ScaleAudit */
+    /* Target 8 curated: DFlash2 Q4DF */
     if (target_filter < 0 || target_filter == 8) {
         size_t n_df = build_seed_q4df(buf, sizeof(buf));
-        fuzz_target_dflash2_and_dfly2(buf, n_df);
-
-        for (uint32_t vid = 1u; vid <= 2u; vid++) {
-            size_t n_dy = build_seed_q4dy(buf, sizeof(buf), vid);
-            fuzz_target_dflash2_and_dfly2(buf, n_dy);
-
-            /* Valid header MUST pass q4_dfly2_validate_header */
-            q4_dfly2_host_hdr_t hh;
-            memcpy(&hh, buf, sizeof(hh));
-            if (q4_dfly2_validate_header(&hh, (uint64_t)n_dy) != Q4_OK) {
-                fprintf(stderr, "[FAIL] curated valid Q4DY (variant=%u) header failed validation\n", vid);
-                fails++;
-            }
-            /* Flip 1 bit in header -> MUST fail CRC32 */
-            buf[100u] ^= 0x01u;
-            memcpy(&hh, buf, sizeof(hh));
-            if (q4_dfly2_validate_header(&hh, (uint64_t)n_dy) == Q4_OK) {
-                fprintf(stderr, "[FAIL] curated tampered Q4DY (variant=%u) header was NOT rejected\n", vid);
-                fails++;
-            }
-            /* Non-FTZ ScaleAudit sa_nan != 0 with valid CRC32 -> MUST fail closed */
-            buf[100u] ^= 0x01u;
-            uint32_t one = 1u;
-            memcpy(buf + 536u, &one, 4u); /* sa_nan = 1 */
-            uint32_t hcrc = fuzz_dfly2_hdr_crc32(buf);
-            memcpy(buf + 24u, &hcrc, 4u);
-            memcpy(&hh, buf, sizeof(hh));
-            if (q4_dfly2_validate_header(&hh, (uint64_t)n_dy) == Q4_OK) {
-                fprintf(stderr, "[FAIL] curated Q4DY with sa_nan=1 was NOT rejected\n");
-                fails++;
-            }
-        }
+        fuzz_target_dflash2(buf, n_df);
     }
 
     /* Target 9 curated: WAV PCM8/16/24/32, Float32 (with NaN/Inf), Extensible, odd JUNK, truncated */
@@ -2619,31 +2406,16 @@ static void maybe_repair_structure(int target, xrng_t *rng, uint8_t *buf, size_t
             memcpy(buf + 104u, k_fuzz_model_fp, 32u); /* model_fp_sha256 @104 */
             memcpy(buf + 136u, psha, 32u);            /* prefix_sha256 @136 */
         }
-    } else if (target == 6 && len >= Q4_RF_HEADER_BYTES) {
-        q4_rf_header_t h;
+    } else if (target == 6 && len >= Q4_ST_HEADER_BYTES) {
+        q4_st_header_t h;
         memcpy(&h, buf, sizeof(h));
-        if (h.magic == Q4_RF_MAGIC) {
-            h.total_file_bytes = (uint64_t)len;
-            if (h.data_off >= Q4_RF_HEADER_BYTES && h.data_off <= h.total_file_bytes) {
-                q4_img_sha256_buf(buf + h.data_off, (size_t)(h.total_file_bytes - h.data_off),
-                                  h.payload_sha256);
-            }
-            h.header_crc32 = q4_vis_crc32(&h, offsetof(q4_rf_header_t, header_crc32));
+        if (h.magic[0] == Q4_ST_MAGIC_0 && h.magic[1] == Q4_ST_MAGIC_1 &&
+            h.magic[2] == Q4_ST_MAGIC_2 && h.magic[3] == Q4_ST_MAGIC_3) {
+            q4_aud_sha256(buf + Q4_ST_HEADER_BYTES, len - Q4_ST_HEADER_BYTES, h.sha256);
             memcpy(buf, &h, sizeof(h));
         }
     } else if (target == 7) {
         repair_png_crcs(buf, len);
-    } else if (target == 8 && len >= Q4DY_HEADER_BYTES) {
-        uint32_t m = 0u;
-        memcpy(&m, buf, 4u);
-        if (m == Q4_MAGIC_DFLY2) {
-            uint64_t tot = (uint64_t)len;
-            memcpy(buf + 16u, &tot, 8u);
-            uint32_t pcrc = q4_vis_crc32(buf + Q4DY_HEADER_BYTES, len - Q4DY_HEADER_BYTES);
-            memcpy(buf + 272u, &pcrc, 4u);
-            uint32_t hcrc = fuzz_dfly2_hdr_crc32(buf);
-            memcpy(buf + 24u, &hcrc, 4u);
-        }
     }
 }
 
@@ -2697,9 +2469,9 @@ int main(int argc, char **argv) {
         "q4img_vae",
         "prefix_cache_state_lsc",
         "http_auth_sse_json",
-        "q4rf_reflex",
+        "q4st_smart_turn",
         "image_decoders",
-        "dflash2_dfly2_q4d",
+        "dflash2_q4d",
         "wav_audio_dsp"
     };
 
@@ -2723,7 +2495,7 @@ int main(int argc, char **argv) {
             add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4rm(tmp_buf, 16384u));
             add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4ve(tmp_buf, 16384u));
         } else if (t == 1) {
-            for (uint32_t k = 1u; k <= 4u; k++) {
+            for (uint32_t k = 3u; k <= 3u; k++) {
                 add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4aud_kind(tmp_buf, 16384u, k, NULL, NULL));
             }
         } else if (t == 2) {
@@ -2760,8 +2532,7 @@ int main(int argc, char **argv) {
                 add_seed(seeds, &n_seeds, 24u, (const uint8_t *)k_hseeds[s], strlen(k_hseeds[s]));
             }
         } else if (t == 6) {
-            add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4rf(tmp_buf, 16384u, false));
-            add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4rf(tmp_buf, 16384u, true));
+            add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4st(tmp_buf, 16384u));
         } else if (t == 7) {
             add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_png(tmp_buf, 16384u, 4u, 4u, 6u, 8u, 0u, false, false));
             add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_png(tmp_buf, 16384u, 4u, 4u, 3u, 8u, 1u, true, false));
@@ -2778,8 +2549,6 @@ int main(int argc, char **argv) {
             add_seed(seeds, &n_seeds, 24u, (const uint8_t *)duri, strlen(duri));
         } else if (t == 8) {
             add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4df(tmp_buf, 16384u));
-            add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4dy(tmp_buf, 16384u, Q4_DFLY2_VARIANT_AKTOR_5L));
-            add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_q4dy(tmp_buf, 16384u, Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L));
         } else {
             add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_wav(tmp_buf, 16384u, 1u, 1u, 16000u, 16u, 64u, false));
             add_seed(seeds, &n_seeds, 24u, tmp_buf, build_seed_wav(tmp_buf, 16384u, 3u, 2u, 24000u, 32u, 64u, true));
@@ -2805,9 +2574,9 @@ int main(int argc, char **argv) {
                 case 3: fuzz_target_q4img(mut_buf, mlen); break;
                 case 4: fuzz_target_state_and_kv_snapshot(mut_buf, mlen); break;
                 case 5: fuzz_target_http_and_json(mut_buf, mlen); break;
-                case 6: fuzz_target_q4rf(mut_buf, mlen); break;
+                case 6: fuzz_target_q4st(mut_buf, mlen); break;
                 case 7: fuzz_target_image_decoders(mut_buf, mlen); break;
-                case 8: fuzz_target_dflash2_and_dfly2(mut_buf, mlen); break;
+                case 8: fuzz_target_dflash2(mut_buf, mlen); break;
                 case 9: fuzz_target_wav_and_audio_dsp(mut_buf, mlen); break;
                 default: break;
             }

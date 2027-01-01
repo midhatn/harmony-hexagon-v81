@@ -35,13 +35,9 @@
 #include "sampler_neon.h"
 #include "q4_kv_snapshot.h"
 #include "q4_kv_streamer.h"
-#include "q4_allotrope_kv.h"
-#include "q4_mokv.h"
-#include "q4_stridekv.h"
 #include "thermal_guard.h"
 #include "q4_prewake.h"
 #include "q4_8gb_ace_skip.h"
-#include "q4_spec_turbo.h"
 #include "q4_v8_orchestrator.h"
 #include "../hw_quant/v4/fitq2_ref.h"
 #include "q4_effort_router.h"
@@ -2416,8 +2412,6 @@ static void test_sybil_and_scaling_fixes(void) {
         CHECK(q4_tier2_mode_from_str("trio", &tm) && tm == Q4_T2_TRIO &&
               strcmp(q4_tier2_mode_to_str(Q4_T2_TRIO), "trio") == 0,
               "#196 --tier2-mode trio parses & formats cleanly");
-        q4_tier2_gpu_t *mg = q4_tier2_gpu_create_path(512u, "/tmp/q4_missing_libOpenCL.so", false);
-        CHECK(mg == NULL, "#196 missing libOpenCL.so returns NULL gracefully (fallback to hybrid-cpu)");
         q4_tier2_gpu_stats_t gs;
         q4_tier2_gpu_get_stats(NULL, &gs);
         CHECK(gs.calls == 0 && gs.experts == 0 && !gs.zero_copy,
@@ -3003,7 +2997,7 @@ static void test_v3_fnti8_tri_engine(void) {
          *   expert 1: hot  k=8 (8,8,8)
          *   expert 2: mixed outlier (k=5, k=6, Q8_G64=40)
          * Executed together in ONE q4_tier2_eval_batch(M=2, n_jobs=3) call with 0 scalar fallbacks,
-         * and checked against tier2_gpu_cl descriptor acceptance predicate. */
+         * and checked against tier2_gpu_vk descriptor acceptance predicate. */
         const uint32_t hd = Q4_HIDDEN_SIZE;
         const uint32_t hi = 512u;
         const size_t fnt_gu_4 = (size_t)(hi / 32u) * (hd / 512u) * (64u + 1024u * 4u);
@@ -3073,38 +3067,7 @@ static void test_v3_fnti8_tri_engine(void) {
             ed_bad.down_qtype = 0xFFu;
             CHECK(cpu_ok, "#250 tier2_neon supports heterogeneous V35_zipf_12g (k=4, k=8, Q8_G64=40)");
             CHECK(gpu_ok && !q4_tier2_gpu_supports_desc(&ed_bad, hi) && !q4_tier2_gpu_supports_desc(&eds[0], 32u),
-                  "#250 tier2_gpu_cl accepts heterogeneous V35_zipf_12g (k=4, k=8, Q8_G64=40) & rejects invalid");
-
-            /* GPU/T2: big.LITTLE fast-core selector & OpenCL DP4A/LDS/SG64/FWHT bitmask checks */
-            {
-                const uint32_t sm_het[8]  = { 600u, 600u, 600u, 647u, 647u, 647u, 1024u, 1024u };
-                const uint32_t sm_840[8]  = { 760u, 760u, 760u, 760u, 760u, 760u, 1024u, 1024u };
-                const uint32_t sm_hom[4]  = { 1024u, 1024u, 1024u, 1024u };
-                CHECK(q4_tier2_gpu_select_fast_cores_mask(sm_het, 8u) == 0xC0ULL,
-                      "tier2_gpu_cl fast-core selector isolates prime cluster on big.LITTLE (600/647/1024)");
-                CHECK(q4_tier2_gpu_select_fast_cores_mask(sm_840, 8u) == 0ULL &&
-                      q4_tier2_gpu_select_fast_cores_mask(sm_hom, 4u) == 0ULL,
-                      "tier2_gpu_cl fast-core selector leaves balanced/homogeneous clusters untouched");
-                bool fwht_idx_ok = true;
-                for (uint32_t bs = 32u; bs <= 128u; bs <<= 1) {
-                    uint32_t half_bs = bs >> 1;
-                    for (uint32_t h = 1u; h < bs; h <<= 1) {
-                        uint32_t mask = h - 1u;
-                        for (uint32_t k = 0u; k < half_bs; k++) {
-                            if (((k & ~mask) << 1) != (k / h) * (h << 1) || (k & mask) != (k % h)) {
-                                fwht_idx_ok = false;
-                            }
-                        }
-                    }
-                }
-                const char *cl_src = q4_tier2_gpu_kernel_source();
-                CHECK(fwht_idx_ok && cl_src != NULL &&
-                      strstr(cl_src, "dot_acc_sat_4x8packed_ss_int") != NULL &&
-                      strstr(cl_src, "dot_acc_sat_4x8packed_us_int") != NULL &&
-                      strstr(cl_src, "__local uint  lx_u32[512]") != NULL &&
-                      strstr(cl_src, "Q4_CL_SG64") != NULL,
-                      "tier2_gpu_cl DP4A + LDS activation cache + SG64 + division-free FWHT invariants");
-            }
+                  "#250 tier2_gpu_vk accepts heterogeneous V35_zipf_12g (k=4, k=8, Q8_G64=40) & rejects invalid");
 
             float rwh[6] = { 0.45f, 0.35f, 0.20f, 0.30f, 0.40f, 0.30f };
             q4_tier2_job_t jobs[3] = {
@@ -9343,172 +9306,8 @@ static void test_wave10_prefill_gpu_fitq32(void) {
         q4_expert_desc_t bad; memset(&bad, 0, sizeof(bad));
         bad.layout_mode = Q4_LAYOUT_HVX_FITQ32;
         bad.gate_qtype = Q4_QT_HVX_Q8_G64; bad.up_qtype = Q4_QT_HVX_FITQ_T2; bad.down_qtype = Q4_QT_HVX_FITQ_T2;
-        const char *fsrc = q4_tier2_gpu_fitq_kernel_source();
-        const char *gu_def_p = fsrc ? strstr(fsrc, "#define DEFINE_FQ_GU_T2") : NULL;
-        const char *gu_gen_p = fsrc ? strstr(fsrc, "t2_fitq_gu_gen") : NULL;
-        const char *dn_def_p = fsrc ? strstr(fsrc, "#define DEFINE_FQ_DOWN_T2") : NULL;
-        const char *dn_epi_p = fsrc ? strstr(fsrc, "t2_fitq_down_epilogue") : NULL;
-        /* Verify 100% pure-INT32 t2 GU & Down kernels: ZERO FP16/FWHT epilogue inside DEFINE_FQ_{GU,DOWN}_T2! */
-        const char *gu_f16   = gu_def_p ? strstr(gu_def_p, "fq_f16_to_f32_exact") : NULL;
-        const char *dn_f16   = dn_def_p ? strstr(dn_def_p, "fq_f16_to_f32_exact") : NULL;
-        CHECK(all_ok && !q4_tier2_gpu_supports_desc(&bad, 512u) &&
-              fsrc != NULL &&
-              strstr(fsrc, "t2_fitq_quant_x") != NULL &&
-              gu_def_p != NULL && gu_gen_p != NULL &&
-              strstr(fsrc, "DEFINE_FQ_GU_T2(1)") != NULL &&
-              strstr(fsrc, "DEFINE_FQ_GU_T2(2)") != NULL &&
-              strstr(fsrc, "DEFINE_FQ_GU_T2(3)") != NULL &&
-              strstr(fsrc, "DEFINE_FQ_GU_T2(4)") != NULL &&
-              (gu_f16 == NULL || gu_f16 > gu_gen_p) &&
-              strstr(fsrc, "t2_fitq_swiglu_quant") != NULL &&
-              dn_def_p != NULL && dn_epi_p != NULL &&
-              strstr(fsrc, "DEFINE_FQ_DOWN_T2(1)") != NULL &&
-              strstr(fsrc, "DEFINE_FQ_DOWN_T2(2)") != NULL &&
-              strstr(fsrc, "DEFINE_FQ_DOWN_T2(3)") != NULL &&
-              strstr(fsrc, "DEFINE_FQ_DOWN_T2(4)") != NULL &&
-              (dn_f16 == NULL || dn_f16 > dn_epi_p) &&
-              strstr(fsrc, "t2_fitq_down_gen") != NULL &&
-              strstr(fsrc, "t2_fitq_reduce_y") != NULL &&
-              strstr(fsrc, "dot_acc_sat_4x8packed_ss_int") != NULL &&
-              strstr(fsrc, "convert_half4") == NULL &&
-              strstr(fsrc, "__attribute__((packed))") == NULL &&
-              strstr(fsrc, "ly[512u]") == NULL,
-              "#582 Wave-10F pure-INT32 K_SPLIT=4 DEFINE_FQ_{GU,DOWN}_T2(1..4) + fused epilogue audit (0 epilogue GPRs in t2 GEMM, 0 convert_half4, 2KB LDS)");
-    }
-
-    /* 3. K=64 cw[] 64-token active extraction + exact unsigned-u8 parity across ALL 4 FITQ32 codes,
-     * nt in {1,2,3,4,5}, rot_out in {1,128}, AND mixed t2+t4 experts in the same layer! */
-    {
-        uint64_t rng = 0x5680F170A55A1234ULL;
-        const uint32_t K = 64u;
-        const uint32_t N_EXP = 6u;
-        float *x_in   = (float *)calloc((size_t)K * 2048u, sizeof(float));
-        float *cw     = (float *)calloc((size_t)N_EXP * (size_t)K, sizeof(float));
-        float *y_got  = (float *)calloc((size_t)K * 2048u, sizeof(float));
-        float *y_ref  = (float *)calloc((size_t)K * 2048u, sizeof(float));
-        CHECK(x_in && cw && y_got && y_ref, "#568 alloc K=64 FITQ32 parity buffers");
-
-        for (uint32_t i = 0u; i < K * 2048u; i++) {
-            x_in[i] = ((float)(int32_t)((w10_xorshift64(&rng) % 2001u) - 1000u)) * 0.002f;
-        }
-        uint8_t gu_ins[256], gu_os[64], dn_ins[64], dn_os[256];
-        for (uint32_t i = 0u; i < 256u; i++) gu_ins[i] = (uint8_t)w10_xorshift64(&rng);
-        for (uint32_t i = 0u; i < 64u;  i++) gu_os[i]  = (uint8_t)w10_xorshift64(&rng);
-        for (uint32_t i = 0u; i < 64u;  i++) dn_ins[i] = (uint8_t)w10_xorshift64(&rng);
-        for (uint32_t i = 0u; i < 256u; i++) dn_os[i]  = (uint8_t)w10_xorshift64(&rng);
-
-        const uint16_t qt_map[4] = {
-            Q4_QT_HVX_FITQ_T2, Q4_QT_HVX_FITQ_T2P5, Q4_QT_HVX_FITQ_T3, Q4_QT_HVX_FITQ_T4
-        };
-        /* 6 experts in one layer: pure t2/t2p5/t3/t4 + 2 mixed t2+t4 experts, covering nt={1,2,3,4,5} & rot_out={1,128}! */
-        const uint16_t exp_codes[6][3] = {
-            { 0u, 0u, 0u }, /* e0: pure t2   (nt=1, rot_out=128) */
-            { 1u, 1u, 1u }, /* e1: pure t2p5 (nt=2, rot_out=1)   */
-            { 2u, 2u, 2u }, /* e2: pure t3   (nt=3, rot_out=128) */
-            { 3u, 3u, 3u }, /* e3: pure t4   (nt=4, rot_out=1)   */
-            { 0u, 3u, 0u }, /* e4: mixed g=t2/u=t4/d=t2 (nt=5, rot_out=128/1/128) */
-            { 3u, 0u, 3u }  /* e5: mixed g=t4/u=t2/d=t4 (nt=4, rot_out=128/128/1) */
-        };
-        const uint16_t exp_rots[6][3] = {
-            { 128u, 128u, 128u },
-            {   1u,   1u,   1u },
-            { 128u, 128u, 128u },
-            {   1u,   1u, 128u },
-            { 128u,   1u, 128u },
-            { 128u, 128u,   1u }
-        };
-        const uint32_t active_cnt[6] = { 1u, 2u, 3u, 4u, 5u, 4u };
-        const uint32_t active_toks[6][5] = {
-            { 33u,  0u,  0u,  0u,  0u },
-            {  5u, 55u,  0u,  0u,  0u },
-            { 19u, 41u, 63u,  0u,  0u },
-            {  0u, 31u, 48u, 60u,  0u },
-            {  2u, 17u, 32u, 47u, 63u },
-            {  7u, 28u, 39u, 62u,  0u }
-        };
-
-        uint8_t *blobs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
-        q4_expert_desc_t eds[6];
-        q4_tier2_job_t jobs[6];
-        memset(eds, 0, sizeof(eds));
-        memset(jobs, 0, sizeof(jobs));
-
-        for (uint32_t ei = 0u; ei < N_EXP; ei++) {
-            const uint16_t gc = exp_codes[ei][0], uc = exp_codes[ei][1], dc = exp_codes[ei][2];
-            const uint16_t gr = exp_rots[ei][0],  ur = exp_rots[ei][1],  dr = exp_rots[ei][2];
-            const uint8_t *go = (gr > 1u) ? gu_os : NULL;
-            const uint8_t *uo = (ur > 1u) ? gu_os : NULL;
-            const uint8_t *do_s = (dr > 1u) ? dn_os : NULL;
-            uint32_t g_sz = w10_build_ftq1_mat(NULL, 512u, 2048u, gc, 512u, gr, gu_ins, go,   &rng);
-            uint32_t u_sz = w10_build_ftq1_mat(NULL, 512u, 2048u, uc, 512u, ur, gu_ins, uo,   &rng);
-            uint32_t d_sz = w10_build_ftq1_mat(NULL, 2048u, 512u, dc, 512u, dr, dn_ins, do_s, &rng);
-            uint32_t tot  = (g_sz + u_sz + d_sz + 4095u) & ~4095u;
-            blobs[ei] = (uint8_t *)calloc(1u, tot);
-            w10_build_ftq1_mat(blobs[ei],               512u, 2048u, gc, 512u, gr, gu_ins, go,   &rng);
-            w10_build_ftq1_mat(blobs[ei] + g_sz,        512u, 2048u, uc, 512u, ur, gu_ins, uo,   &rng);
-            w10_build_ftq1_mat(blobs[ei] + g_sz + u_sz, 2048u, 512u, dc, 512u, dr, dn_ins, do_s, &rng);
-
-            eds[ei].layout_mode = Q4_LAYOUT_HVX_FITQ32;
-            eds[ei].gate_qtype  = qt_map[gc];
-            eds[ei].up_qtype    = qt_map[uc];
-            eds[ei].down_qtype  = qt_map[dc];
-            eds[ei].gate_off    = 0u;
-            eds[ei].up_off      = g_sz;
-            eds[ei].down_off    = g_sz + u_sz;
-            eds[ei].payload_bytes = g_sz + u_sz + d_sz;
-            eds[ei].total_bytes   = tot;
-
-            jobs[ei].desc          = &eds[ei];
-            jobs[ei].weights_ptr   = blobs[ei];
-            jobs[ei].mb_entry_idx  = ei;
-            jobs[ei].token_mask_lo = 0u; /* intentionally 0 to verify cw[] drives ALL K=64 tokens! */
-            jobs[ei].expert_id     = (uint16_t)(10u + ei);
-
-            for (uint32_t ti = 0u; ti < active_cnt[ei]; ti++) {
-                uint32_t tok = active_toks[ei][ti];
-                float w = 0.25f + 0.1f * (float)(ti + 1u);
-                cw[(size_t)ei * K + tok] = w;
-                float gv[512], uv[512], hv[512], dv[2048];
-                w10_ftq1_mat_u8_ref(blobs[ei] + eds[ei].gate_off, x_in + (size_t)tok * 2048u, gv);
-                w10_ftq1_mat_u8_ref(blobs[ei] + eds[ei].up_off,   x_in + (size_t)tok * 2048u, uv);
-                for (uint32_t k = 0u; k < 512u; k++) {
-                    float s = (gv[k] >= 0.0f) ? (1.0f / (1.0f + expf(-gv[k]))) : (expf(gv[k]) / (1.0f + expf(gv[k])));
-                    hv[k] = (gv[k] * s) * uv[k];
-                }
-                w10_ftq1_mat_u8_ref(blobs[ei] + eds[ei].down_off, hv, dv);
-                for (uint32_t d = 0u; d < 2048u; d++) y_ref[(size_t)tok * 2048u + d] += w * dv[d];
-            }
-        }
-
-        int rc = q4_tier2_gpu_fitq_eval_host_ref(x_in, cw, K, jobs, N_EXP, y_got);
-        double dot = 0.0, n_ref = 0.0, n_got = 0.0;
-        float max_abs = 0.0f;
-        float inactive_max = 0.0f;
-        float hi_tok_norm = 0.0f;
-        for (uint32_t t = 0u; t < K; t++) {
-            bool is_act = false;
-            for (uint32_t ei = 0u; ei < N_EXP; ei++) {
-                if (cw[(size_t)ei * K + t] != 0.0f) is_act = true;
-            }
-            for (uint32_t d = 0u; d < 2048u; d++) {
-                float r = y_ref[(size_t)t * 2048u + d];
-                float g = y_got[(size_t)t * 2048u + d];
-                float diff = fabsf(r - g);
-                if (diff > max_abs) max_abs = diff;
-                if (!is_act && fabsf(g) > inactive_max) inactive_max = fabsf(g);
-                if (t >= 32u && fabsf(g) > hi_tok_norm) hi_tok_norm = fabsf(g);
-                dot   += (double)r * (double)g;
-                n_ref += (double)r * (double)r;
-                n_got += (double)g * (double)g;
-            }
-        }
-        double cos_sim = (n_ref > 0.0 && n_got > 0.0) ? (dot / sqrt(n_ref * n_got)) : 0.0;
-        CHECK(rc == 0 && cos_sim >= 0.9999999 && max_abs <= 1e-5f &&
-              inactive_max == 0.0f && hi_tok_norm > 1e-3f,
-              "#582 Wave-10F K_SPLIT=4 FITQ32 (t2/t2p5/t3/t4 + mixed t2+t4, nt=1..5, rot_out=1|128, K=64) matches u8 ref (cos>=0.9999999, max_abs<=1e-5)");
-
-        for (uint32_t ei = 0u; ei < N_EXP; ei++) free(blobs[ei]);
-        free(x_in); free(cw); free(y_got); free(y_ref);
+        CHECK(all_ok && !q4_tier2_gpu_supports_desc(&bad, 512u),
+              "#582 FITQ32 descriptor predicate accepts valid t2..t4 & rejects invalid qtype/inter");
     }
 
     /* 4. Null-guard check on q4_ecache_bind_prefill_gpu */
@@ -9517,14 +9316,7 @@ static void test_wave10_prefill_gpu_fitq32(void) {
 
     /* 5. Wave-10E/F: slab policy + max_strip parser + 128-bit in_signs hash + 17-stage prof enum */
     {
-        CHECK(strcmp(q4_tier2_gpu_parse_slab_policy(NULL),      "iocoh")   == 0 &&
-              strcmp(q4_tier2_gpu_parse_slab_policy(""),        "iocoh")   == 0 &&
-              strcmp(q4_tier2_gpu_parse_slab_policy("iocoh"),   "iocoh")   == 0 &&
-              strcmp(q4_tier2_gpu_parse_slab_policy("wb"),      "wb")      == 0 &&
-              strcmp(q4_tier2_gpu_parse_slab_policy("uc"),      "uc")      == 0 &&
-              strcmp(q4_tier2_gpu_parse_slab_policy("hostptr"), "hostptr") == 0 &&
-              strcmp(q4_tier2_gpu_parse_slab_policy("invalid"), "iocoh")   == 0 &&
-              q4_tier2_gpu_parse_max_strip(NULL)   == 4u &&
+        CHECK(q4_tier2_gpu_parse_max_strip(NULL)   == 4u &&
               q4_tier2_gpu_parse_max_strip("")     == 4u &&
               q4_tier2_gpu_parse_max_strip("1")    == 1u &&
               q4_tier2_gpu_parse_max_strip("2")    == 2u &&
@@ -9581,13 +9373,13 @@ static void test_wave11a_vulkan_fitq32(void) {
           strcmp(q4_tier2_gpu_parse_backend("auto"),    "auto")   == 0 &&
           strcmp(q4_tier2_gpu_parse_backend("vulkan"),  "vulkan") == 0 &&
           strcmp(q4_tier2_gpu_parse_backend("vk"),      "vulkan") == 0 &&
-          strcmp(q4_tier2_gpu_parse_backend("opencl"),  "opencl") == 0 &&
-          strcmp(q4_tier2_gpu_parse_backend("cl"),      "opencl") == 0 &&
+          strcmp(q4_tier2_gpu_parse_backend("opencl"),  "auto")   == 0 &&
+          strcmp(q4_tier2_gpu_parse_backend("cl"),      "auto")   == 0 &&
           strcmp(q4_tier2_gpu_parse_backend("off"),     "off")    == 0 &&
           strcmp(q4_tier2_gpu_parse_backend("none"),    "off")    == 0 &&
           strcmp(q4_tier2_gpu_parse_backend("0"),       "off")    == 0 &&
           strcmp(q4_tier2_gpu_parse_backend("unknown"), "auto")   == 0,
-          "#601 Wave-11A HARMONY_GPU_BACKEND parser handles auto|vulkan|vk|opencl|cl|off|none|0");
+          "#601 Wave-11A HARMONY_GPU_BACKEND parser handles auto|vulkan|vk|off|none|0 (legacy opencl->auto)");
 
     {
         const char *prev = getenv("HARMONY_GPU_BACKEND");
@@ -20494,12 +20286,6 @@ static void test_v200_qwen4_host_wave(void) {
 
     /* 5. #1191 Adreno fma()->mad() Zero-fma Audit & #1222 Anemll v0.1.5 D0.5 Hot-Cache Hysteresis Gate */
     {
-        const char *ksrc  = q4_tier2_gpu_kernel_source();
-        const char *fksrc = q4_tier2_gpu_fitq_kernel_source();
-        CHECK(ksrc != NULL && strstr(ksrc, "fma(") == NULL && strstr(ksrc, "mad(") != NULL &&
-              fksrc != NULL && strstr(fksrc, "fma(") == NULL,
-              "v2.0 #1191 tier2_gpu_cl OpenCL kernels contain 0 fma() calls & use Adreno native mad()");
-
         q4_d05_hot_gate_t hg;
         q4_d05_hot_gate_init(&hg);
         CHECK(!q4_d05_hot_gate_is_paused(&hg) && fabs(hg.ema_misses - Q4_D05_HOT_GATE_INIT_EMA) < 1e-6,
@@ -31505,690 +31291,6 @@ static void test_v323_1718_eg_b10_b11(void) {
     }
 }
 
-static uint32_t t1744_crc32_upd(uint32_t crc, const uint8_t *data, size_t len) {
-    uint32_t c = ~crc;
-    for (size_t i = 0u; i < len; i++) {
-        c ^= (uint32_t)data[i];
-        for (uint32_t b = 0u; b < 8u; b++) {
-            uint32_t m = (uint32_t)(-(int32_t)(c & 1u));
-            c = (c >> 1) ^ (0xEDB88320u & m);
-        }
-    }
-    return ~c;
-}
-
-static uint32_t t1744_hdr_crc32(const uint8_t *hdr_bytes) {
-    static const uint8_t z4[4] = { 0u, 0u, 0u, 0u };
-    uint32_t c = 0u;
-    c = t1744_crc32_upd(c, hdr_bytes, 24u);
-    c = t1744_crc32_upd(c, z4, 4u);
-    c = t1744_crc32_upd(c, hdr_bytes + 28u, Q4DY_HEADER_BYTES - 28u);
-    return c;
-}
-
-typedef struct {
-    uint8_t         *buf;
-    size_t           cap;
-    size_t           len;
-    q4_tensor_desc_t descs[96];
-    uint32_t         n_descs;
-} t1744_q4dy_bld_t;
-
-static bool t1744_b_grow(t1744_q4dy_bld_t *b, size_t need) {
-    if (need <= b->cap) return true;
-    size_t nc = (need > b->cap * 2u) ? (need + 65536u) : (b->cap * 2u);
-    uint8_t *nb = (uint8_t *)realloc(b->buf, nc);
-    if (!nb) return false;
-    memset(nb + b->cap, 0, nc - b->cap);
-    b->buf = nb;
-    b->cap = nc;
-    return true;
-}
-
-static void t1744_b_pad(t1744_q4dy_bld_t *b, size_t align) {
-    size_t nl = (b->len + align - 1u) & ~(align - 1u);
-    if (!t1744_b_grow(b, nl)) return;
-    memset(b->buf + b->len, 0, nl - b->len);
-    b->len = nl;
-}
-
-static void t1744_b_add_f32(t1744_q4dy_bld_t *b, uint16_t tid, uint16_t lid,
-                            const float *src, uint32_t d0, uint32_t d1,
-                            uint8_t n_dims) {
-    const uint32_t ne = d0 * (d1 ? d1 : 1u);
-    t1744_b_pad(b, 128u);
-    uint64_t off = (uint64_t)b->len;
-    size_t raw_b = (size_t)ne * sizeof(float);
-    if (!t1744_b_grow(b, b->len + raw_b)) return;
-    memcpy(b->buf + b->len, src, raw_b);
-    b->len += raw_b;
-    t1744_b_pad(b, 128u);
-    uint64_t pad_b = (uint64_t)b->len - off;
-
-    q4_tensor_desc_t d;
-    memset(&d, 0, sizeof(d));
-    d.file_offset = off;
-    d.byte_size   = pad_b;
-    d.dims[0]     = d0;
-    d.dims[1]     = d1 ? d1 : 1u;
-    d.dims[2]     = 1u;
-    d.dims[3]     = 1u;
-    d.crc32       = t1744_crc32_upd(0u, b->buf + off, (size_t)pad_b);
-    d.tensor_id   = tid;
-    d.layer_id    = lid;
-    d.qtype       = Q4_QT_F32;
-    d.layout_mode = Q4_LAYOUT_ROW_MAJOR;
-    d.n_dims      = n_dims;
-    d.group_size  = 1u;
-    if (b->n_descs < 96u) b->descs[b->n_descs++] = d;
-}
-
-static void t1744_fill_f32(float *dst, size_t n, float scale, float bias, uint32_t *rng) {
-    for (size_t i = 0u; i < n; i++) {
-        *rng = (*rng) * 1664525u + 1013904223u;
-        dst[i] = bias + ((float)(int16_t)((*rng) >> 16)) * (scale / 32768.0f);
-    }
-}
-
-/* Build a complete, CRC-valid 73-tensor AKTOR_DFLY2_QSA_5L Q4DY container in RAM */
-static uint8_t *t1744_build_aktor_q4dy(uint32_t H, uint32_t INTER, uint32_t C_INTER,
-                                       uint32_t NHQ, uint32_t NHKV, uint32_t HD,
-                                       uint32_t ROTD, uint32_t V, size_t *out_len) {
-    const uint32_t NL    = 5u;
-    const uint32_t OIN   = NHQ * HD;
-    const uint32_t QOUT  = 2u * OIN;
-    const uint32_t KVOUT = NHKV * HD;
-    const size_t dir_pad = ((73u * sizeof(q4_tensor_desc_t)) + 4095u) & ~(size_t)4095u;
-
-    t1744_q4dy_bld_t b;
-    memset(&b, 0, sizeof(b));
-    b.cap = 1024u * 1024u;
-    b.buf = (uint8_t *)calloc(1u, b.cap);
-    if (!b.buf) return NULL;
-    b.len = Q4DY_HEADER_BYTES + dir_pad;
-
-    size_t max_el = (size_t)QOUT * 2u * H;
-    if ((size_t)INTER * H > max_el) max_el = (size_t)INTER * H;
-    if ((size_t)C_INTER * 2u * H > max_el) max_el = (size_t)C_INTER * 2u * H;
-    float *tmp = (float *)malloc(max_el * sizeof(float));
-    if (!tmp) { free(b.buf); return NULL; }
-
-    uint32_t rng = 0x1744DF21u;
-    /* Global MTP fusion (4 tensors: 150..153) */
-    t1744_fill_f32(tmp, (size_t)H * 2u * H, 0.08f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 150u, Q4_LAYER_GLOBAL, tmp, 2u * H, H, 2u);
-    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
-    t1744_b_add_f32(&b, 151u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
-    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
-    t1744_b_add_f32(&b, 152u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
-    t1744_fill_f32(tmp, H, 0.15f, 0.1f, &rng);
-    t1744_b_add_f32(&b, 153u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
-
-    /* 5 Flat QSA-Shared Layers (5 * 11 = 55 tensors: 170..180) */
-    for (uint32_t l = 0u; l < NL; l++) {
-        t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
-        t1744_b_add_f32(&b, 170u, (uint16_t)l, tmp, H, 1u, 1u);
-        t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
-        t1744_b_add_f32(&b, 171u, (uint16_t)l, tmp, H, 1u, 1u);
-        t1744_fill_f32(tmp, (size_t)QOUT * H, 0.07f, 0.0f, &rng);
-        t1744_b_add_f32(&b, 172u, (uint16_t)l, tmp, H, QOUT, 2u);
-        t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
-        t1744_b_add_f32(&b, 173u, (uint16_t)l, tmp, H, KVOUT, 2u);
-        t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
-        t1744_b_add_f32(&b, 174u, (uint16_t)l, tmp, H, KVOUT, 2u);
-        t1744_fill_f32(tmp, (size_t)H * OIN, 0.07f, 0.0f, &rng);
-        t1744_b_add_f32(&b, 175u, (uint16_t)l, tmp, OIN, H, 2u);
-        t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
-        t1744_b_add_f32(&b, 176u, (uint16_t)l, tmp, HD, 1u, 1u);
-        t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
-        t1744_b_add_f32(&b, 177u, (uint16_t)l, tmp, HD, 1u, 1u);
-        t1744_fill_f32(tmp, (size_t)INTER * H, 0.06f, 0.0f, &rng);
-        t1744_b_add_f32(&b, 178u, (uint16_t)l, tmp, H, INTER, 2u);
-        t1744_fill_f32(tmp, (size_t)INTER * H, 0.06f, 0.0f, &rng);
-        t1744_b_add_f32(&b, 179u, (uint16_t)l, tmp, H, INTER, 2u);
-        t1744_fill_f32(tmp, (size_t)H * INTER, 0.06f, 0.0f, &rng);
-        t1744_b_add_f32(&b, 180u, (uint16_t)l, tmp, INTER, H, 2u);
-    }
-
-    /* Pre-corr norm + Stage C HiddenStatesCorrectionQSA + ConfidenceHead (14 tensors) */
-    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
-    t1744_b_add_f32(&b, 154u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
-    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
-    t1744_b_add_f32(&b, 200u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
-    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
-    t1744_b_add_f32(&b, 201u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
-    t1744_fill_f32(tmp, (size_t)C_INTER * 2u * H, 0.07f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 203u, Q4_LAYER_GLOBAL, tmp, 2u * H, C_INTER, 2u);
-    t1744_fill_f32(tmp, (size_t)C_INTER * 2u * H, 0.07f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 204u, Q4_LAYER_GLOBAL, tmp, 2u * H, C_INTER, 2u);
-    t1744_fill_f32(tmp, (size_t)H * C_INTER, 0.07f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 209u, Q4_LAYER_GLOBAL, tmp, C_INTER, H, 2u);
-    t1744_fill_f32(tmp, (size_t)OIN * 2u * H, 0.07f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 210u, Q4_LAYER_GLOBAL, tmp, 2u * H, OIN, 2u);
-    t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 211u, Q4_LAYER_GLOBAL, tmp, H, KVOUT, 2u);
-    t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 212u, Q4_LAYER_GLOBAL, tmp, H, KVOUT, 2u);
-    t1744_fill_f32(tmp, (size_t)H * OIN, 0.07f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 213u, Q4_LAYER_GLOBAL, tmp, OIN, H, 2u);
-    t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
-    t1744_b_add_f32(&b, 214u, Q4_LAYER_GLOBAL, tmp, HD, 1u, 1u);
-    t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
-    t1744_b_add_f32(&b, 215u, Q4_LAYER_GLOBAL, tmp, HD, 1u, 1u);
-    t1744_fill_f32(tmp, H, 0.25f, 0.0f, &rng);
-    t1744_b_add_f32(&b, 155u, Q4_LAYER_GLOBAL, tmp, H, 1u, 2u);
-    tmp[0] = 0.2f;
-    t1744_b_add_f32(&b, 156u, Q4_LAYER_GLOBAL, tmp, 1u, 1u, 1u);
-    free(tmp);
-
-    t1744_b_pad(&b, 4096u);
-    memcpy(b.buf + Q4DY_HEADER_BYTES, b.descs, (size_t)b.n_descs * sizeof(q4_tensor_desc_t));
-
-    q4_dfly2_host_hdr_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic                   = Q4_MAGIC_DFLY2;
-    hdr.version                 = Q4DY_FORMAT_VERSION;
-    hdr.header_bytes            = Q4DY_HEADER_BYTES;
-    hdr.flags                   = Q4DY_FLAG_NORMS_PREFOLDED | Q4DY_FLAG_HAS_CRC32 |
-                                  Q4DY_FLAG_USE_OUTPUT_GATE | Q4DY_FLAG_HAS_CONFIDENCE_HEAD;
-    hdr.total_file_bytes        = (uint64_t)b.len;
-    hdr.default_layout_mode     = Q4_LAYOUT_ROW_MAJOR;
-    hdr.variant_id              = Q4_DFLY2_VARIANT_AKTOR_5L;
-    hdr.n_layers                = NL;
-    hdr.hidden_size             = H;
-    hdr.intermediate_size       = INTER;
-    hdr.correction_inter_size   = C_INTER;
-    hdr.n_heads_q               = NHQ;
-    hdr.n_heads_kv              = NHKV;
-    hdr.head_dim                = HD;
-    hdr.rotary_dim              = ROTD;
-    hdr.hc_count                = 1u;
-    hdr.block_size              = Q4_DFLY2_BLOCK_SIZE;
-    hdr.n_draft_tokens          = Q4_DFLY2_MAX_DRAFT;
-    hdr.vocab_size              = V;
-    hdr.mask_token_id           = V - 2u;
-    hdr.n_qsa_kv_layers         = NL;
-    hdr.correction_kv_layer     = 39u;
-    hdr.qsa_kv_layer_ids[0]     = 23u;
-    hdr.qsa_kv_layer_ids[1]     = 27u;
-    hdr.qsa_kv_layer_ids[2]     = 31u;
-    hdr.qsa_kv_layer_ids[3]     = 35u;
-    hdr.qsa_kv_layer_ids[4]     = 39u;
-    hdr.rope_theta              = 10000000.0;
-    hdr.rms_norm_eps            = 1e-6f;
-    hdr.attn_scale              = 1.0f / sqrtf((float)HD);
-    hdr.has_confidence_head     = 1u;
-    hdr.norms_prefolded_plus_one = 1u;
-    hdr.tensor_dir_off          = Q4DY_HEADER_BYTES;
-    hdr.tensor_count            = b.n_descs;
-    hdr.payload_crc32           = t1744_crc32_upd(0u, b.buf + Q4DY_HEADER_BYTES,
-                                                  b.len - Q4DY_HEADER_BYTES);
-    memcpy(b.buf, &hdr, sizeof(hdr));
-    hdr.header_crc32 = t1744_hdr_crc32(b.buf);
-    memcpy(b.buf, &hdr, sizeof(hdr));
-
-    if (out_len) *out_len = b.len;
-    return b.buf;
-}
-
-#if defined(Q4_USE_DSP_HOST_REF)
-typedef struct {
-    const float *k_all;
-    const float *v_all;
-    uint32_t     n_kv;
-    uint32_t     hd;
-} t1744_mock_kv_t;
-
-static int t1744_kv_load_cb(void *user, uint32_t slot, uint32_t pos, uint32_t kh,
-                            float *k_out, float *v_out) {
-    const t1744_mock_kv_t *kv = (const t1744_mock_kv_t *)user;
-    if (!kv || slot < 5u || slot >= 10u || pos >= kv->n_kv || kh >= 2u) return Q4_ERR_INVALID_ARG;
-    const uint32_t tap = slot - 5u;
-    const size_t off = (((size_t)tap * kv->n_kv + pos) * 2u + kh) * kv->hd;
-    memcpy(k_out, kv->k_all + off, (size_t)kv->hd * sizeof(float));
-    memcpy(v_out, kv->v_all + off, (size_t)kv->hd * sizeof(float));
-    return Q4_OK;
-}
-#endif
-
-static void test_v324_1744_eg_b5_dfly2(void) {
-    printf("[test_v324_1744_eg_b5_dfly2]\n");
-
-    /* ---- 1. ABI Constants, Spec Mode Parsers & Shortlist-M Bounds ---- */
-    {
-        q4_engine_config_t def_cfg;
-        q4_engine_config_default(&def_cfg);
-        q4_spec_mode_t sm1 = Q4_SPEC_OFF, sm2 = Q4_SPEC_OFF;
-        CHECK(Q4_DSP_CAP_DFLY2 == (1u << 24) &&
-              (Q4_DSP_CAP_DFLY2 & Q4_DSP_CAP_HC_FFN_PREFETCH) == 0u &&
-              Q4_OP_DFLY2_LOAD == 27u &&
-              Q4_OP_DFLY2_DRAFT == 28u &&
-              Q4_DFLY2_LOAD_VERIFY_CRC == 1ULL &&
-              Q4_MAGIC_DFLY2 == 0x59443451u &&
-              sizeof(q4_dfly2_host_hdr_t) == 4096u &&
-              Q4_DFLY2_AUTO_CROSSOVER_POS == 32768u &&
-              q4_spec_from_str("dfly2", &sm1) && sm1 == Q4_SPEC_DFLY2 &&
-              q4_spec_from_str("q4dy", &sm2) && sm2 == Q4_SPEC_DFLY2 &&
-              strcmp(q4_spec_to_str(Q4_SPEC_DFLY2), "dfly2") == 0 &&
-              def_cfg.dfly2_path == NULL &&
-              def_cfg.dfly2_shortlist_m == 64u &&
-              !def_cfg.dfly2_shortlist_m_explicit &&
-              q4_parse_dfly2_shortlist_m(NULL,    64u) == 64u &&
-              q4_parse_dfly2_shortlist_m("32",    64u) == 32u &&
-              q4_parse_dfly2_shortlist_m("128",   64u) == 128u &&
-              q4_parse_dfly2_shortlist_m("16",    64u) == 32u &&
-              q4_parse_dfly2_shortlist_m("256",   64u) == 128u &&
-              q4_parse_dfly2_shortlist_m("bogus", 64u) == 64u,
-              "#1744 EG-B5 ABI constants (CAP=1<<24, OP=27/28, 4096B Q4DY hdr), spec parser & shortlist_m [32..128]");
-    }
-
-    /* Build compact 73-tensor AKTOR_DFLY2_QSA_5L Q4DY container for header/file/href tests */
-    size_t q4dy_len = 0u;
-    uint8_t *q4dy_buf = t1744_build_aktor_q4dy(64u, 128u, 64u, 4u, 2u, 16u, 4u, 128u, &q4dy_len);
-    CHECK(q4dy_buf != NULL && q4dy_len > Q4DY_HEADER_BYTES,
-          "#1744 EG-B5 synthetic 73-tensor Q4DY container built in RAM");
-
-    /* ---- 2. Q4DY Header & File Fail-Closed Validation + Sibling Auto-Discovery ---- */
-    if (q4dy_buf) {
-        q4_dfly2_host_hdr_t h_ok;
-        memcpy(&h_ok, q4dy_buf, sizeof(h_ok));
-        CHECK(q4_dfly2_validate_header(&h_ok, (uint64_t)q4dy_len) == Q4_OK,
-              "#1744 EG-B5 valid Q4DY header passes q4_dfly2_validate_header");
-
-        q4_dfly2_host_hdr_t h_bad = h_ok;
-        h_bad.magic = 0x46443451u; /* "Q4DF" instead of "Q4DY" */
-        bool bad_magic_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
-
-        h_bad = h_ok; h_bad.version = 2u;
-        bool bad_ver_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
-
-        h_bad = h_ok; h_bad.header_bytes = 2048u;
-        bool bad_hbs_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
-
-        bool trunc_fail = (q4_dfly2_validate_header(&h_ok, (uint64_t)(q4dy_len - 1u)) != Q4_OK);
-
-        h_bad = h_ok; h_bad.variant_id = 3u;
-        bool bad_var_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
-
-        h_bad = h_ok; h_bad.hc_count = 3u;
-        bool bad_hc_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
-
-        h_bad = h_ok; h_bad.header_crc32 ^= 1u;
-        bool bad_hcrc_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
-
-        /* Non-FTZ ScaleAuditStats violation even with valid recomputed header CRC32! */
-        h_bad = h_ok; h_bad.sa_subnormal = 1u;
-        h_bad.header_crc32 = t1744_hdr_crc32((const uint8_t *)&h_bad);
-        bool bad_subnorm_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
-
-        CHECK(bad_magic_fail && bad_ver_fail && bad_hbs_fail && trunc_fail &&
-              bad_var_fail && bad_hc_fail && bad_hcrc_fail && bad_subnorm_fail,
-              "#1744 EG-B5 Q4DY fail-closed on bad magic/ver/hdr_bytes/trunc/variant/hc_count/hdr_crc/sa_subnormal");
-
-        /* Disk file open tests (valid .q4d vs bad magic vs bad payload CRC) */
-        char dirp[160], p_ok[256], p_badm[256], p_badc[256], p_m[256], p_sh[256], p_ak[256];
-        snprintf(dirp,   sizeof(dirp),   "/tmp/q4_1744_%d", (int)getpid());
-        (void)mkdir(dirp, 0755);
-        snprintf(p_ok,   sizeof(p_ok),   "%s/valid.q4d", dirp);
-        snprintf(p_badm, sizeof(p_badm), "%s/bad_magic.q4d", dirp);
-        snprintf(p_badc, sizeof(p_badc), "%s/bad_crc.q4d", dirp);
-        snprintf(p_m,    sizeof(p_m),    "%s/model.q4m", dirp);
-        snprintf(p_sh,   sizeof(p_sh),   "%s/dfly2_shisuiki_v2_hc3_w4.q4d", dirp);
-        snprintf(p_ak,   sizeof(p_ak),   "%s/dfly2_aktor_qsa_5l_w4.q4d", dirp);
-
-        FILE *f = fopen(p_ok, "wb");
-        if (f) { (void)fwrite(q4dy_buf, 1u, q4dy_len, f); fclose(f); }
-        uint8_t *corrupt = (uint8_t *)malloc(q4dy_len);
-        if (corrupt) {
-            memcpy(corrupt, q4dy_buf, q4dy_len);
-            corrupt[0] ^= 0xFFu;
-            f = fopen(p_badm, "wb");
-            if (f) { (void)fwrite(corrupt, 1u, q4dy_len, f); fclose(f); }
-            corrupt[0] ^= 0xFFu;
-            corrupt[q4dy_len - 13u] ^= 0x5Au;
-            f = fopen(p_badc, "wb");
-            if (f) { (void)fwrite(corrupt, 1u, q4dy_len, f); fclose(f); }
-            free(corrupt);
-        }
-
-        q4_engine_config_t ec;
-        q4_engine_config_default(&ec);
-        ec.cpu_ref_mode = true;
-        ec.dfly2_path = p_badm;
-        q4_engine_t *e_badm = q4_engine_open(&ec);
-        ec.dfly2_path = p_badc;
-        q4_engine_t *e_badc = q4_engine_open(&ec);
-        ec.dfly2_path = p_ok;
-        ec.dfly2_shortlist_m = 96u;
-        ec.dfly2_shortlist_m_explicit = true;
-        q4_engine_t *e_ok = q4_engine_open(&ec);
-        const q4_hw_info_t *hw_ok = e_ok ? q4_engine_hw_info(e_ok) : NULL;
-        CHECK(e_badm == NULL && e_badc == NULL && e_ok != NULL && hw_ok != NULL &&
-              q4_engine_has_dfly2(e_ok) &&
-              hw_ok->has_dfly2 &&
-              hw_ok->dfly2_variant_id == Q4_DFLY2_VARIANT_AKTOR_5L &&
-              hw_ok->dfly2_n_layers == 5u &&
-              hw_ok->dfly2_shortlist_m == 96u &&
-              hw_ok->dfly2_bytes == (uint64_t)q4dy_len,
-              "#1744 EG-B5 q4_engine_open fails closed on bad magic/payload CRC & loads valid .q4d (M=96)");
-        q4_engine_close(e_badm);
-        q4_engine_close(e_badc);
-        q4_engine_close(e_ok);
-
-        /* Sibling auto-discovery (Shisuiki > Aktor, Q4DY magic check, Q4_DFLY2=0 disable, Q4_DFLY2_PATH override) */
-        f = fopen(p_sh, "wb"); if (f) { (void)fwrite(q4dy_buf, 1u, 16u, f); fclose(f); }
-        f = fopen(p_ak, "wb"); if (f) { (void)fwrite(q4dy_buf, 1u, 16u, f); fclose(f); }
-        char res_p[512] = {0};
-        bool s1 = q4_resolve_sibling_dfly2_path(p_m, NULL, NULL, res_p, sizeof(res_p)) && strcmp(res_p, p_sh) == 0;
-        (void)unlink(p_sh);
-        bool s2 = q4_resolve_sibling_dfly2_path(p_m, NULL, NULL, res_p, sizeof(res_p)) && strcmp(res_p, p_ak) == 0;
-        /* Non-Q4DY sibling must be ignored */
-        f = fopen(p_ak, "wb"); if (f) { (void)fwrite("Q4DF0000", 1u, 8u, f); fclose(f); }
-        bool s3 = !q4_resolve_sibling_dfly2_path(p_m, NULL, NULL, res_p, sizeof(res_p));
-        /* Restore valid Aktor, then disable via env_enable="0" and override via env_path=p_ok */
-        f = fopen(p_ak, "wb"); if (f) { (void)fwrite(q4dy_buf, 1u, 16u, f); fclose(f); }
-        bool s4 = !q4_resolve_sibling_dfly2_path(p_m, NULL, "0", res_p, sizeof(res_p));
-        bool s5 = q4_resolve_sibling_dfly2_path(p_m, p_ok, NULL, res_p, sizeof(res_p)) && strcmp(res_p, p_ok) == 0;
-
-        CHECK(s1 && s2 && s3 && s4 && s5,
-              "#1744 EG-B5 q4_resolve_sibling_dfly2_path (Shisuiki>Aktor, Q4DY magic filter, Q4_DFLY2=0, Q4_DFLY2_PATH)");
-
-        (void)unlink(p_ok); (void)unlink(p_badm); (void)unlink(p_badc);
-        (void)unlink(p_sh); (void)unlink(p_ak); (void)rmdir(dirp);
-    }
-
-    /* ---- 3. Missing Q4_DSP_CAP_DFLY2 Fail-Closed Gate + Load/Unload Lifecycle ---- */
-    if (q4dy_buf) {
-        q4_engine_config_t ec;
-        q4_engine_config_default(&ec);
-        ec.cpu_ref_mode = true;
-        q4_engine_t *eng = q4_engine_open(&ec);
-        CHECK(eng != NULL, "#1744 EG-B5 open CPU-ref engine for cap gate test");
-        if (eng) {
-            q4_engine_set_mock_dfly2(eng, false);
-            int32_t tmp_toks[7] = {0};
-            CHECK(!q4_engine_supports_dfly2(eng) &&
-                  q4_engine_dfly2_load_buffer(eng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC) == Q4_ERR_BAD_OPCODE &&
-                  !q4_engine_has_dfly2(eng) &&
-                  q4_engine_dfly2_draft(eng, 1, 0u, 7u, 64u, tmp_toks, NULL, NULL, NULL) == -1,
-                  "#1744 EG-B5 fails closed (Q4_ERR_BAD_OPCODE) when Q4_DSP_CAP_DFLY2 is absent");
-
-            q4_engine_set_mock_dfly2(eng, true);
-            CHECK(q4_engine_supports_dfly2(eng) &&
-                  q4_engine_dfly2_load_buffer(eng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC) == Q4_OK &&
-                  q4_engine_has_dfly2(eng) &&
-                  q4_engine_dfly2_unload(eng) == Q4_OK &&
-                  !q4_engine_has_dfly2(eng),
-                  "#1744 EG-B5 Q4_DSP_CAP_DFLY2 load_buffer -> has_dfly2=true -> unload -> has_dfly2=false");
-            q4_engine_close(eng);
-        }
-    }
-
-    /* ---- 4. --spec auto Crossover (<32K DFlash2 / >=32K DFly2) & --spec dfly2 Lossless E2E ---- */
-    {
-        q4_hw_info_t hw_no_dy, hw_both, hw_dy_only;
-        memset(&hw_no_dy,   0, sizeof(hw_no_dy));
-        memset(&hw_both,    0, sizeof(hw_both));
-        memset(&hw_dy_only, 0, sizeof(hw_dy_only));
-        hw_no_dy.has_dflash2   = true;  hw_no_dy.has_mtp = true;  hw_no_dy.has_dfly2 = false;
-        hw_both.has_dflash2    = true;  hw_both.has_mtp  = true;  hw_both.has_dfly2  = true;
-        hw_dy_only.has_dflash2 = false; hw_dy_only.has_mtp = true; hw_dy_only.has_dfly2 = true;
-
-        /* A. No DFly2 loaded -> 0-byte diff pass-through */
-        uint32_t dn = 7u;
-        bool tree = false;
-        CHECK(q4_spec_resolve_auto_dfly2_crossover(&hw_no_dy, 65536u, Q4_SPEC_DFLASH2, &dn, &tree) == Q4_SPEC_DFLASH2 &&
-              tree &&
-              q4_spec_resolve_auto_dfly2_crossover(&hw_no_dy, 65536u, Q4_SPEC_MTP,     &dn, &tree) == Q4_SPEC_MTP &&
-              !tree &&
-              q4_spec_resolve_auto_dfly2_crossover(&hw_no_dy, 65536u, Q4_SPEC_OFF,     &dn, &tree) == Q4_SPEC_OFF,
-              "#1744 EG-B5 --spec auto crossover is strict no-op when DFly2 is NOT loaded");
-
-        /* B. Both DFlash2 + DFly2 loaded -> <32768 DFlash2 + Astra-Tree, >=32768 zero-KV DFly2 */
-        uint32_t dn0 = 7u, dn32m1 = 7u, dn32 = 7u, dn64 = 12u;
-        bool t0 = false, t32m1 = false, t32 = true, t64 = true;
-        CHECK(q4_spec_resolve_auto_dfly2_crossover(&hw_both, 0u,     Q4_SPEC_DFLASH2, &dn0,    &t0)    == Q4_SPEC_DFLASH2 && t0 &&
-              q4_spec_resolve_auto_dfly2_crossover(&hw_both, 32767u, Q4_SPEC_DFLASH2, &dn32m1, &t32m1) == Q4_SPEC_DFLASH2 && t32m1 &&
-              q4_spec_resolve_auto_dfly2_crossover(&hw_both, 32768u, Q4_SPEC_DFLASH2, &dn32,   &t32)   == Q4_SPEC_DFLY2   && !t32 && dn32 == 7u &&
-              q4_spec_resolve_auto_dfly2_crossover(&hw_both, 65536u, Q4_SPEC_DFLASH2, &dn64,   &t64)   == Q4_SPEC_DFLY2   && !t64 && dn64 == 7u,
-              "#1744 EG-B5 --spec auto (both loaded): pos<32768 -> DFlash2+Astra-Tree, pos>=32768 -> DFly2 (dn capped <=7)");
-
-        /* C. Only DFly2 loaded -> q4_spec_auto_choose & crossover route directly to DFly2 across all positions */
-        q4_spec_mode_t auto_m = Q4_SPEC_OFF;
-        uint32_t auto_dn = 0u;
-        q4_spec_auto_choose(&hw_dy_only, 95.0, 0.70, &auto_m, &auto_dn);
-        uint32_t dno0 = 7u, dno64 = 7u;
-        bool to0 = true, to64 = true;
-        CHECK(auto_m == Q4_SPEC_DFLY2 && auto_dn == 7u &&
-              q4_spec_resolve_auto_dfly2_crossover(&hw_dy_only, 0u,     Q4_SPEC_DFLY2, &dno0,  &to0)  == Q4_SPEC_DFLY2 && !to0 &&
-              q4_spec_resolve_auto_dfly2_crossover(&hw_dy_only, 65536u, Q4_SPEC_DFLY2, &dno64, &to64) == Q4_SPEC_DFLY2 && !to64,
-              "#1744 EG-B5 --spec auto (DFly2 only): auto_choose + crossover route directly to DFly2 at pos=0..65536");
-
-        /* D. End-to-end q4_generate lossless verification:
-         *    --spec off vs --spec dfly2 vs --spec dflash2 (0-regression) vs --spec auto (<32K -> >=32K crossover!) */
-        q4_engine_config_t ec;
-        q4_engine_config_default(&ec);
-        ec.cpu_ref_mode = true;
-        q4_engine_t *e_off   = q4_engine_open(&ec);
-        q4_engine_t *e_dy    = q4_engine_open(&ec);
-        q4_engine_t *e_stoch = q4_engine_open(&ec);
-        q4_engine_t *e_df2   = q4_engine_open(&ec);
-        q4_engine_t *e_auto_lo = q4_engine_open(&ec);
-        q4_engine_t *e_auto_hi = q4_engine_open(&ec);
-        q4_engine_t *e_off_hi  = q4_engine_open(&ec);
-        if (e_off && e_dy && e_stoch && e_df2 && e_auto_lo && e_auto_hi && e_off_hi && q4dy_buf) {
-            q4_engine_set_mock_dfly2(e_dy,      true);
-            q4_engine_set_mock_dfly2(e_stoch,   true);
-            q4_engine_set_mock_dfly2(e_auto_lo, true);
-            q4_engine_set_mock_dfly2(e_auto_hi, true);
-            q4_engine_set_mock_dfly2(e_df2,     false);
-
-            const int32_t prompt[6] = { 10, 20, 30, 40, 50, 60 };
-            q4_gen_params_t gp_off, gp_dy, gp_auto, gp_st, gp_df2;
-            q4_gen_params_default(&gp_off);
-            gp_off.spec_mode          = Q4_SPEC_OFF;
-            gp_off.max_tokens         = 16;
-            gp_off.ignore_eos         = true;
-            gp_off.sample.temperature = 0.0f;
-            gp_off.sample.top_k       = 1;
-
-            gp_dy            = gp_off;
-            gp_dy.spec_mode  = Q4_SPEC_DFLY2;
-            gp_dy.draft_n    = 7;
-
-            gp_auto           = gp_off;
-            gp_auto.spec_mode = Q4_SPEC_AUTO;
-            gp_auto.draft_n   = 7;
-
-            gp_df2            = gp_off;
-            gp_df2.spec_mode  = Q4_SPEC_DFLASH2;
-            gp_df2.draft_n    = 4;
-
-            int32_t out_off[16] = {0}, out_dy[16] = {0}, out_lo[16] = {0}, out_df2[16] = {0}, out_st[16] = {0};
-            uint32_t n_off = 0u, n_dy = 0u, n_lo = 0u, n_df2 = 0u, n_st = 0u;
-            q4_turn_timings_t tm_dy, tm_lo, tm_df2, tm_st;
-            memset(&tm_dy,  0, sizeof(tm_dy));
-            memset(&tm_lo,  0, sizeof(tm_lo));
-            memset(&tm_df2, 0, sizeof(tm_df2));
-            memset(&tm_st,  0, sizeof(tm_st));
-
-            CHECK(q4_generate(e_off,     prompt, 6u, &gp_off,  NULL, NULL, out_off, &n_off, NULL)    == Q4_FINISH_LENGTH &&
-                  q4_generate(e_dy,      prompt, 6u, &gp_dy,   NULL, NULL, out_dy,  &n_dy,  &tm_dy)  == Q4_FINISH_LENGTH &&
-                  q4_generate(e_auto_lo, prompt, 6u, &gp_auto, NULL, NULL, out_lo,  &n_lo,  &tm_lo)  == Q4_FINISH_LENGTH &&
-                  q4_generate(e_df2,     prompt, 6u, &gp_df2,  NULL, NULL, out_df2, &n_df2, &tm_df2) == Q4_FINISH_LENGTH &&
-                  n_off == 16u && n_dy == 16u && n_lo == 16u && n_df2 == 16u &&
-                  memcmp(out_off, out_dy,  16u * sizeof(int32_t)) == 0 &&
-                  memcmp(out_off, out_lo,  16u * sizeof(int32_t)) == 0 &&
-                  memcmp(out_off, out_df2, 16u * sizeof(int32_t)) == 0 &&
-                  tm_dy.dfly2_steps > 0ULL &&
-                  strcmp(tm_dy.spec_mode, "dfly2") == 0 &&
-                  tm_lo.dfly2_steps == 0ULL &&
-                  tm_df2.dfly2_steps == 0ULL,
-                  "#1744 EG-B5 --spec dfly2 bit-identical to --spec off; --spec auto (<32K) stays on DFlash2 (0 regression)");
-
-            /* Live mid-generation --spec auto crossover at 32,768 tokens (prompt=32,766 -> crosses 32,768 -> DFly2!) */
-            const uint32_t p_cross_n = 32766u;
-            int32_t *p_cross = (int32_t *)malloc((size_t)p_cross_n * sizeof(int32_t));
-            if (p_cross) {
-                for (uint32_t i = 0u; i < p_cross_n; i++) p_cross[i] = 10 + (int32_t)(i % 64u);
-                int32_t out_off_hi[16] = {0}, out_auto_hi[16] = {0};
-                uint32_t n_off_hi = 0u, n_auto_hi = 0u;
-                q4_turn_timings_t tm_hi;
-                memset(&tm_hi, 0, sizeof(tm_hi));
-                CHECK(q4_generate(e_off_hi,  p_cross, p_cross_n, &gp_off,  NULL, NULL, out_off_hi,  &n_off_hi,  NULL)   == Q4_FINISH_LENGTH &&
-                      q4_generate(e_auto_hi, p_cross, p_cross_n, &gp_auto, NULL, NULL, out_auto_hi, &n_auto_hi, &tm_hi) == Q4_FINISH_LENGTH &&
-                      n_off_hi == 16u && n_auto_hi == 16u &&
-                      memcmp(out_off_hi, out_auto_hi, 16u * sizeof(int32_t)) == 0 &&
-                      tm_hi.dfly2_steps > 0ULL,
-                      "#1744 EG-B5 live --spec auto 32,766->32,782 crossover switches DFlash2->DFly2 mid-turn (0-tok diff!)");
-                free(p_cross);
-            } else {
-                CHECK(false, "#1744 EG-B5 alloc 32K crossover prompt");
-            }
-
-            /* Stochastic T=0.7 lossless rejection sampling with --spec dfly2 (point-mass residual, 0.0 TV) */
-            gp_st = gp_dy;
-            gp_st.sample.temperature = 0.7f;
-            gp_st.sample.top_k       = 20;
-            gp_st.sample.top_p       = 0.95f;
-            gp_st.sample.seed        = 1744ULL;
-            CHECK(q4_generate(e_stoch, prompt, 6u, &gp_st, NULL, NULL, out_st, &n_st, &tm_st) == Q4_FINISH_LENGTH &&
-                  n_st == 16u && tm_st.dfly2_steps > 0ULL,
-                  "#1744 EG-B5 --spec dfly2 T=0.7 lossless target rejection sampling executes cleanly");
-        } else {
-            CHECK(false, "#1744 EG-B5 CPU-ref E2E engine open");
-        }
-        q4_engine_close(e_off);
-        q4_engine_close(e_dy);
-        q4_engine_close(e_stoch);
-        q4_engine_close(e_df2);
-        q4_engine_close(e_auto_lo);
-        q4_engine_close(e_auto_hi);
-        q4_engine_close(e_off_hi);
-    }
-
-#if defined(Q4_USE_DSP_HOST_REF)
-    /* ---- 5. Live libq4_host_ref.a E2E: Q4_OP_DFLY2_LOAD + Q4_OP_DFLY2_DRAFT + Grammar Mask + Unload ---- */
-    if (q4dy_buf) {
-        const uint32_t H = 64u, HD = 16u, V = 128u, NKV = 10u;
-        q4_rm_header_t rmh;
-        memset(&rmh, 0, sizeof(rmh));
-        rmh.magic          = Q4_MAGIC_RM;
-        rmh.version        = 1u;
-        rmh.n_layers       = 40u;
-        rmh.hidden_size    = Q4_HIDDEN_SIZE;
-        rmh.vocab_size     = V;
-        rmh.rms_norm_eps   = 1e-6f;
-        rmh.qsa_layer_mask = Q4_QSA_LAYER_MASK_DEF;
-
-        q4_state_desc_t st;
-        memset(&st, 0, sizeof(st));
-        st.rm_header_vaddr = (uint64_t)(uintptr_t)&rmh;
-        st.seq_len         = NKV;
-        st.max_ctx_len     = 64u;
-
-        q4_engine_ctx_t hctx;
-        memset(&hctx, 0, sizeof(hctx));
-        int hirc = q4_engine_init(&hctx, NULL, NULL, &st, NULL, 8u);
-
-        float *emb_tbl = (float *)malloc((size_t)V * H * sizeof(float));
-        float *lm_w    = (float *)malloc((size_t)V * H * sizeof(float));
-        float *kv_k    = (float *)malloc((size_t)5u * NKV * 2u * HD * sizeof(float));
-        float *kv_v    = (float *)malloc((size_t)5u * NKV * 2u * HD * sizeof(float));
-        float *prev_h  = (float *)calloc(Q4_HIDDEN_SIZE, sizeof(float));
-        uint32_t rng   = 0x1744BEEFu;
-        if (hirc == Q4_OK && emb_tbl && lm_w && kv_k && kv_v && prev_h) {
-            t1744_fill_f32(emb_tbl, (size_t)V * H, 0.3f, 0.0f, &rng);
-            t1744_fill_f32(lm_w,    (size_t)V * H, 0.3f, 0.0f, &rng);
-            t1744_fill_f32(kv_k,    (size_t)5u * NKV * 2u * HD, 0.25f, 0.0f, &rng);
-            t1744_fill_f32(kv_v,    (size_t)5u * NKV * 2u * HD, 0.25f, 0.0f, &rng);
-            t1744_fill_f32(prev_h,  H, 0.3f, 0.0f, &rng);
-
-            t1744_mock_kv_t mkv = { kv_k, kv_v, NKV, HD };
-            hctx.host_kv_load_fn = t1744_kv_load_cb;
-            hctx.host_kv_user    = &mkv;
-            q4_tensor_desc_t td_e, td_lm;
-            memset(&td_e, 0, sizeof(td_e));
-            memset(&td_lm, 0, sizeof(td_lm));
-            hctx.global_t[Q4_TID_TOKEN_EMBD] =
-                (q4_tensor_view_t){ (const uint8_t *)emb_tbl, &td_e,  {0}, H, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
-            hctx.global_t[Q4_TID_OUTPUT_LM_HEAD] =
-                (q4_tensor_view_t){ (const uint8_t *)lm_w,    &td_lm, {0}, H, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
-
-            q4_engine_config_t hc;
-            q4_engine_config_default(&hc);
-            hc.cpu_ref_mode = true;
-            q4_engine_t *heng = q4_engine_open(&hc);
-            if (heng && q4_engine_href_attach_external_ctx(heng, &hctx, &rmh) == Q4_OK) {
-                /* Fail-closed bad-magic buffer rejected before load */
-                q4dy_buf[0] ^= 0xFFu;
-                int bad_rc = q4_engine_dfly2_load_buffer(heng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC);
-                q4dy_buf[0] ^= 0xFFu;
-
-                /* Live Q4_OP_DFLY2_LOAD with Q4_DFLY2_LOAD_VERIFY_CRC */
-                int load_rc = q4_engine_dfly2_load_buffer(heng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC);
-                /* Populate DSP committed_post_h so Q4_OP_DFLY2_DRAFT uses zero-copy internal state! */
-                q4_dfly2_record_r_trunk(&hctx, NULL, prev_h, 1u, 0);
-
-                int32_t dtoks1[7] = {0}, dtoks2[7] = {0}, gtoks[7] = {0};
-                float dprobs1[7] = {0}, dconf1[7] = {0}, gprobs[7] = {0};
-                bool used_w2 = true;
-                int drc1 = q4_engine_dfly2_draft(heng, 7, NKV, 7u, 64u, dtoks1, dprobs1, dconf1, &used_w2);
-                int drc2 = q4_engine_dfly2_draft(heng, 7, NKV, 7u, 64u, dtoks2, NULL, NULL, NULL);
-
-                bool vals_ok = (drc1 == 0 && drc2 == 0 &&
-                                memcmp(dtoks1, dtoks2, sizeof(dtoks1)) == 0);
-                for (int i = 0; i < 7; i++) {
-                    if (dtoks1[i] < 0 || (uint32_t)dtoks1[i] >= V) vals_ok = false;
-                    if (!(dprobs1[i] >= 0.0f && dprobs1[i] <= 1.0f)) vals_ok = false;
-                    if (!(dconf1[i] > 0.0f && dconf1[i] < 1.0f)) vals_ok = false;
-                }
-
-                /* Live EG-A5 grammar mask via host bridge -> Q4_OP_DFLY2_DRAFT forbidding dtoks1[0]! */
-                uint64_t gmask[2] = { ~0ULL, ~0ULL };
-                uint32_t forbid = (uint32_t)dtoks1[0];
-                gmask[forbid >> 6] &= ~(1ULL << (forbid & 63u));
-                int gm_set_rc = q4_engine_set_df2_grammar_mask(heng, gmask, V, true);
-                int drc_gm    = q4_engine_dfly2_draft(heng, 7, NKV, 7u, 64u, gtoks, gprobs, NULL, NULL);
-                q4_engine_clear_df2_grammar_mask(heng);
-                bool gm_ok = (gm_set_rc == 0 && drc_gm == 0 &&
-                              gtoks[0] != dtoks1[0] && gtoks[0] >= 0 && (uint32_t)gtoks[0] < V &&
-                              ((gmask[(uint32_t)gtoks[0] >> 6] >> ((uint32_t)gtoks[0] & 63u)) & 1ULL) == 1ULL);
-
-                /* Clean 0 B unload */
-                int u_rc = q4_engine_dfly2_unload(heng);
-                bool unloaded_ok = (u_rc == Q4_OK &&
-                                    hctx.dfly2.loaded == 0 &&
-                                    hctx.dfly2.arena == NULL &&
-                                    hctx.dfly2.sel_cache == NULL &&
-                                    !q4_engine_has_dfly2(heng));
-
-                printf("  [EG-B5 #1744 host-ref] load=%d draft=%d tok0=%d->gmask_tok0=%d conf0=%.4f unload=%d\n",
-                       load_rc, drc1, dtoks1[0], gtoks[0], dconf1[0], unloaded_ok ? 1 : 0);
-                CHECK(q4_engine_supports_dfly2(heng) &&
-                      bad_rc != Q4_OK &&
-                      load_rc == Q4_OK &&
-                      vals_ok && !used_w2 &&
-                      gm_ok &&
-                      unloaded_ok,
-                      "#1744 EG-B5 live libq4_host_ref.a E2E: CAP_DFLY2 + Q4_OP_DFLY2_LOAD(CRC) + Q4_OP_DFLY2_DRAFT(7-tok + conf + EG-A5 gmask) + 0 B unload");
-
-                q4_engine_href_detach_external_ctx(heng);
-            } else {
-                CHECK(false, "#1744 EG-B5 host-ref engine attach");
-            }
-            if (heng) q4_engine_close(heng);
-        } else {
-            CHECK(false, "#1744 EG-B5 host-ref context init");
-        }
-        q4_engine_destroy(&hctx);
-        free(emb_tbl); free(lm_w); free(kv_k); free(kv_v); free(prev_h);
-    }
-#endif
-
-    free(q4dy_buf);
-}
-
 typedef struct {
     q4_ipc_ring_t *ring;
     const float   *ref_embd;
@@ -34543,267 +33645,6 @@ static void test_v302_e3_fuzz_regressions(void) {
     }
 }
 
-static void test_v7_stridekv_qsa_paging(void) {
-    printf("--- [v7] StrideKV QSA periodic reuse, DFlash2 tree & 1M UFS mailbox cache ---\n");
-    q4_stridekv_config_t cfg;
-    q4_stridekv_config_for_ram_tier(&cfg, 16384u, 2u);
-    cfg.n_layers       = 2u;
-    cfg.max_reqs       = 2u;
-    cfg.ring_cap_toks  = 256u;
-    cfg.gather_cap_blocks = 64u;
-    cfg.ws_cache_blocks_per_layer = 32u;
-    cfg.drift_cos_thresh = 0.80f;
-
-    q4_stridekv_t *skv = q4_stridekv_create(&cfg);
-    CHECK(skv != NULL, "v7_stridekv create");
-    if (!skv) return;
-
-    /* 1. Dense bypass <= 2051 vs sparse > 2051 + periodic reuse + drift guard */
-    float q_a[Q4_STRIDEKV_IDX_Q_FLOATS], q_b[Q4_STRIDEKV_IDX_Q_FLOATS];
-    for (uint32_t i = 0u; i < Q4_STRIDEKV_IDX_Q_FLOATS; i++) {
-        q_a[i] = (i < 256u) ? 1.0f : 0.0f;
-        q_b[i] = (i < 256u) ? 0.0f : 1.0f;
-    }
-    bool gr = false;
-    q4_stridekv_decision_t dec;
-    uint32_t hist[3] = { 4u, 32u, 256u };
-
-    CHECK(q4_stridekv_begin_decode_step(skv, false, &gr) == 0 && !gr, "stridekv step 0 retrieve");
-    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 2050u, 1u, q_a, &dec) == 0 &&
-          dec.action == Q4_STRIDEKV_ACT_DENSE_BYPASS, "stridekv dense bypass <= 2051");
-    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 4096u, 1u, q_a, &dec) == 0 &&
-          dec.action == Q4_STRIDEKV_ACT_RETRIEVE, "stridekv cold start retrieve");
-    CHECK(q4_stridekv_record_retrieve(skv, 0u, 0u, 4097u, hist, 3u, q_a) == 0, "stridekv record");
-    CHECK(q4_stridekv_end_decode_step(skv, 1u) == 0, "stridekv end step 0");
-
-    CHECK(q4_stridekv_begin_decode_step(skv, false, &gr) == 0 && gr, "stridekv step 1 reuse");
-    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 4097u, 1u, q_a, &dec) == 0 &&
-          dec.action == Q4_STRIDEKV_ACT_REUSE, "stridekv high-cos reuse");
-    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 4097u, 1u, q_b, &dec) == 0 &&
-          dec.action == Q4_STRIDEKV_ACT_RETRIEVE &&
-          dec.reason == Q4_STRIDEKV_REASON_QUERY_DRIFT, "stridekv drift guard retrieve");
-    CHECK(q4_stridekv_end_decode_step(skv, 1u) == 0, "stridekv end step 1");
-
-    /* 2. DFlash2 K=4 Astra-Tree verify + rollback preserves committed state */
-    CHECK(q4_stridekv_verify_begin(skv, 0u, 4098u, 4u, &gr) == 0, "stridekv df2 verify begin");
-    const uint8_t tmask[4] = { 0x01u, 0x03u, 0x05u, 0x0Du };
-    uint32_t vcells[128];
-    uint32_t nvc = 0u;
-    CHECK(q4_stridekv_materialize_verify_cells(skv, 0u, 0u, 4098u, 4u, tmask, 2u,
-                                               vcells, 128u, &nvc) == 0 &&
-          nvc > 0u && vcells[nvc - 1u] == 4100u && vcells[nvc - 2u] == 4098u,
-          "stridekv Astra-Tree verify mask skips sibling 4099");
-    CHECK(q4_stridekv_verify_commit(skv, 0u, 0u, 4u, NULL) == 0, "stridekv df2 rollback ok");
-
-    /* 3. Live q4_kv_serve_mailbox UFS fetch hit-caching & eviction coherence */
-    char spath[128];
-    snprintf(spath, sizeof(spath), "/tmp/test_host_stridekv_%d.q4kv", (int)getpid());
-    q4_kv_cache_t *kv = q4_kv_create(2u, 4096u, 256u, Q4_KV_FMT_K8V4_G64, spath);
-    CHECK(kv != NULL, "stridekv kv_spill create");
-    if (kv) {
-        q4_kv_paging_host_ctx_t pctx;
-        size_t sb = q4_layout_kv_slab_paged(NULL, 0ULL, 4096u, 256u, 64u,
-                                            Q4_KV_FMT_K8V4_G64, false, 0u, NULL, NULL);
-        uint8_t *slab = (uint8_t *)calloc(1u, sb);
-        q4_miss_mailbox_t *mb = NULL;
-        CHECK(slab != NULL && posix_memalign((void **)&mb, 128u, sizeof(*mb)) == 0 && mb != NULL,
-              "stridekv mailbox slab alloc");
-        if (slab && mb) {
-            memset(mb, 0, sizeof(*mb));
-            (void)q4_layout_kv_slab_paged(NULL, (uint64_t)(uintptr_t)slab, 4096u, 256u, 64u,
-                                          Q4_KV_FMT_K8V4_G64, false, 0u, NULL, &pctx);
-            pctx.kv             = kv;
-            pctx.kv_slab_host   = slab;
-            pctx.kv_slab_fd     = -1;
-            pctx.no_dmabuf_sync = true;
-            pctx.stridekv       = skv;
-
-            memset(slab + pctx.qsa_k_off, 0x42, 64u * 512u);
-            memset(slab + pctx.qsa_v_off, 0x24, 64u * 256u);
-            memset(slab + pctx.qsa_s_off, 0x11, 64u * 32u);
-            mb->layer_id = 0u; mb->n_misses = 1u; mb->n_hits = 0u;
-            mb->batch_k = (64u << 16u) | 0u; mb->req_flags = Q4_MB_FLAG_KV_EVICT;
-            mb->dsp_req_seq++;
-            CHECK(q4_kv_serve_mailbox(&pctx, mb) == 0, "stridekv mailbox evict");
-
-            uint32_t blks[4] = { 0u, 1u, 2u, 3u };
-            mb->layer_id = 0u; mb->n_misses = 4u; mb->n_hits = 0u;
-            mb->req_flags = Q4_MB_FLAG_KV_FETCH;
-            memcpy(mb->entries, blks, sizeof(blks));
-            mb->host_io_bytes = 0ULL;
-            mb->dsp_req_seq++;
-            CHECK(q4_kv_serve_mailbox(&pctx, mb) == 0 && mb->host_io_bytes == 4ULL * 4096ULL,
-                  "stridekv mailbox retrieve reads 16 KiB UFS");
-
-            memset(slab + pctx.gather_k_off, 0, 16u * 512u);
-            mb->host_io_bytes = 0ULL;
-            mb->dsp_req_seq++;
-            CHECK(q4_kv_serve_mailbox(&pctx, mb) == 0 && mb->host_io_bytes == 0ULL &&
-                  (slab + pctx.gather_k_off)[0] == 0x42,
-                  "stridekv mailbox reuse serves 0 B UFS byte-exact");
-            CHECK(q4_stridekv_elastic_trim(skv, true) > 0ULL, "stridekv elastic trim");
-        }
-        free(mb);
-        free(slab);
-        q4_kv_destroy(kv);
-        (void)unlink(spath);
-    }
-
-    q4_stridekv_destroy(skv);
-}
-
-static void test_v7_allotrope_mixed_kv(void) {
-    /* 1. Exact 10L QSA format strides, precision DAG, and 8/12/16 GB single-budget tiers */
-    {
-        CHECK(q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_K8V4_G64, 2u, 256u) == 800u &&
-              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_INT8_SYM, 2u, 256u) == 1056u &&
-              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_FP16, 2u, 256u) == 2048u &&
-              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_K4V4_G64, 2u, 256u) == 544u &&
-              q4_allotrope_dag_can_convert(Q4_ALLO_FMT_FP16, Q4_ALLO_FMT_K8V4_G64) &&
-              !q4_allotrope_dag_can_convert(Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16),
-              "#V7-ALLO-1 10L QSA strides (800/1056/2048/544 B/tok/L) & monotonic DAG");
-
-        q4_allotrope_budget_plan_t p4k, p8k, p16k;
-        const uint64_t b4  = (uint64_t)(36.3 * 1048576.0);
-        const uint64_t b8  = (uint64_t)(70.0 * 1048576.0);
-        const uint64_t b16 = (uint64_t)(137.5 * 1048576.0);
-        CHECK(q4_allotrope_plan_budget(b4, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 10u, 0ULL, 4096u, &p4k) == 0 &&
-              p4k.total_bytes <= b4 && p4k.max_logical_tokens >= 4096u &&
-              q4_allotrope_plan_budget(b8, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 20u, 0ULL, 4096u, &p8k) == 0 &&
-              p8k.total_bytes <= b8 && p8k.max_logical_tokens >= 8192u &&
-              q4_allotrope_plan_budget(b16, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 36u, 0ULL, 4096u, &p16k) == 0 &&
-              p16k.total_bytes <= b16 && p16k.max_logical_tokens >= 16384u,
-              "#V7-ALLO-2 8/12/16 GB tiers (36.3/70.0/137.5 MiB) fit 4K/8K/16K + bounded FP16 sidecar");
-
-        uint64_t pgs[2] = { 128000ULL, 327680ULL };
-        uint64_t waste = 0ULL;
-        uint64_t s_star = q4_allotrope_select_slab_size(b16, pgs, 2u, 4096ULL, &waste);
-        CHECK(s_star >= 327680ULL && (s_star % 4096ULL) == 0ULL && (double)waste < 0.05 * (double)b16,
-              "#V7-ALLO-3 Allotrope Eq.(2)-(3) slab selector bounds total waste <5%");
-    }
-
-    /* 2. Sink pinning, observe_attn hot-page retention, Cascade LSE Merge, DFlash2 rollback & CRC32 snapshot */
-    {
-        q4_allotrope_config_t cfg;
-        q4_allotrope_config_default(&cfg);
-        cfg.n_layers                      = 2u;
-        cfg.page_tokens                   = 16u;
-        cfg.max_seqs                      = 2u;
-        cfg.backing_fmt                   = Q4_ALLO_FMT_K8V4_G64;
-        cfg.native_fmt                    = Q4_ALLO_FMT_FP16;
-        cfg.num_native_slots              = 5u; /* 1 sink + 1 recent + 1 attn-hot + 1 runway + 1 spare */
-        cfg.budget_bytes                  = 0ULL;
-        cfg.max_logical_pages             = 24u;
-        cfg.policy.sink_pages_per_seq     = 1u;
-        cfg.policy.recent_tokens_per_seq  = 16u; /* 1 recent page */
-        cfg.policy.attn_hot_pages_per_seq = 1u;  /* 1 attention-hot page */
-        cfg.policy.spec_runway_slots      = 1u;
-
-        q4_allotrope_kv_t *kv = q4_allotrope_kv_create(&cfg);
-        CHECK(kv != NULL, "#V7-ALLO-4a create zero-malloc Allotrope mixed-KV pool");
-        if (kv) {
-            uint32_t s0 = 0u, s1 = 0u;
-            CHECK(q4_allotrope_kv_seq_alloc(kv, &s0) == 0 && q4_allotrope_kv_seq_alloc(kv, &s1) == 0,
-                  "#V7-ALLO-4b alloc 2 seqs");
-
-            float k_in[512], v_in[512];
-            for (uint32_t pos = 0u; pos < 64u; pos++) {
-                for (uint32_t i = 0u; i < 512u; i++) {
-                    k_in[i] = sinf((float)(pos * 13u + i) * 0.031f) * 2.0f;
-                    v_in[i] = cosf((float)(pos * 17u + i) * 0.027f) * 1.5f;
-                }
-                for (uint32_t l = 0u; l < 2u; l++) {
-                    (void)q4_allotrope_kv_write_token(kv, s0, l, pos, k_in, v_in);
-                }
-            }
-            /* Mark page 1 as attention-hot (page 2 stays cold -> demoted on rebalance!) */
-            float scores[4] = { 0.9f, 0.85f, 0.05f, 0.4f };
-            CHECK(q4_allotrope_kv_observe_attn(kv, s0, scores, 4u) == 0, "#V7-ALLO-4c observe_attn");
-            (void)q4_allotrope_kv_policy_rebalance(kv);
-
-            const int32_t *stbl = q4_allotrope_kv_native_slot_table(kv, NULL);
-            uint32_t b_sink = q4_allotrope_kv_seq_block_id(kv, s0, 0u);
-            uint32_t b_hot  = q4_allotrope_kv_seq_block_id(kv, s0, 1u);
-            uint32_t b_cold = q4_allotrope_kv_seq_block_id(kv, s0, 2u);
-            uint32_t b_tip  = q4_allotrope_kv_seq_block_id(kv, s0, 3u);
-            CHECK(stbl[b_sink] >= 0 && stbl[b_hot] >= 0 &&
-                  stbl[b_cold] == Q4_ALLOTROPE_INVALID_SLOT && stbl[b_tip] >= 0,
-                  "#V7-ALLO-4d sink + attn-hot + tip retained in FP16 while cold page demoted O(1)");
-
-            /* Cascade LSE Merge GQA attention across mixed FP16 + K8V4 pages */
-            float q_f32[16 * 256], out_allo[16 * 256];
-            for (uint32_t i = 0u; i < 16u * 256u; i++) q_f32[i] = sinf((float)i * 0.017f) * 0.4f;
-            q4_allotrope_attn_stats_t astats;
-            CHECK(q4_allotrope_kv_attend_gqa(kv, s0, 0u, q_f32, NULL, 0u, 16u, 0.0625f, out_allo, &astats) == 0 &&
-                  astats.total_tokens == 64u && astats.native_tokens == 48u && astats.backing_tokens == 16u &&
-                  isfinite(out_allo[0]) && isfinite(out_allo[16 * 256 - 1]),
-                  "#V7-ALLO-4e Composable Mixed-Attention Cascade LSE Merge covers 48 FP16 + 16 K8V4 toks");
-
-            /* DFlash2 speculative rollback 0-byte-diff snapshot parity + fail-closed CRC32 */
-            size_t ssz = q4_allotrope_kv_snapshot_size(kv, s0, true);
-            uint8_t *buf_a = (uint8_t *)malloc(ssz);
-            uint8_t *buf_b = (uint8_t *)malloc(ssz);
-            size_t wa = 0u, wb = 0u;
-            CHECK(buf_a && buf_b &&
-                  q4_allotrope_kv_snapshot_save(kv, s0, true, buf_a, ssz, &wa) == 0 &&
-                  q4_allotrope_kv_begin_spec(kv, s0) == 0,
-                  "#V7-ALLO-4f pre-spec snapshot & begin_spec");
-            for (uint32_t pos = 64u; pos < 72u; pos++) {
-                (void)q4_allotrope_kv_write_token(kv, s0, 0u, pos, k_in, v_in);
-                (void)q4_allotrope_kv_write_token(kv, s0, 1u, pos, k_in, v_in);
-            }
-            CHECK(q4_allotrope_kv_rollback_spec(kv, s0) == 0 &&
-                  q4_allotrope_kv_seq_len(kv, s0) == 64u &&
-                  q4_allotrope_kv_snapshot_save(kv, s0, true, buf_b, ssz, &wb) == 0 &&
-                  wa == wb && memcmp(buf_a, buf_b, wa) == 0,
-                  "#V7-ALLO-4g DFlash2 K=8 speculative rollback is 0-byte-diff exact");
-
-            CHECK(q4_allotrope_kv_snapshot_load(kv, s1, buf_a, wa) == 0 &&
-                  q4_allotrope_kv_seq_len(kv, s1) == 64u,
-                  "#V7-ALLO-4h Q4AL CRC32 snapshot load into s1 succeeds");
-            buf_a[wa - 1u] ^= 0x80u;
-            CHECK(q4_allotrope_kv_snapshot_load(kv, s1, buf_a, wa) == -1 &&
-                  q4_allotrope_kv_seq_len(kv, s1) == 64u,
-                  "#V7-ALLO-4i corrupt Q4AL snapshot rejected fail-closed");
-
-            /* Rewind + Q8/K4V4 backing-only smoke */
-            CHECK(q4_allotrope_kv_rewind(kv, s1, 20u) == 0 &&
-                  q4_allotrope_kv_seq_len(kv, s1) == 20u &&
-                  q4_allotrope_kv_seq_page_count(kv, s1) == 2u,
-                  "#V7-ALLO-4j rewind frees trailing pages cleanly");
-
-            /* Regression: speculative write_token & remap_token MUST reject committed prefix < spec_base_seq_len */
-            CHECK(q4_allotrope_kv_begin_spec(kv, s0) == 0 &&
-                  q4_allotrope_kv_write_token(kv, s0, 0u, 0u, k_in, v_in) == -1 &&
-                  q4_allotrope_kv_remap_token(kv, s0, 0u, 1u) == -1 &&
-                  q4_allotrope_kv_rollback_spec(kv, s0) == 0,
-                  "#V7-ALLO-4k spec write_token/remap_token fail closed on committed prefix");
-
-            free(buf_a);
-            free(buf_b);
-            q4_allotrope_kv_destroy(kv);
-        }
-
-        /* Regression: strict single-budget invariant (max_seqs=16, 36 MiB & tight budget) */
-        q4_allotrope_config_default(&cfg);
-        cfg.max_seqs     = 16u;
-        cfg.budget_bytes = 36ULL * 1024ULL * 1024ULL;
-        q4_allotrope_kv_t *kv_b = q4_allotrope_kv_create(&cfg);
-        if (kv_b) {
-            q4_allotrope_stats_t st;
-            q4_allotrope_budget_plan_t pl;
-            q4_allotrope_kv_get_stats(kv_b, &st);
-            q4_allotrope_kv_get_plan(kv_b, &pl);
-            CHECK(st.arena_bytes <= pl.total_bytes && pl.total_bytes <= cfg.budget_bytes,
-                  "#V7-ALLO-4l strict arena_bytes <= plan.total_bytes <= budget_bytes at max_seqs=16");
-            q4_allotrope_kv_destroy(kv_b);
-        } else {
-            CHECK(false, "#V7-ALLO-4l create max_seqs=16 36 MiB pool");
-        }
-    }
-}
-
-/* ---- V7 8 GB Cold-Miss-Only ACE + Watch-Your-Norms Eq. 4 token_alpha ---- */
 static void test_v7_8gb_cold_miss_ace_skip(void) {
     q4_ace_cfg_t cfg;
     q4_ace_cfg_default(&cfg);
@@ -34866,98 +33707,6 @@ static void test_v7_8gb_cold_miss_ace_skip(void) {
           "v7 ace_skip: telemetry counters match exact eval history");
 }
 
-static void test_v7_yoroxi_mokv(void) {
-    /* Verify YRNKV002 v2 codec, 10L QSA K8V4_G64 reserve bank, partial RoPE +1M,
-     * Arabic+EN content filter/Jaccard, MMR+Hysteresis router, and 8/12/16 GB budgets. */
-    const uint32_t qsa_lids[10] = { 3u, 7u, 11u, 15u, 19u, 23u, 27u, 31u, 35u, 39u };
-    uint8_t mid[32];
-    char mhex[65];
-    CHECK(q4_mokv_compute_model_identify("qwen4", "Qwen4-35B-A3B", "h2_d256",
-                                         qsa_lids, 10u, Q4_MOKV_QT_INT4_G32, mid, mhex) == 0 &&
-          strlen(mhex) == 64u,
-          "V7 MoKV: model_identify SHA-256 deterministic");
-
-    q4_mokv_tier_budget_t b8, b12;
-    q4_mokv_tier_budget_for_ram(Q4_MOKV_TIER_8GB, &b8);
-    q4_mokv_tier_budget_for_ram(Q4_MOKV_TIER_12GB, &b12);
-    CHECK(b8.bank_k8v4_bytes == 4096000ULL && b12.bank_k8v4_bytes == 8192000ULL && b8.lazy_alloc,
-          "V7 MoKV: 8 GB (3.91 MiB) & 12 GB (7.81 MiB) 10L QSA K8V4_G64 budgets");
-
-    q4_mokv_bank_config_t bcfg;
-    q4_mokv_bank_config_default(&bcfg, Q4_MOKV_TIER_8GB);
-    q4_mokv_bank_t *bank = q4_mokv_bank_create(&bcfg);
-    q4_mokv_bank_stats_t bst;
-    q4_mokv_bank_get_stats(bank, &bst);
-    CHECK(bank != NULL && bst.alloc_ram_bytes == 0ULL,
-          "V7 MoKV: lazy 8 GB reserve bank allocates 0 B until mount");
-
-    /* YRNKV002 serialize -> deserialize -> mount -> readback -> elastic trim */
-    q4_mokv_snapshot_t sp;
-    memset(&sp, 0, sizeof(sp));
-    memcpy(sp.model_identify, mid, 32u);
-    sp.quant_format = Q4_MOKV_QT_INT4_G32;
-    sp.seq_len      = 4u;
-    sp.n_layers     = 1u;
-    sp.layers       = (q4_mokv_layer_kv_t *)calloc(1u, sizeof(q4_mokv_layer_kv_t));
-    sp.layers[0].layer_id = 3u;
-    sp.layers[0].n_heads  = 2u;
-    sp.layers[0].seq_len  = 4u;
-    sp.layers[0].head_dim = 256u;
-    sp.layers[0].k = (float *)calloc(2u * 4u * 256u, sizeof(float));
-    sp.layers[0].v = (float *)calloc(2u * 4u * 256u, sizeof(float));
-    for (uint32_t i = 0u; i < 2u * 4u * 256u; i++) {
-        sp.layers[0].k[i] = 0.25f * sinf((float)i * 0.05f);
-        sp.layers[0].v[i] = 0.50f * cosf((float)i * 0.03f);
-    }
-    uint8_t *raw = NULL;
-    size_t rlen = 0u;
-    q4_mokv_snapshot_t dec;
-    const q4_mokv_snapshot_t *arr[1] = { &dec };
-    CHECK(q4_mokv_serialize(&sp, &raw, &rlen) == 0 &&
-          q4_mokv_deserialize(raw, rlen, mid, &dec) == 0 &&
-          q4_mokv_bank_mount(bank, arr, 1u, 1000000, 4) == 0,
-          "V7 MoKV: YRNKV002 roundtrip + 1M-pos RoPE-shifted K8V4_G64 bank mount");
-    q4_mokv_bank_get_stats(bank, &bst);
-    CHECK(bst.mounted_toks == 4u && bst.reserve_epoch == 1ULL &&
-          q4_mokv_bank_trim(bank) == 4096000ULL,
-          "V7 MoKV: mounted_toks=4, reserve_epoch=1, elastic trim reclaims exact 4,096,000 B");
-    free(raw);
-    q4_mokv_snapshot_free(&dec);
-    q4_mokv_snapshot_free(&sp);
-    q4_mokv_bank_destroy(bank);
-
-    /* Arabic content filter + router MMR gate */
-    const char *ar_ok = "\xd8\xa7\xd9\x84\xd8\xb0\xd9\x83\xd8\xa7\xd8\xa1";
-    const char *ar_sw = "\xd9\x81\xd9\x8a";
-    CHECK(q4_mokv_is_content_token(ar_ok, strlen(ar_ok)) &&
-          !q4_mokv_is_content_token(ar_sw, strlen(ar_sw)),
-          "V7 MoKV: Arabic 5-block content-token filter works (upstream bug fixed)");
-
-    q4_mokv_router_config_t rcfg;
-    q4_mokv_router_config_default(&rcfg);
-    rcfg.content_token_filter = false;
-    q4_mokv_router_t *rt = q4_mokv_router_create(&rcfg, NULL, NULL);
-    const int32_t t_v1[6] = { 10, 11, 12, 13, 14, 100 };
-    const int32_t t_v2[6] = { 10, 11, 12, 13, 14, 200 };
-    (void)q4_mokv_router_add_expert(rt, "mem_v1", t_v1, 6u, NULL, 0u, 0u, 1.0, "default", "s");
-    (void)q4_mokv_router_add_expert(rt, "mem_v2", t_v2, 6u, NULL, 0u, 0u, 2.0, "default", "s");
-    for (int i = 0; i < 6; i++) {
-        char id[32];
-        snprintf(id, sizeof(id), "bg_%d", i);
-        int32_t bt[6] = { 40 + i * 10, 41 + i * 10, 42 + i * 10, 43 + i * 10, 44 + i * 10, 45 + i * 10 };
-        (void)q4_mokv_router_add_expert(rt, id, bt, 6u, NULL, 0u, 0u, 1.0, "default", "b");
-    }
-    q4_mokv_route_decision_t rdec;
-    const int32_t q[5] = { 10, 11, 12, 13, 14 };
-    CHECK(q4_mokv_router_route(rt, q, 5u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, false, &rdec) == 0 &&
-          !rdec.abstained && rdec.n_selected == 1u &&
-          strcmp(rdec.selected_ids[0], "mem_v2") == 0,
-          "V7 MoKV: router MMR + time_bonus selects mem_v2 and blocks stale mem_v1");
-    q4_mokv_route_decision_free(&rdec);
-    q4_mokv_router_destroy(rt);
-}
-
-/* ---- v3.0.2 Live SM8850 Silicon Fixes (PR #169 Multimodal Two-Pass & PR #154 8 GB Adaptive-K) ---- */
 typedef struct {
     const q4_two_pass_arena_t *arena;
     uint32_t prep_super_calls;
@@ -35344,7 +34093,7 @@ static void test_v302_silicon_multimodal_twopass_and_adaptive_k(void) {
         const uint32_t legacy_max_k    = q4_moe_spec_budget_max_k(&mb12, 9.0, 15234.8, false);
         const q4_spec_mode_t code_mode = Q4_SPEC_DFLASH2;
         const bool use_8gb_adapt_k     = (c_code.ufs_spill_active &&
-                                          (code_mode == Q4_SPEC_DFLASH2 || code_mode == Q4_SPEC_DFLY2));
+                                          (code_mode == Q4_SPEC_DFLASH2));
         uint32_t dn_code = 3u; /* default DFlash2 K=4 */
         if (dn_code > 0u && !use_8gb_adapt_k) {
             if (legacy_max_k <= 1u) dn_code = 0u;
@@ -36049,138 +34798,6 @@ static void test_v7_phase_d_fitq2_host_loader(void) {
     }
 }
 
-static int spec_turbo_unit_enc(void *user, const char *s, size_t len,
-                               int32_t *out, uint32_t max_out) {
-    (void)user;
-    uint32_t n = 0u;
-    for (size_t i = 0u; i < len && n < max_out; i++) {
-        out[n++] = 1000 + (int32_t)(unsigned char)s[i];
-    }
-    return (int)n;
-}
-
-static size_t spec_turbo_unit_dec(void *user, int32_t id, char *out, size_t cap) {
-    (void)user;
-    if (!out || cap == 0u || id < 1000 || id > 1255) return 0u;
-    out[0] = (char)(id - 1000);
-    return 1u;
-}
-
-static void test_v7_moonshot_spec_turbo(void) {
-    printf("[test] V7 Moonshot Zero-Loss Hybrid Spec-Turbo & SGLang Radix Prefix Engine\n");
-
-    q4_spec_turbo_cfg_t cfg;
-    q4_spec_turbo_cfg_default(&cfg);
-    cfg.grammar.encode_fn = spec_turbo_unit_enc;
-    cfg.grammar.decode_fn = spec_turbo_unit_dec;
-    cfg.radix.max_nodes   = 128u;
-    cfg.radix.max_cached_tokens = 4096u;
-
-    q4_spec_turbo_t *st = q4_spec_turbo_create(&cfg);
-    CHECK(st != NULL, "spec_turbo: create unified engine");
-    if (!st) return;
-
-    q4_spec_turbo_stats_t stats;
-    q4_spec_turbo_get_stats(st, &stats);
-    CHECK(stats.pld_mem_bytes > 0u && stats.pld_mem_bytes <= Q4_SPEC_TURBO_PLD_MAX_BYTES &&
-          q4_spec_turbo_grammar_schema_count(q4_spec_turbo_get_grammar(st)) == 34u,
-          "spec_turbo: PLD ring strictly <= 2 MiB and Harmony 34 tool schemas registered");
-
-    /* 1. Grammar Stage 1 (<tool_call> -> {"name": ", 0 neural FLOPs) */
-    int32_t tc_open = Q4_SPEC_TURBO_TOK_TOOL_OPEN;
-    (void)q4_spec_turbo_commit_tokens(st, &tc_open, 1u);
-    q4_spec_turbo_draft_t dr;
-    CHECK(q4_spec_turbo_draft(st, tc_open, NULL, 0u, 0.0f, -1.0f, &dr) == Q4_SPEC_TURBO_OK &&
-          dr.stage == Q4_SPEC_TURBO_CASCADE_GRAMMAR && dr.n_draft == 10u && dr.neural_flops == 0ULL,
-          "spec_turbo: Stage 1 Grammar auto-drafts 10 JSON tool header tokens at 0 FLOPs");
-
-    int32_t tc_close = Q4_SPEC_TURBO_TOK_TOOL_CLOSE;
-    (void)q4_spec_turbo_commit_tokens(st, &tc_close, 1u);
-
-    /* 2. PLD Stage 2 (O(1) n=2..16 Arabic/RAG exact match < 50 us, 0 neural FLOPs) */
-    int32_t corpus[32];
-    for (uint32_t i = 0u; i < 32u; i++) corpus[i] = 128000 + (int32_t)i;
-    CHECK(q4_spec_turbo_ingest_context(st, corpus, 32u, Q4_SPEC_TURBO_SRC_RAG, 1u) == Q4_SPEC_TURBO_OK,
-          "spec_turbo: ingest Arabic high-vocab RAG tokens");
-    CHECK(q4_spec_turbo_draft(st, corpus[5], corpus, 6u, 0.0f, -1.0f, &dr) == Q4_SPEC_TURBO_OK &&
-          dr.stage == Q4_SPEC_TURBO_CASCADE_PLD && dr.n_draft == 16u && dr.neural_flops == 0ULL &&
-          memcmp(dr.tokens, corpus + 6, 16u * sizeof(int32_t)) == 0,
-          "spec_turbo: Stage 2 PLD drafts 16 exact Arabic continuation tokens at 0 FLOPs");
-
-    /* 3. Exact Leviathan/Chen stochastic rejection sampling TVD check (40K draws) */
-    const float pt[8] = { 0.35f, 0.25f, 0.15f, 0.10f, 0.06f, 0.04f, 0.03f, 0.02f };
-    const float qt[8] = { 0.10f, 0.40f, 0.05f, 0.20f, 0.10f, 0.05f, 0.05f, 0.05f };
-    uint64_t cnt[8] = { 0 };
-    q4_spec_turbo_rng_t rng;
-    q4_spec_turbo_rng_seed(&rng, 0x20261225ULL);
-    for (uint32_t i = 0u; i < 40000u; i++) {
-        double u = q4_spec_turbo_rng_next_f64(&rng), c = 0.0;
-        int32_t dt = 7;
-        for (int32_t k = 0; k < 8; k++) { c += (double)qt[k]; if (u < c) { dt = k; break; } }
-        int32_t out = 0;
-        (void)q4_spec_turbo_reject_sample_exact(pt, qt, 8u, dt, &rng, &out);
-        cnt[out]++;
-    }
-    double tvd = 0.0;
-    for (int k = 0; k < 8; k++) tvd += fabs((double)cnt[k] / 40000.0 - (double)pt[k]);
-    tvd *= 0.5;
-    CHECK(tvd < 0.008, "spec_turbo: exact Leviathan/Chen rejection sampling TVD < 0.008 (40K draws)");
-
-    /* 4. Dynamic K_dyn [1..16] under 8 GB UFS spill pressure */
-    CHECK(q4_spec_turbo_compute_k_dyn(NULL, 0.95f, 0.10f, 0.0f, 0u) == 16u &&
-          q4_spec_turbo_compute_k_dyn(NULL, 0.30f, 0.80f, 0.90f, 0u) == 1u,
-          "spec_turbo: dynamic K_dyn adapts across [1..16] with 8 GB UFS spill guard");
-
-    /* 5. SGLang-style Radix Prefix Tree exact match, split & LRU eviction */
-    q4_spec_turbo_radix_t *rt = q4_spec_turbo_get_radix(st);
-    int32_t  pA[100], pB[100];
-    uint32_t kA[100], kB[100], kOut[100];
-    for (uint32_t i = 0u; i < 100u; i++) {
-        pA[i] = 500 + (int32_t)i; kA[i] = 1000u + i;
-        pB[i] = (i < 50u) ? pA[i] : (900 + (int32_t)i);
-        kB[i] = (i < 50u) ? kA[i] : (2000u + i);
-    }
-    q4_spec_turbo_radix_match_t rm;
-    CHECK(q4_spec_turbo_radix_insert(rt, pA, kA, 100u, 0xAAULL, NULL) == Q4_SPEC_TURBO_OK &&
-          q4_spec_turbo_radix_insert(rt, pB, kB, 100u, 0xBBULL, NULL) == Q4_SPEC_TURBO_OK &&
-          q4_spec_turbo_radix_match(rt, pB, 100u, kOut, 100u, &rm) == Q4_SPEC_TURBO_OK &&
-          rm.matched_tokens == 100u && rm.last_state_ckpt_id == 0xBBULL &&
-          memcmp(kOut, kB, sizeof(kB)) == 0,
-          "spec_turbo: Radix tree splits mid-edge and maps exact 100 KV slots + GDN ckpt");
-    pB[49] ^= 1;
-    CHECK(q4_spec_turbo_radix_match(rt, pB, 100u, kOut, 100u, &rm) == Q4_SPEC_TURBO_OK &&
-          rm.matched_tokens == 49u,
-          "spec_turbo: Radix tree guarantees 0 false hits on 1-token mismatch");
-
-    /* 6. Adversarial audit regressions: PLD 2-way tail preservation + Radix overflow fail-closed */
-    {
-        q4_spec_turbo_pld_t *pld = q4_spec_turbo_get_pld(st);
-        q4_spec_turbo_pld_reset(pld);
-        const int32_t g6[6] = { 88001, 88002, 88003, 88004, 88005, 88006 };
-        const int32_t c8[8] = { 98001, 98002, 98003, 98004, 98005, 98006, 98007, 98008 };
-        (void)q4_spec_turbo_pld_ingest(pld, g6, 6u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
-        (void)q4_spec_turbo_pld_ingest(pld, c8, 8u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
-        for (int ci = 0; ci < 200; ci++) {
-            int32_t ns[3] = { 70000 + ci, 88005, 88006 };
-            (void)q4_spec_turbo_pld_ingest(pld, ns, 3u, Q4_SPEC_TURBO_SRC_GEN, 0u);
-        }
-        (void)q4_spec_turbo_pld_ingest(pld, g6, 6u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
-        q4_spec_turbo_pld_match_t pm;
-        uint32_t got_n = q4_spec_turbo_pld_draft(pld, NULL, 0u, 8u, &pm);
-        CHECK(got_n == 8u && pm.match_len == 6u && memcmp(pm.tokens, c8, sizeof(c8)) == 0,
-              "spec_turbo: PLD 2-way preserves prior prompt match at live tail past >128 2-gram hits");
-
-        q4_spec_turbo_radix_cfg_t bad_rc;
-        q4_spec_turbo_radix_cfg_default(&bad_rc);
-        bad_rc.max_cached_tokens = UINT32_MAX - 10u;
-        CHECK(q4_spec_turbo_radix_create(&bad_rc) == NULL,
-              "spec_turbo: Radix create fails closed on UINT32_MAX-10 overflow");
-    }
-
-    q4_spec_turbo_destroy(st);
-}
-
-/* ---- Harmony V8 Adaptive `reasoning_effort` Router (EN + Arabic, Fail-Upward) ---- */
 static void test_v8_effort_router(void) {
     printf("[test] v8_effort_router: bilingual EN+AR adaptive reasoning_effort + fail-upward + native Qwen4 ABI\n");
 
@@ -37095,52 +35712,9 @@ static void test_v400_jni_warmseed_and_frspec_env(void) {
     (void)unlink(ws_oob);
 }
 
-/* ---- v4.1: 8 GB D0.5/EG-B4 T1 Staging + Live q4_spec_turbo + SAM-Skip-DF2 + All-Path PLE ---- */
-static int v41_hu_tok_encode(void *user, const char *utf8, size_t utf8_len,
-                             int32_t *out_tokens, uint32_t max_tokens) {
-    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
-    if (!tok || !utf8 || utf8_len == 0u || !out_tokens || max_tokens == 0u) return 0;
-    int32_t n = q4_tok_encode(tok, utf8, utf8_len, false, out_tokens, (int32_t)max_tokens);
-    return (n > 0) ? (int)n : 0;
-}
-
-static size_t v41_hu_tok_decode(void *user, int32_t token_id, char *out_buf, size_t out_cap) {
-    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
-    if (!tok || !out_buf || out_cap == 0u) return 0u;
-    const uint8_t *p = NULL;
-    size_t n = q4_tok_piece(tok, token_id, &p);
-    if (!p || n == 0u) return 0u;
-    if (n > out_cap) n = out_cap;
-    memcpy(out_buf, p, n);
-    return n;
-}
-
-static int v41_hu_p1_encode(void *user, const char *utf8, size_t len,
-                            int32_t *out_tokens, uint32_t max_tokens) {
-    const int32_t *toks = (const int32_t *)user;
-    if (!toks || !utf8 || len == 0u || !out_tokens || max_tokens == 0u) return 0;
-    if (utf8[0] == '{') { out_tokens[0] = toks[0]; return 1; }
-    if (utf8[0] == 'A') { out_tokens[0] = toks[1]; return 1; }
-    if (utf8[0] == 'B') { out_tokens[0] = toks[2]; return 1; }
-    if (utf8[0] == 'C') { out_tokens[0] = toks[3]; return 1; }
-    return 0;
-}
-
-static size_t v41_hu_p1_decode(void *user, int32_t token_id, char *out_buf, size_t out_cap) {
-    const int32_t *toks = (const int32_t *)user;
-    if (!toks || !out_buf || out_cap == 0u) return 0u;
-    if (token_id == toks[4]) {
-        static const char k_hdr[] = "{\"name\": \"t";
-        size_t n = sizeof(k_hdr) - 1u;
-        if (n > out_cap) n = out_cap;
-        memcpy(out_buf, k_hdr, n);
-        return n;
-    }
-    return 0u;
-}
-
+/* ---- v4.1: 8 GB D0.5/EG-B4 T1 Staging + SAM-Skip-DF2 + All-Path PLE ---- */
 static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
-    printf("[test] v4.1 8 GB EG-B4/D0.5 T1 staging, live q4_spec_turbo + SAM-skip-DF2 & all-path PLE prefetch\n");
+    printf("[test] v4.1 8 GB EG-B4/D0.5 T1 staging, SAM-skip-DF2 & all-path PLE prefetch\n");
 
     /* 1. Fix 1: Default Q4_D05_AUTO, 8 GB T2=0 T1 staging carve, 16 GB full-RAM dormancy */
     {
@@ -37189,7 +35763,7 @@ static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
               "v4.1 refuses T1 carve when chunk would drop below 4 MiB floor");
     }
 
-    /* 2. Fix 2: Live q4_spec_turbo Grammar + PLD+ cascade & default eff_sam_skip_df2 on Q4_SPEC_DFLASH2 */
+    /* 2. Fix 2: Default eff_sam_skip_df2 on Q4_SPEC_DFLASH2 */
     {
         q4_engine_config_t ecfg;
         q4_engine_config_default(&ecfg);
@@ -37198,8 +35772,8 @@ static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
         CHECK(eng != NULL, "v4.1 Fix 2 cpu-ref engine open");
         if (eng) {
             const int32_t prompt[16] = { 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80 };
-            int32_t base_out[24], df2_out[24], st_out[24];
-            uint32_t nb = 0u, nd = 0u, ns = 0u;
+            int32_t base_out[24], df2_out[24];
+            uint32_t nb = 0u, nd = 0u;
 
             q4_gen_params_t gp_off;
             q4_gen_params_default(&gp_off);
@@ -37232,174 +35806,6 @@ static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
                   memcmp(base_out, df2_out, 24u * sizeof(int32_t)) == 0,
                   "v4.1 Fix 2 Q4_SPEC_DFLASH2 defaults eff_sam_skip_df2 ON with 0-tok-diff parity");
 
-            /* Live v8_orchestrator q4_spec_turbo Grammar + PLD+ cascade */
-            q4_v8_orch_cfg_t v8cfg;
-            q4_v8_orch_cfg_default(&v8cfg);
-            q4_v8_orchestrator_t *orch = q4_v8_orchestrator_create(&v8cfg);
-            CHECK(orch != NULL, "v4.1 Fix 2 created v8_orchestrator");
-            if (orch) {
-                CHECK(q4_v8_orchestrator_bind_tokenizer(orch, v41_hu_tok_encode, v41_hu_tok_decode,
-                                                        q4_engine_tokenizer(eng),
-                                                        Q4_SPEC_TURBO_GRAM_QWEN4_XML) == Q4_SPEC_TURBO_OK,
-                      "v4.1 Fix 2 bound tokenizer to v8_orch Grammar auto-drafter");
-                int32_t tc_open = Q4_SPEC_TURBO_TOK_TOOL_OPEN;
-                q4_spec_turbo_draft_t gd;
-                CHECK(q4_v8_orchestrator_spec_turbo_commit(orch, &tc_open, 1u) == Q4_SPEC_TURBO_OK &&
-                      q4_v8_orchestrator_spec_turbo_draft(orch, tc_open, &tc_open, 1u, 8u, 0.0f, &gd) == Q4_SPEC_TURBO_OK &&
-                      gd.n_draft > 0u && gd.neural_flops == 0ULL,
-                      "v4.1 Fix 2 Stage-1 Grammar auto-drafter emits 0-FLOP tool continuation");
-                q4_v8_orchestrator_spec_turbo_reset_grammar(orch);
-
-                int32_t rag[32];
-                memcpy(rag, prompt + 8, 8u * sizeof(int32_t));
-                memcpy(rag + 8, base_out, 24u * sizeof(int32_t));
-                (void)q4_v8_orchestrator_pld_ingest(orch, rag, 32u, Q4_SPEC_TURBO_SRC_RAG, 1u);
-                q4_engine_set_v8_orchestrator(eng, orch);
-                q4_v8_orch_stats_t s0, s1;
-                q4_v8_orchestrator_get_stats(orch, &s0);
-                q4_engine_reset_kv(eng);
-                CHECK(q4_generate(eng, prompt, 16u, &gp_df2, NULL, NULL, st_out, &ns, NULL) == Q4_FINISH_LENGTH &&
-                      ns == 24u && memcmp(base_out, st_out, 24u * sizeof(int32_t)) == 0,
-                      "v4.1 Fix 2 live v8_orch q4_spec_turbo cascade maintains 0-tok-diff parity");
-                q4_v8_orchestrator_get_stats(orch, &s1);
-                CHECK(s1.pld_draft_calls > s0.pld_draft_calls && s1.pld_draft_hits > s0.pld_draft_hits &&
-                      s1.pld_draft_tokens > s0.pld_draft_tokens,
-                      "v4.1 Fix 2 live spec_decode invokes v8_orch q4_spec_turbo PLD+ ring");
-                q4_engine_set_v8_orchestrator(eng, NULL);
-                q4_v8_orchestrator_destroy(orch);
-            }
-
-            /* P1-1: Non-Astra (!astra_cap_ok / --no-astra-tree / --draft-tree-mode spine) 3-way Grammar tree
-             * falls back cleanly to linear spine (0 Q4_FINISH_ERROR) while astra_cap_ok verifies 3-way Astra */
-            {
-                const int32_t p3[8] = { 301, 302, 303, 304, 305, 306, 307, 308 };
-                int32_t ref3[8], o_leg[8], o_ast[8];
-                uint32_t nr3 = 0u, nl3 = 0u, na3 = 0u;
-                q4_gen_params_t gp_r3 = gp_off;
-                gp_r3.max_tokens = 6;
-                q4_engine_reset_kv(eng);
-                CHECK(q4_generate(eng, p3, 8u, &gp_r3, NULL, NULL, ref3, &nr3, NULL) == Q4_FINISH_LENGTH &&
-                      nr3 == 6u,
-                      "v4.1 P1-1 baseline");
-
-                int32_t g3_toks[5];
-                g3_toks[0] = (ref3[1] == 500) ? 501 : 500;
-                g3_toks[1] = (ref3[2] == 510) ? 511 : 510;
-                g3_toks[2] = (ref3[2] == 520) ? 521 : 520;
-                g3_toks[3] = ref3[2];
-                g3_toks[4] = ref3[1];
-
-                q4_spec_turbo_cfg_t tcfg3;
-                q4_spec_turbo_cfg_default(&tcfg3);
-                tcfg3.enable_radix            = false;
-                tcfg3.enable_pld              = false;
-                tcfg3.enable_grammar          = true;
-                tcfg3.grammar.mode            = Q4_SPEC_TURBO_GRAM_JSON_TOOL;
-                tcfg3.grammar.load_harmony_34 = false;
-                tcfg3.grammar.tok_tool_open   = ref3[0];
-                tcfg3.grammar.tok_tool_close  = 999999;
-                tcfg3.grammar.encode_fn       = v41_hu_p1_encode;
-                tcfg3.grammar.decode_fn       = v41_hu_p1_decode;
-                tcfg3.grammar.tok_user        = g3_toks;
-                q4_spec_turbo_t *st3 = q4_spec_turbo_create(&tcfg3);
-                CHECK(st3 != NULL, "v4.1 P1-1 created 3-way Grammar spec_turbo");
-                if (st3) {
-                    q4_spec_turbo_grammar_t *g3 = q4_spec_turbo_get_grammar(st3);
-                    const q4_spec_turbo_param_spec_t pspec = { "x", Q4_SPEC_TURBO_PTYPE_STRING, true };
-                    const q4_spec_turbo_schema_desc_t sd_a = { "tA", &pspec, 1u };
-                    const q4_spec_turbo_schema_desc_t sd_b = { "tB", &pspec, 1u };
-                    const q4_spec_turbo_schema_desc_t sd_c = { "tC", &pspec, 1u };
-                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_a);
-                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_b);
-                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_c);
-                    q4_engine_set_spec_turbo(eng, st3);
-
-                    q4_gen_params_t gp_t3 = gp_df2;
-                    gp_t3.max_tokens = 6;
-                    gp_t3.draft_n    = 7;
-                    gp_t3.draft_tree = true;
-
-                    q4_engine_set_mock_tree_verify(eng, true, false);
-                    q4_engine_set_mock_astra_tree(eng, false);
-                    q4_turn_timings_t tm_leg, tm_ast;
-                    q4_engine_reset_kv(eng);
-                    CHECK(q4_generate(eng, p3, 8u, &gp_t3, NULL, NULL, o_leg, &nl3, &tm_leg) == Q4_FINISH_LENGTH &&
-                          nl3 == 6u && memcmp(ref3, o_leg, 6u * sizeof(int32_t)) == 0 &&
-                          tm_leg.tree_fork_hits == 0ULL && tm_leg.sam_df2_skips > 0ULL,
-                          "v4.1 P1-1 legacy tree_verify=1 astra=0 falls back cleanly to linear spine (0 error)");
-
-                    q4_engine_set_mock_astra_tree(eng, true);
-                    gp_t3.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
-                    q4_engine_reset_kv(eng);
-                    CHECK(q4_generate(eng, p3, 8u, &gp_t3, NULL, NULL, o_ast, &na3, &tm_ast) == Q4_FINISH_LENGTH &&
-                          na3 == 6u && memcmp(ref3, o_ast, 6u * sizeof(int32_t)) == 0 &&
-                          tm_ast.tree_cycles > 0ULL && tm_ast.tree_fork_hits >= 1ULL,
-                          "v4.1 P1-1 astra_cap_ok=true verifies 3-way Q4_TREE_KIND_ASTRA tree and rescues fork");
-
-                    q4_engine_set_spec_turbo(eng, NULL);
-                    q4_engine_set_mock_astra_tree(eng, false);
-                    q4_engine_set_mock_tree_verify(eng, false, false);
-                    q4_spec_turbo_destroy(st3);
-                }
-            }
-
-            /* P1-2: ngram_cooldown expires cleanly after 12 steps under default eff_sam_skip_df2 */
-            {
-                const int32_t cdp[8] = { 411, 412, 413, 414, 415, 416, 417, 418 };
-                int32_t cdb[48], cdo[48];
-                uint32_t ncdb = 0u, ncdo = 0u;
-                q4_gen_params_t gp_cdb = gp_off;
-                gp_cdb.max_tokens = 48;
-                q4_engine_reset_kv(eng);
-                CHECK(q4_generate(eng, cdp, 8u, &gp_cdb, NULL, NULL, cdb, &ncdb, NULL) == Q4_FINISH_LENGTH &&
-                      ncdb == 48u,
-                      "v4.1 P1-2 cooldown baseline");
-                int32_t seq[56];
-                memcpy(seq, cdp, 8u * sizeof(int32_t));
-                memcpy(seq + 8, cdb, 48u * sizeof(int32_t));
-
-                q4_spec_turbo_cfg_t cdcfg;
-                q4_spec_turbo_cfg_default(&cdcfg);
-                cdcfg.enable_radix         = false;
-                cdcfg.enable_grammar       = false;
-                cdcfg.pld.ring_cap         = 8192u;
-                cdcfg.pld.enable_rest_tree = false;
-                cdcfg.pld.respect_doc_id   = true;
-                q4_spec_turbo_t *stcd = q4_spec_turbo_create(&cdcfg);
-                CHECK(stcd != NULL, "v4.1 P1-2 created cooldown spec_turbo");
-                if (stcd) {
-                    int32_t bad0[7] = { 91001, seq[4], seq[5], seq[6], seq[7], seq[8], (seq[9]  == 990) ? 991 : 990 };
-                    int32_t bad1[7] = { 91002, seq[5], seq[6], seq[7], seq[8], seq[9], (seq[10] == 992) ? 993 : 992 };
-                    (void)q4_spec_turbo_ingest_context(stcd, bad0, 7u, Q4_SPEC_TURBO_SRC_RAG, 1u);
-                    (void)q4_spec_turbo_ingest_context(stcd, bad1, 7u, Q4_SPEC_TURBO_SRC_RAG, 2u);
-                    for (uint32_t k = 36u; k <= 52u; k++) {
-                        int32_t probe[8] = {
-                            (int32_t)(92000u + k),
-                            seq[k - 4u], seq[k - 3u], seq[k - 2u], seq[k - 1u], seq[k],
-                            seq[k + 1u], seq[k + 2u]
-                        };
-                        (void)q4_spec_turbo_ingest_context(stcd, probe, 8u, Q4_SPEC_TURBO_SRC_RAG, 100u + k);
-                    }
-                    q4_engine_set_mock_fused_spec(eng, true);
-                    q4_engine_set_spec_turbo(eng, stcd);
-                    q4_gen_params_t gp_cd = gp_df2;
-                    gp_cd.draft_n               = 1;
-                    gp_cd.max_tokens            = 48;
-                    gp_cd.ngram_first           = false;
-                    gp_cd.sam_skip_df2_explicit = false;
-                    q4_engine_reset_kv(eng);
-                    CHECK(q4_generate(eng, cdp, 8u, &gp_cd, NULL, NULL, cdo, &ncdo, NULL) == Q4_FINISH_LENGTH &&
-                          ncdo == 48u && memcmp(cdb, cdo, 48u * sizeof(int32_t)) == 0,
-                          "v4.1 P1-2 default eff_sam_skip_df2 cooldown parity");
-                    uint64_t f_cd = 0ULL, z_cd = 0ULL, fb_cd = 0ULL;
-                    q4_engine_get_spec_fused_stats(eng, &f_cd, &z_cd, &fb_cd);
-                    CHECK(z_cd >= 5ULL && fb_cd == 0ULL,
-                          "v4.1 P1-2 ngram_cooldown expires cleanly after 12 steps under default eff_sam_skip_df2");
-                    q4_engine_set_spec_turbo(eng, NULL);
-                    q4_engine_set_mock_fused_spec(eng, false);
-                    q4_spec_turbo_destroy(stcd);
-                }
-            }
             q4_engine_close(eng);
         }
     }
@@ -37504,12 +35910,6 @@ static void test_v41_host_cecar_ace_frspec(void) {
           q4_frspec_build_dsp_cmd(Q4_FRSPEC_OP_OBSERVE, 0u, 0u, 0ULL, 1u, &cmd) == -1 &&
           q4_frspec_build_dsp_cmd(Q4_FRSPEC_OP_OBSERVE, 0u, 0u, 0x1000ULL, Q4_FRSPEC_MAX_PROMPT + 1u, &cmd) == -1,
           "v4.1 Q4_OP_SET_DF2_FRSPEC fails closed on bad action/NULL va/overflow");
-    CHECK(q4_engine_spec_wave_build_cmd(0x200000ULL, 0x300000ULL, 16u, 248320u,
-                                        0x400000ULL, true, true, 0u, &cmd) == 0 &&
-          cmd.opcode == Q4_OP_AUTONOMOUS_SPEC_WAVE && cmd.batch_k == 16u &&
-          (cmd.flags & Q4_STEP_FLAG_HAS_PLE_EMB) != 0u && (cmd.arg[7] & 2ULL) == 2ULL,
-          "v4.1 Q4_OP_AUTONOMOUS_SPEC_WAVE cmd encodes Layer-1 PLE sync + BF16 + B=16");
-
     q4_engine_config_t ecfg;
     q4_engine_config_default(&ecfg);
     ecfg.cpu_ref_mode = true;
@@ -37541,7 +35941,7 @@ static void test_v41_host_cecar_ace_frspec(void) {
                   "v4.1 legacy DSP skips unsupported Q4_OP_SET_DF2_FRSPEC cleanly");
 
             /* PR #239 DSP with Q4_DSP_CAP_DF2_FRSPEC syncs live + unlocks B=16 DFlash2 */
-            q4_engine_set_mock_dsp_caps(eng, Q4_DSP_CAP_DF2_FRSPEC | Q4_DSP_CAP_SPEC_WAVE_MFD);
+            q4_engine_set_mock_dsp_caps(eng, Q4_DSP_CAP_DF2_FRSPEC);
             CHECK(q4_engine_frspec_attach_vocab(eng, &vp) == 0, "v4.1 cap-enabled FR-Spec attach");
             int32_t oov[3] = { (int32_t)m_static, (int32_t)(m_static + 1u), (int32_t)m_static };
             CHECK(q4_engine_frspec_observe(eng, oov, 3u, true) == 2u, "v4.1 FR-Spec observe dedups OOV");
@@ -37573,30 +35973,6 @@ static void test_v41_host_cecar_ace_frspec(void) {
                   q4_engine_dflash2_max_draft(eng) == Q4_DF_MAX_DRAFT_B16 &&
                   q4_engine_dflash2_draft_ex(eng, 1, 0u, Q4_DF_MAX_DRAFT_B16, NULL, b16_t, b16_p) == 0,
                   "v4.1 B=16 DFlash2 drafts full 15-token batch cleanly");
-
-            q4_wave_result_t wres;
-            CHECK(q4_engine_run_spec_wave(eng, 1, 0u, 2u, 32u, NULL, NULL, true,
-                                          NULL, NULL, NULL, NULL, &wres) == 0 &&
-                  wres.steps_executed == 2u && wres.total_emitted == 32u,
-                  "v4.1 Q4_OP_AUTONOMOUS_SPEC_WAVE host runner executes 2x B=16 wave");
-
-            /* 2-step K=1 wave PLE history boundary: Step 1 prev2 == [seed_prev1, init_anchor] */
-            q4_engine_reset_kv(eng);
-            const int32_t sp2[2] = { 11, 22 };
-            q4_engine_sync_live_hist(eng, sp2, 2u);
-            q4_wave_dspark_cfg_t dc1;
-            q4_wave_dspark_cfg_default(&dc1, true);
-            dc1.min_k = 1u; dc1.max_k = 1u;
-            int32_t prev2[2] = { -1, -1 };
-            CHECK(q4_engine_run_spec_wave(eng, 33, 2u, 2u, 2u, NULL, &dc1, true,
-                                          NULL, NULL, NULL, NULL, &wres) == 0,
-                  "v4.1 2-step K=1 wave completes");
-            q4_engine_wave_last_ple_prev2(eng, prev2);
-            int32_t hc[8] = {0};
-            size_t hl = q4_engine_copy_live_hist(eng, hc, 8u);
-            CHECK(prev2[0] == 22 && prev2[1] == 33 && hl == 4u &&
-                  hc[0] == 11 && hc[1] == 22 && hc[2] == 33,
-                  "v4.1 2-step wave rolling PLE prev2 & eng->hist_tokens exact alignment");
 
             /* CECAR top_k==1 cold top-1 protection regression */
             {
@@ -37722,26 +36098,6 @@ static void test_v41_host_cecar_ace_frspec(void) {
               "v4.1 Watch-Your-Norms Eq. 4 preserves exact L2 variance when skipping tail cold misses");
     }
 
-    /* 5. Tier-0 Lossless CodePLD-N6 (<= 16 KiB L1d, 0 extra heap) inside q4_spec_turbo */
-    {
-        CHECK(sizeof(q4_codepld_n6_t) <= Q4_CODEPLD_N6_MAX_BYTES,
-              "v4.1 CodePLD-N6 fits strictly within 16 KiB L1d");
-        q4_spec_turbo_cfg_t scfg;
-        q4_spec_turbo_cfg_default(&scfg);
-        q4_spec_turbo_t *st = q4_spec_turbo_create(&scfg);
-        CHECK(st != NULL, "v4.1 q4_spec_turbo creates w/ embedded CodePLD-N6");
-        if (st) {
-            const int32_t seq[16] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160 };
-            CHECK(q4_spec_turbo_ingest_context(st, seq, 16u, Q4_SPEC_TURBO_SRC_PROMPT, 0u) == Q4_SPEC_TURBO_OK,
-                  "v4.1 CodePLD-N6 context ingest");
-            q4_spec_turbo_draft_t dr;
-            CHECK(q4_spec_turbo_draft(st, 50, seq, 5u, 0.0f, 0.9f, &dr) == Q4_SPEC_TURBO_OK &&
-                  dr.stage == Q4_SPEC_TURBO_CASCADE_PLD && dr.codepld_n6_hit &&
-                  dr.codepld_order == 5u && dr.tokens[0] == 60,
-                  "v4.1 Tier-0 CodePLD-N6 matches 5-gram suffix & drafts lossless continuation");
-            q4_spec_turbo_destroy(st);
-        }
-    }
 }
 
 static void test_v41_adaptive_spec_al(void) {
@@ -40903,18 +39259,13 @@ int main(void) {
     test_v321_1693_wave_1k150_phase2();
     test_v322_1701_forensic_p0_and_dmtp();
     test_v323_1718_eg_b10_b11();
-    test_v324_1744_eg_b5_dfly2();
     test_v325_1752_dfly2_mb_embd_fetch();
     test_v302_e3_fuzz_regressions();
     test_v302_multisoc_va_ledger();
     test_v302_8gb_ufs_stream_adaptive_k();
     test_v302_p0_dmabuf_elastic_and_low_ram();
     test_v302_qwen4_ecosystem_bugs();
-    test_v7_yoroxi_mokv();
     test_v7_8gb_cold_miss_ace_skip();
-    test_v7_allotrope_mixed_kv();
-    test_v7_stridekv_qsa_paging();
-    test_v7_moonshot_spec_turbo();
     test_v302_silicon_multimodal_twopass_and_adaptive_k();
     test_v302_vision_vit_hmx_perf();
     test_v7_phase_d_fitq2_host_loader();
@@ -41226,14 +39577,6 @@ int main(void) {
         }
 
         /* 6. [N3] Adreno cl_qcom_perf_hint thermal step-down mapping & NULL-safe wrappers */
-        CHECK(q4_tier2_gpu_thermal_to_qcom_perf_hint(-1) == Q4_QCL_PERF_HINT_HIGH_QCOM &&
-              q4_tier2_gpu_thermal_to_qcom_perf_hint(0)  == Q4_QCL_PERF_HINT_HIGH_QCOM &&
-              q4_tier2_gpu_thermal_to_qcom_perf_hint(1)  == Q4_QCL_PERF_HINT_HIGH_QCOM &&
-              q4_tier2_gpu_thermal_to_qcom_perf_hint(2)  == Q4_QCL_PERF_HINT_NORMAL_QCOM &&
-              q4_tier2_gpu_thermal_to_qcom_perf_hint(3)  == Q4_QCL_PERF_HINT_LOW_QCOM &&
-              q4_tier2_gpu_thermal_to_qcom_perf_hint(4)  == Q4_QCL_PERF_HINT_LOW_QCOM &&
-              q4_tier2_gpu_thermal_to_qcom_perf_hint(6)  == Q4_QCL_PERF_HINT_LOW_QCOM,
-              "v4.2 [N3] Adreno cl_qcom_perf_hint mapping: NONE/LIGHT=HIGH(0x40C3), MODERATE=NORMAL(0x40C4), SEVERE+=LOW(0x40C5)");
         CHECK(q4_tier2_gpu_set_thermal_status(NULL, 0) == 0 &&
               q4_tier2_gpu_set_thermal_status(NULL, 2) == 0 &&
               q4_tier2_gpu_set_thermal_status(NULL, 3) == 0,

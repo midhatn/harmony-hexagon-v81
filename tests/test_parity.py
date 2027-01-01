@@ -458,6 +458,11 @@ def discover_and_compare(
     got_dir: Path,
     required_stages: Optional[Sequence[str]] = None,
     allow_missing_got: bool = False,
+    min_coverage: float = 0.80,
+    max_missing: Optional[int] = None,
+    rope_cos_path: Optional[Path] = None,
+    rope_sin_path: Optional[Path] = None,
+    rope_cos_sin_path: Optional[Path] = None,
 ) -> Tuple[bool, Dict[str, Any], str]:
     manifest: Dict[str, Any] = {}
     man_path = ref_dir / "manifest.json"
@@ -485,17 +490,48 @@ def discover_and_compare(
         if p.is_file() and p.suffix.lower() in valid_ext_set and p.name.lower() not in skip_names
     )
 
+    # Issue #452: Pre-index got_dir files by exact basename and stem so subdirectory-relocated
+    # or extension-converted device dumps (e.g. tok1/final_logits.f32) are discovered before
+    # declaring missing.
+    got_by_name: Dict[str, List[Path]] = {}
+    got_by_stem: Dict[str, List[Path]] = {}
+    if got_dir.exists():
+        got_all = sorted(
+            (
+                p for p in got_dir.rglob("*")
+                if p.is_file() and p.suffix.lower() in valid_ext_set and p.name.lower() not in skip_names
+            ),
+            key=lambda p: (ext_rank[p.suffix.lower()], p.relative_to(got_dir).as_posix()),
+        )
+        for p in got_all:
+            got_by_name.setdefault(p.name, []).append(p)
+            got_by_stem.setdefault(p.stem, []).append(p)
+
     comparisons: List[Dict[str, Any]] = []
     missing_in_got: List[str] = []
+    notes: List[str] = []
 
     for rp in ref_files:
         rel = rp.relative_to(ref_dir).as_posix()
         stem = rp.stem
-        # Locate matching file in got_dir (exact relative path first, then same stem with any tensor ext)
+        relocated_warn: Optional[str] = None
+        # Locate matching file in got_dir:
+        # (1) exact relative path, (2) same stem at same relative path (priority ext order),
+        # (3) unique basename anywhere under got_dir, (4) unique stem anywhere under got_dir (#452).
         gp = got_dir / rel
         if not gp.exists():
             cands = [got_dir / rp.with_suffix(ext).relative_to(ref_dir) for ext in valid_exts]
             gp = next((c for c in cands if c.exists()), gp)
+        if not gp.exists():
+            name_hits = got_by_name.get(rp.name, [])
+            if len(name_hits) == 1:
+                gp = name_hits[0]
+                relocated_warn = f"Relocated basename match: {gp.relative_to(got_dir).as_posix()} (expected {rel})"
+            else:
+                stem_hits = got_by_stem.get(stem, [])
+                if len(stem_hits) == 1:
+                    gp = stem_hits[0]
+                    relocated_warn = f"Relocated stem match: {gp.relative_to(got_dir).as_posix()} (expected {rel})"
         if not gp.exists():
             missing_in_got.append(rel)
             if not allow_missing_got:
@@ -532,7 +568,57 @@ def discover_and_compare(
             continue
         got_arr, got_raw = load_tensor(gp, meta)
         c = compare_pair(rel, ref_arr, ref_raw, got_arr, got_raw, rule, custom_thresholds=meta.get("thresholds"))
+        if relocated_warn:
+            c.setdefault("warnings", []).append(relocated_warn)
         comparisons.append(c)
+
+    # Issue #451: Wire 1M-context RoPE FP64-angle precision verification (#41) whenever dumps are provided
+    # explicitly or present under got_dir (rope_cos_1m.* + rope_sin_1m.* or rope_cos_sin_1m.*).
+    def _find_got_stem(st: str) -> Optional[Path]:
+        hits = got_by_stem.get(st, [])
+        return hits[0] if hits else None
+
+    rope_cs_arr: Optional[np.ndarray] = None
+    rope_label = "rope_1m_precision"
+    if rope_cos_sin_path and rope_cos_sin_path.exists():
+        rope_cs_arr, _ = load_tensor(rope_cos_sin_path)
+        rope_label = rope_cos_sin_path.name
+    elif rope_cos_path and rope_sin_path and rope_cos_path.exists() and rope_sin_path.exists():
+        rc, _ = load_tensor(rope_cos_path)
+        rs, _ = load_tensor(rope_sin_path)
+        rope_cs_arr = np.concatenate([rc.ravel(), rs.ravel()])
+        rope_label = f"{rope_cos_path.name}+{rope_sin_path.name}"
+    else:
+        auto_cs = _find_got_stem("rope_cos_sin_1m")
+        auto_cos = _find_got_stem("rope_cos_1m")
+        auto_sin = _find_got_stem("rope_sin_1m")
+        if auto_cs is not None:
+            rope_cs_arr, _ = load_tensor(auto_cs)
+            rope_label = auto_cs.relative_to(got_dir).as_posix()
+        elif auto_cos is not None and auto_sin is not None:
+            rc, _ = load_tensor(auto_cos)
+            rs, _ = load_tensor(auto_sin)
+            rope_cs_arr = np.concatenate([rc.ravel(), rs.ravel()])
+            rope_label = f"{auto_cos.relative_to(got_dir).as_posix()}+{auto_sin.relative_to(got_dir).as_posix()}"
+
+    rope_1m_result: Optional[Dict[str, Any]] = None
+    if rope_cs_arr is not None:
+        r_ok, r_meta = verify_rope_1m_precision(rope_cs_arr, pos=1_000_000)
+        rope_1m_result = {"passed": r_ok, **r_meta}
+        comparisons.append({
+            "name": rope_label,
+            "rule": "rope_1m_precision",
+            "kind": "rope_1m",
+            "status": "PASS" if r_ok else "FAIL",
+            "max_abs_err": r_meta["max_abs_err"],
+            "issues": [] if r_ok else [
+                f"1M-context RoPE FP64-angle precision err={r_meta['max_abs_err']:.3e} > tol={r_meta['tol']:.1e}"
+            ],
+            "warnings": [],
+            "owner_hint": "@dsp-kernels (qsa_attn.c / RoPE FP64 #41)",
+        })
+    else:
+        notes.append("rope_1m check skipped: no dump provided")
 
     # Also handle explicit rollback self-comparison inside got_dir if two files exist
     # (e.g. `deltanet_state_before_spec.bin` vs `deltanet_state_after_rollback.bin`)
@@ -571,14 +657,35 @@ def discover_and_compare(
 
     n_pass = sum(1 for c in comparisons if c["status"] == "PASS")
     n_fail = sum(1 for c in comparisons if c["status"] == "FAIL")
-    passed = (n_fail == 0 and len(missing_req) == 0 and len(comparisons) > 0)
+    n_ref = len(ref_files)
+    n_compared_ref = n_ref - len(missing_in_got)
+    coverage = (n_compared_ref / float(n_ref)) if n_ref > 0 else 1.0
+    # Issue #450: Enforce coverage floor & optional max_missing cap under --allow-missing so
+    # heavily-omitted dumps cannot silently pass with 0 FAIL.
+    coverage_issues: List[str] = []
+    if allow_missing_got and n_ref > 0:
+        if coverage + 1e-12 < float(min_coverage):
+            coverage_issues.append(
+                f"Coverage {n_compared_ref}/{n_ref} ({coverage * 100.0:.1f}%) below --min-coverage "
+                f"{float(min_coverage) * 100.0:.1f}% ({len(missing_in_got)} reference files missing)"
+            )
+        if max_missing is not None and len(missing_in_got) > int(max_missing):
+            coverage_issues.append(
+                f"Missing reference files {len(missing_in_got)} exceeds --max-missing={int(max_missing)}"
+            )
+    passed = (
+        n_fail == 0
+        and len(missing_req) == 0
+        and len(coverage_issues) == 0
+        and len(comparisons) > 0
+    )
 
     md_lines = [
         f"## Real-Weights Numerical Parity Report — `{'PASS' if passed else 'FAIL'}`",
         "",
         f"- **Reference:** `{ref_dir}`",
         f"- **Target:** `{got_dir}`",
-        f"- **Checks:** {n_pass} PASS / {n_fail} FAIL (total {len(comparisons)})",
+        f"- **Checks:** {n_pass} PASS / {n_fail} FAIL (total {len(comparisons)}; ref coverage {n_compared_ref}/{n_ref} = {coverage * 100.0:.1f}%, skipped={len(missing_in_got)})",
         "",
         "| Tensor / Stage | Kind | Status | Cosine | Max Abs Err | Rel L2 | Extra (Top-1 / Top-5 / Diffs) |",
         "|---|---|---|---:|---:|---:|---|",
@@ -601,13 +708,27 @@ def discover_and_compare(
             extra = f"overlap={c['min_overlap']:.3f} (exact {c['exact_rows']}/{c['total_rows']})"
         elif c["issues"]:
             extra = c["issues"][0][:60]
+        elif c.get("warnings"):
+            extra = c["warnings"][0][:60]
         md_lines.append(
             f"| `{c['name']}` | {c['kind']} | **{c['status']}** | {cos_s} | {mae_s} | {rl2_s} | {extra} |"
         )
+    if missing_in_got:
+        md_lines += ["", f"### Skipped / Missing Reference Files ({len(missing_in_got)}/{n_ref})", ""]
+        for m in missing_in_got:
+            md_lines.append(f"- `{m}`")
+    if coverage_issues:
+        md_lines += ["", "### Coverage Floor Failures", ""]
+        for ci in coverage_issues:
+            md_lines.append(f"- {ci}")
     if missing_req:
         md_lines += ["", "### Missing Required Stages", ""]
         for r in missing_req:
             md_lines.append(f"- `{r}`")
+    if notes:
+        md_lines += ["", "### Notes", ""]
+        for nt in notes:
+            md_lines.append(f"- {nt}")
 
     md = "\n".join(md_lines) + "\n"
     report = {
@@ -616,8 +737,15 @@ def discover_and_compare(
         "got_dir": str(got_dir),
         "n_pass": n_pass,
         "n_fail": n_fail,
+        "n_ref_files": n_ref,
+        "n_compared_ref": n_compared_ref,
+        "coverage": round(coverage, 6),
+        "min_coverage": float(min_coverage),
+        "coverage_issues": coverage_issues,
         "missing_in_got": missing_in_got,
         "missing_required_stages": missing_req,
+        "rope_1m": rope_1m_result,
+        "notes": notes,
         "comparisons": comparisons,
     }
     return passed, report, md
@@ -750,10 +878,49 @@ def run_self_test() -> int:
         np.save(ref / "mtp_logits.npy", mtp)
         (got / "mtp_logits.f32").write_bytes(mtp.tobytes())
         (got / "mtp_logits.bin").write_bytes(b"\x00" * (512 * 4))  # corrupt .bin must NOT shadow .f32!
-        ok_det, rep_det, _ = discover_and_compare(ref, got)
+        ok_det, rep_det, md_det = discover_and_compare(ref, got)
         assert ok_det and rep_det["n_pass"] == 7, f"#449 deterministic .f32-before-.bin failed: {rep_det}"
+        assert "rope_1m check skipped: no dump provided" in md_det, "#451 skipped note missing from report"
 
-    print("[PASS] test_parity.py self-test: all 5 assertions passed (clean, 1-ULP rollback, NaN, top-1 flip, #449 ext priority).")
+        # Issue #451: verify_rope_1m_precision auto-wired when rope_cos_1m/rope_sin_1m dumps exist
+        half = 32
+        idx = np.arange(half, dtype=np.float64)
+        inv_freq = 1.0 / (10_000_000.0 ** (2.0 * idx / 64.0))
+        ang = np.fmod(1_000_000.0 * inv_freq, 2.0 * math.pi)
+        np.save(got / "rope_cos_1m.npy", np.cos(ang).astype(np.float32))
+        np.save(got / "rope_sin_1m.npy", np.sin(ang).astype(np.float32))
+        ok_r1m, rep_r1m, _ = discover_and_compare(ref, got)
+        assert ok_r1m and rep_r1m["rope_1m"] and rep_r1m["rope_1m"]["passed"], f"#451 RoPE 1M PASS failed: {rep_r1m}"
+        # Inject FP32 angle drift into rope_cos_1m -> MUST FAIL!
+        bad_cos = np.cos(ang).astype(np.float32)
+        bad_cos[0] += 1e-2
+        np.save(got / "rope_cos_1m.npy", bad_cos)
+        ok_r1m_bad, rep_r1m_bad, _ = discover_and_compare(ref, got)
+        assert not ok_r1m_bad and rep_r1m_bad["n_fail"] == 1, f"#451 RoPE 1M drift MUST fail: {rep_r1m_bad}"
+        (got / "rope_cos_1m.npy").unlink()
+        (got / "rope_sin_1m.npy").unlink()
+
+        # Issue #452: subdirectory-relocated dump (tok1/final_logits.f32) matches flat reference
+        sub_got = Path(td) / "got_sub"
+        (sub_got / "tok1").mkdir(parents=True)
+        np.save(sub_got / "tok1" / "layer0_deltanet.npy", dn)
+        np.save(sub_got / "tok1" / "layer1_engram_hash_ids.npy", hids)
+        np.save(sub_got / "tok1" / "layer0_moe_topk_idx.npy", moe_idx)
+        (sub_got / "tok1" / "final_logits.f32").write_bytes(logits.tobytes())
+        np.save(sub_got / "tok1" / "edge_zero.npy", z)
+        (sub_got / "tok1" / "mtp_logits.f32").write_bytes(mtp.tobytes())
+        ok_reloc, rep_reloc, _ = discover_and_compare(ref, sub_got)
+        assert ok_reloc and rep_reloc["n_pass"] == 6, f"#452 relocated subdirectory match failed: {rep_reloc}"
+
+        # Issue #450: --allow-missing enforces coverage floor and lists skipped files in Markdown
+        partial_got = Path(td) / "got_partial"
+        partial_got.mkdir()
+        np.save(partial_got / "final_logits.npy", logits)
+        ok_part, rep_part, md_part = discover_and_compare(ref, partial_got, allow_missing_got=True)
+        assert not ok_part, f"#450 partial dump (1/6 = 16.7%) MUST FAIL coverage floor: {rep_part}"
+        assert len(rep_part["missing_in_got"]) == 5 and "Skipped / Missing Reference Files" in md_part
+
+    print("[PASS] test_parity.py self-test: all 8 assertions passed (clean, 1-ULP rollback, NaN, top-1 flip, #449 ext priority, #450 coverage floor, #451 RoPE 1M, #452 relocated dumps).")
     return 0
 
 
@@ -765,7 +932,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--adb", default=DEFAULT_ADB, help="Path to adb.exe (never calls kill-server)")
     ap.add_argument("--serial", default=DEFAULT_SERIAL, help="ADB device serial")
     ap.add_argument("--require-stage", action="append", default=[], help="Regex of required tensor stage")
-    ap.add_argument("--allow-missing", action="store_true", help="Skip reference files absent from --got (incremental bring-up)")
+    ap.add_argument("--allow-missing", action="store_true", help="Skip reference files absent from --got (subject to --min-coverage)")
+    ap.add_argument("--min-coverage", type=float, default=0.80, help="Minimum fraction of ref files required under --allow-missing (default: 0.80)")
+    ap.add_argument("--max-missing", type=int, default=None, help="Optional maximum missing ref files allowed under --allow-missing")
+    ap.add_argument("--rope-cos", type=Path, default=None, help="Optional 1M-context RoPE cos dump path (#41/#451)")
+    ap.add_argument("--rope-sin", type=Path, default=None, help="Optional 1M-context RoPE sin dump path (#41/#451)")
+    ap.add_argument("--rope-cos-sin", type=Path, default=None, help="Optional combined 1M-context RoPE cos+sin dump path (#41/#451)")
     ap.add_argument("--json", type=Path, dest="json_out", help="Write full JSON report")
     ap.add_argument("--markdown", type=Path, dest="md_out", help="Write Markdown table")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
@@ -786,6 +958,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.got,
         required_stages=args.require_stage or None,
         allow_missing_got=args.allow_missing,
+        min_coverage=args.min_coverage,
+        max_missing=args.max_missing,
+        rope_cos_path=args.rope_cos,
+        rope_sin_path=args.rope_sin,
+        rope_cos_sin_path=args.rope_cos_sin,
     )
     print(md)
     if not passed:
@@ -795,6 +972,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  [FAIL] {c['name']} -> {c.get('owner_hint', '')}")
                 for iss in c["issues"]:
                     print(f"         {iss}")
+        for ci in report.get("coverage_issues", []):
+            print(f"  [FAIL] {ci}")
         for r in report["missing_required_stages"]:
             print(f"  [FAIL] Missing required stage matching /{r}/")
 
