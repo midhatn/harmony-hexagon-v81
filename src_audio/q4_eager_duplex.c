@@ -97,6 +97,22 @@ static bool duplex_mul_size(size_t a, size_t b, size_t *out) {
     return true;
 }
 
+static inline uint32_t duplex_add_u32_sat(uint32_t a, uint32_t b) {
+    return (b > UINT32_MAX - a) ? UINT32_MAX : (a + b);
+}
+
+static inline uint32_t duplex_calc_frame_ms(size_t n_samples, uint32_t sample_rate) {
+    if (sample_rate == 0u) return 1u;
+    const uint64_t sr = (uint64_t)sample_rate;
+    const uint64_t ns = (uint64_t)n_samples;
+    const uint64_t ms = (ns <= UINT64_MAX / 1000ULL)
+                            ? ((ns * 1000ULL) / sr)
+                            : ((ns / sr) * 1000ULL);
+    if (ms == 0ULL) return 1u;
+    if (ms > (uint64_t)(UINT32_MAX / 4u)) return UINT32_MAX / 4u;
+    return (uint32_t)ms;
+}
+
 static float duplex_fp16_to_f32(uint16_t h) {
     const uint32_t sign = ((uint32_t)(h >> 15)) << 31;
     uint32_t exp = (uint32_t)((h >> 10) & 0x1Fu);
@@ -366,32 +382,44 @@ static float vad_step_core(q4_duplex_vad_state_t *st,
     if (sample_rate > 48000u) sample_rate = 48000u;
     vad_update_biquads(st, sample_rate);
 
-    uint32_t frame_ms = (uint32_t)(((uint64_t)n_samples * 1000ULL) / (uint64_t)sample_rate);
-    if (frame_ms == 0u) frame_ms = 1u;
+    uint32_t frame_ms = duplex_calc_frame_ms(n_samples, sample_rate);
 
     /* Fast path: if an external TEN-VAD-compatible frame hook is attached, use its probability */
     if (st->cfg.ext_vad_fn != NULL) {
-        int16_t tmp_s16[320];
+        int16_t stack_s16[1024];
+        int16_t *heap_s16 = NULL;
         const int16_t *s16_ptr = pcm16_opt;
         size_t s16_n = n_samples;
         if (!s16_ptr) {
-            if (s16_n > 320u) s16_n = 320u;
+            int16_t *dst_s16 = stack_s16;
+            if (s16_n > 1024u) {
+                size_t alloc_b = 0u;
+                if (duplex_mul_size(s16_n, sizeof(int16_t), &alloc_b)) {
+                    heap_s16 = (int16_t *)malloc(alloc_b);
+                }
+                if (heap_s16) {
+                    dst_s16 = heap_s16;
+                } else {
+                    s16_n = 1024u;
+                }
+            }
             for (size_t i = 0u; i < s16_n; i++) {
                 float v = pcm_f32[i];
                 if (!isfinite(v)) v = 0.0f;
                 if (v > 1.0f) v = 1.0f;
                 else if (v < -1.0f) v = -1.0f;
-                tmp_s16[i] = (int16_t)lrintf(v * 32767.0f);
+                dst_s16[i] = (int16_t)lrintf(v * 32767.0f);
             }
-            s16_ptr = tmp_s16;
+            s16_ptr = dst_s16;
         }
         float p = st->cfg.ext_vad_fn(s16_ptr, s16_n, sample_rate, st->cfg.ext_vad_user);
+        free(heap_s16);
         if (!isfinite(p) || p < 0.0f) p = 0.0f;
         if (p > 1.0f) p = 1.0f;
         st->frame_count++;
         const bool cand = (p >= st->cfg.speech_prob_thresh);
         if (cand) {
-            st->onset_acc_ms += frame_ms;
+            st->onset_acc_ms = duplex_add_u32_sat(st->onset_acc_ms, frame_ms);
             if (st->onset_acc_ms >= st->cfg.onset_ms || st->in_speech) {
                 st->in_speech   = true;
                 st->hang_rem_ms = st->cfg.hangover_ms;
@@ -523,7 +551,7 @@ static float vad_step_core(q4_duplex_vad_state_t *st,
         st->env_var   = 0.90f * st->env_var + 0.10f * (diff * diff);
         const float env_cv = sqrtf(st->env_var) / (st->env_mean + 1e-6f);
         if (rms_speech > st->noise_floor_speech && env_cv < 0.20f && sfm > 0.65f) {
-            st->stationary_ms += frame_ms;
+            st->stationary_ms = duplex_add_u32_sat(st->stationary_ms, frame_ms);
         } else if (st->stationary_ms > frame_ms * 2u) {
             st->stationary_ms -= frame_ms * 2u;
         } else {
@@ -531,7 +559,7 @@ static float vad_step_core(q4_duplex_vad_state_t *st,
         }
 
         if (rms_speech < st->min_win_rms) st->min_win_rms = rms_speech;
-        st->min_win_ms += frame_ms;
+        st->min_win_ms = duplex_add_u32_sat(st->min_win_ms, frame_ms);
         if (st->min_win_ms >= 1500u) {
             if (st->min_win_rms > st->noise_floor_speech && sfm > 0.55f) {
                 st->noise_floor_speech = 0.70f * st->noise_floor_speech + 0.30f * st->min_win_rms;
@@ -568,7 +596,7 @@ static float vad_step_core(q4_duplex_vad_state_t *st,
     }
 
     if (is_candidate) {
-        st->onset_acc_ms += frame_ms;
+        st->onset_acc_ms = duplex_add_u32_sat(st->onset_acc_ms, frame_ms);
         if (st->onset_acc_ms >= st->cfg.onset_ms || st->in_speech) {
             st->in_speech   = true;
             st->hang_rem_ms = st->cfg.hangover_ms;
@@ -1049,8 +1077,6 @@ static void st_free_tref(st_tref_t *ref) {
     if (q4_aud_packed_w_destroy) {
         q4_aud_packed_w_destroy(ref->packed);
     }
-#else
-    q4_aud_packed_w_destroy(ref->packed);
 #endif
     ref->packed = NULL;
 }
@@ -1435,7 +1461,7 @@ static inline bool st_have_packed_gemm(void) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
     return (q4_aud_gemm_packed_multi != NULL);
 #else
-    return true;
+    return false;
 #endif
 }
 
@@ -1457,6 +1483,7 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
             return;
         }
     }
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
     /* Fast path: pre-packed SMMLA / SVE-I8MM / SDOT 8x8 tiled GEMM on 6T spin-wait aud_tpool_t */
     if (M >= 2u && w->packed != NULL && st_have_packed_gemm()) {
         const q4_aud_packed_w_t *pws[1] = { w->packed };
@@ -1465,6 +1492,7 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
         q4_aud_gemm_packed_multi(1u, pws, bs, ys, M, X, ctx->n_threads);
         return;
     }
+#endif
     const uint32_t nb_act = (K + Q4_ST_ACT_BLK - 1u) / Q4_ST_ACT_BLK;
     const uint32_t k_pad  = nb_act * Q4_ST_ACT_BLK;
 
@@ -1485,16 +1513,22 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
                 const uint32_t len = (off + Q4_ST_ACT_BLK <= K) ? Q4_ST_ACT_BLK : (K - off);
                 float amax = 0.0f;
                 for (uint32_t j = 0u; j < len; j++) {
-                    const float av = fabsf(xm[off + j]);
+                    const float xv = xm[off + j];
+                    const float av = isfinite(xv) ? fabsf(xv) : 0.0f;
                     if (av > amax) amax = av;
                 }
-                const float sc    = amax / 127.0f;
-                const float inv_s = (sc > 1e-12f) ? (1.0f / sc) : 0.0f;
+                const float sc    = isfinite(amax) ? (amax / 127.0f) : 0.0f;
+                const float inv_s = (sc > 1e-12f && isfinite(sc)) ? (1.0f / sc) : 0.0f;
                 sm[b] = sc;
                 for (uint32_t j = 0u; j < len; j++) {
-                    int q = (int)lrintf(xm[off + j] * inv_s);
-                    if (q < -127) q = -127;
-                    else if (q > 127) q = 127;
+                    const float xv = isfinite(xm[off + j]) ? xm[off + j] : 0.0f;
+                    const float scaled = xv * inv_s;
+                    int q = 0;
+                    if (isfinite(scaled)) {
+                        if (scaled <= -127.0f) q = -127;
+                        else if (scaled >= 127.0f) q = 127;
+                        else q = (int)lrintf(scaled);
+                    }
                     qm[off + j] = (int8_t)q;
                 }
                 if (len < Q4_ST_ACT_BLK) {
@@ -1561,6 +1595,7 @@ static void st_linear_multi3(q4_smart_turn_ctx_t *ctx,
                              const st_tref_t *w1, const float *b1, float *Y1,
                              const st_tref_t *w2, const float *b2, float *Y2,
                              const float *X, uint32_t M) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
     if (M >= 2u && w0->packed && w1->packed && w2->packed && st_have_packed_gemm()) {
         uint32_t npu_qt0 = (w0->qtype == Q4_ST_QT_I8_PER_ROW) ? Q4_AUD_NPU_QT_I8_PER_ROW : w0->qtype;
         if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_DUPLEX, w0->data, npu_qt0,
@@ -1575,6 +1610,7 @@ static void st_linear_multi3(q4_smart_turn_ctx_t *ctx,
         q4_aud_gemm_packed_multi(3u, pws, bs, ys, M, X, ctx->n_threads);
         return;
     }
+#endif
     st_linear(ctx, w0, b0, X, Y0, M);
     st_linear(ctx, w1, b1, X, Y1, M);
     st_linear(ctx, w2, b2, X, Y2, M);
@@ -1677,6 +1713,7 @@ static void st_attn_exec_heads(const st_attn_head_task_t *at) {
     }
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 typedef struct st_attn_par_ctx_s {
     const float *q_buf;
     const float *k_buf;
@@ -1707,6 +1744,7 @@ static void st_attn_aud_worker(void *arg, int tid, int nt) {
     at.inv_sqrt_hd = p->inv_sqrt_hd;
     st_attn_exec_heads(&at);
 }
+#endif
 
 static void *st_pool_worker_main(void *arg) {
     const st_pool_warg_t *wa = (const st_pool_warg_t *)arg;
@@ -1877,9 +1915,6 @@ static void st_layernorm(const float *x, const float *w, const float *b,
         q4_aud_layernorm(x, w, b, y, rows, dim, eps);
         return;
     }
-#else
-    q4_aud_layernorm(x, w, b, y, rows, dim, eps);
-    return;
 #endif
     for (uint32_t r = 0u; r < rows; r++) {
         const float *xr = x + (size_t)r * dim;
@@ -1970,6 +2005,7 @@ static void st_gelu_range(float *x, size_t i0, size_t i1) {
     }
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 typedef struct st_gelu_par_ctx_s {
     float *x;
     size_t n;
@@ -1981,16 +2017,11 @@ static void st_gelu_aud_worker(void *arg, int tid, int nt) {
     const size_t i1 = (tid + 1 == nt) ? p->n : (((p->n * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)3u);
     if (i0 < i1) st_gelu_range(p->x, i0, i1);
 }
+#endif
 
 static void st_gelu_exact_inplace(float *x, size_t n, int n_threads) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
     if (q4_aud_parallel_for && n >= 16384u && n_threads > 1) {
-        st_gelu_par_ctx_t pc = { x, n };
-        q4_aud_parallel_for(st_gelu_aud_worker, &pc, n_threads);
-        return;
-    }
-#else
-    if (n >= 16384u && n_threads > 1) {
         st_gelu_par_ctx_t pc = { x, n };
         q4_aud_parallel_for(st_gelu_aud_worker, &pc, n_threads);
         return;
@@ -2101,8 +2132,6 @@ static bool st_bind_weight(const q4_smart_turn_ctx_t *ctx,
         if (q4_aud_packed_w_create_i8_per_row) {
             out_ref->packed = q4_aud_packed_w_create_i8_per_row(ptr, exp_rows, exp_k);
         }
-#else
-        out_ref->packed = q4_aud_packed_w_create_i8_per_row(ptr, exp_rows, exp_k);
 #endif
     }
     return true;
@@ -2880,15 +2909,6 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                     q4_aud_parallel_for(st_attn_aud_worker, &pc, nt_h);
                     ran_aud_pool = true;
                 }
-#else
-                {
-                    st_attn_par_ctx_t pc = {
-                        ctx->q_buf, ctx->k_buf, ctx->v_buf, ctx->attn_out,
-                        T, D, H, HD, inv_sqrt_hd
-                    };
-                    q4_aud_parallel_for(st_attn_aud_worker, &pc, nt_h);
-                    ran_aud_pool = true;
-                }
 #endif
                 if (!ran_aud_pool) {
                     st_attn_head_task_t at[8];
@@ -3048,6 +3068,7 @@ struct q4_duplex_engine_s {
     /* State-machine fields (protected by mu) */
     q4_duplex_state_t     state;
     uint64_t              generation_id;
+    uint64_t              speech_epoch;
     uint32_t              silence_ms;
     uint32_t              spec_elapsed_ms;
     uint32_t              rescore_acc_ms;
@@ -3196,15 +3217,22 @@ static int duplex_pb_enqueue_locked(q4_duplex_engine_t *eng,
                                     const int16_t *pcm,
                                     size_t n_samples,
                                     bool is_final) {
-    if (!pcm || n_samples == 0u) return Q4_DUPLEX_OK;
+    if ((n_samples > 0u && !pcm) || (n_samples == 0u && !is_final)) return Q4_DUPLEX_OK;
     duplex_pb_chunk_t *ch = (duplex_pb_chunk_t *)calloc(1u, sizeof(*ch));
     if (!ch) return Q4_DUPLEX_ERR_OOM;
-    ch->pcm = (int16_t *)malloc(n_samples * sizeof(int16_t));
-    if (!ch->pcm) {
-        free(ch);
-        return Q4_DUPLEX_ERR_OOM;
+    if (n_samples > 0u) {
+        size_t alloc_b = 0u;
+        if (!duplex_mul_size(n_samples, sizeof(int16_t), &alloc_b)) {
+            free(ch);
+            return Q4_DUPLEX_ERR_OOM;
+        }
+        ch->pcm = (int16_t *)malloc(alloc_b);
+        if (!ch->pcm) {
+            free(ch);
+            return Q4_DUPLEX_ERR_OOM;
+        }
+        memcpy(ch->pcm, pcm, alloc_b);
     }
-    memcpy(ch->pcm, pcm, n_samples * sizeof(int16_t));
     ch->n_samples = n_samples;
     ch->gen       = gen;
     ch->is_final  = is_final;
@@ -3377,6 +3405,7 @@ void q4_duplex_reset(q4_duplex_engine_t *eng) {
     duplex_hold_clear_locked(eng);
     duplex_pb_clear_locked(eng);
     eng->silence_ms           = 0u;
+    eng->speech_epoch++;
     eng->spec_elapsed_ms      = 0u;
     eng->rescore_acc_ms       = 0u;
     eng->speak_rescore_acc_ms = 0u;
@@ -3431,20 +3460,20 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
     if (sample_rate == 0u) sample_rate = eng->cfg.sample_rate;
     if (sample_rate != eng->cfg.sample_rate) return Q4_DUPLEX_ERR_ARG;
 
-    uint32_t frame_ms = (uint32_t)(((uint64_t)n_samples * 1000ULL) / (uint64_t)sample_rate);
-    if (frame_ms == 0u) frame_ms = 1u;
+    uint32_t frame_ms = duplex_calc_frame_ms(n_samples, sample_rate);
 
     q4_duplex_event_t evts[DUPLEX_MAX_QUEUED_EVENTS];
     uint32_t          n_evts = 0u;
     bool              own_pb_drain = false;
 
     /* Step 1: Run VAD & update ring buffer under lock; determine if Smart Turn v3 scoring is needed */
-    bool     need_score    = false;
-    bool     score_for_spec = false;
-    float   *score_snap    = NULL;
-    size_t   score_len     = 0u;
-    uint64_t score_gen_chk = 0ULL;
-    uint32_t score_sil_ms  = 0u;
+    bool     need_score         = false;
+    bool     score_for_spec     = false;
+    float   *score_snap         = NULL;
+    size_t   score_len          = 0u;
+    uint64_t score_gen_chk      = 0ULL;
+    uint64_t score_speech_epoch = 0ULL;
+    uint32_t score_sil_ms       = 0u;
 
     pthread_mutex_lock(&eng->mu);
 
@@ -3488,27 +3517,30 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
 
         if (is_speech) {
             eng->silence_ms           = 0u;
+            eng->speech_epoch++;
             eng->speak_rescore_acc_ms = 0u;
             eng->speak_scored_initial = false;
         } else {
-            eng->silence_ms += frame_ms;
+            eng->silence_ms = duplex_add_u32_sat(eng->silence_ms, frame_ms);
             if (eng->silence_ms >= eng->cfg.pause_speculate_ms) {
                 if (!eng->speak_scored_initial) {
                     eng->speak_scored_initial = true;
                     eng->speak_rescore_acc_ms = 0u;
-                    need_score     = true;
-                    score_for_spec = true;
-                    score_gen_chk  = eng->generation_id;
-                    score_sil_ms   = eng->silence_ms;
+                    need_score         = true;
+                    score_for_spec     = true;
+                    score_gen_chk      = eng->generation_id;
+                    score_speech_epoch = eng->speech_epoch;
+                    score_sil_ms       = eng->silence_ms;
                 } else {
-                    eng->speak_rescore_acc_ms += frame_ms;
+                    eng->speak_rescore_acc_ms = duplex_add_u32_sat(eng->speak_rescore_acc_ms, frame_ms);
                     if (eng->speak_rescore_acc_ms >= 80u ||
                         eng->silence_ms >= eng->cfg.max_pause_commit_ms) {
                         eng->speak_rescore_acc_ms = 0u;
-                        need_score     = true;
-                        score_for_spec = true;
-                        score_gen_chk  = eng->generation_id;
-                        score_sil_ms   = eng->silence_ms;
+                        need_score         = true;
+                        score_for_spec     = true;
+                        score_gen_chk      = eng->generation_id;
+                        score_speech_epoch = eng->speech_epoch;
+                        score_sil_ms       = eng->silence_ms;
                     }
                 }
             }
@@ -3526,6 +3558,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
             duplex_pb_clear_locked(eng);
             (void)duplex_bump_gen_locked(eng);
             eng->silence_ms           = 0u;
+            eng->speech_epoch++;
             eng->spec_elapsed_ms      = 0u;
             eng->rescore_acc_ms       = 0u;
             eng->speak_rescore_acc_ms = 0u;
@@ -3551,15 +3584,16 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
                              eng->generation_id, 0.0f, vad_prob,
                              eng->ring_len, 0u, 0.0, NULL);
         } else {
-            eng->silence_ms      += frame_ms;
-            eng->spec_elapsed_ms += frame_ms;
-            eng->rescore_acc_ms  += frame_ms;
+            eng->silence_ms      = duplex_add_u32_sat(eng->silence_ms, frame_ms);
+            eng->spec_elapsed_ms = duplex_add_u32_sat(eng->spec_elapsed_ms, frame_ms);
+            eng->rescore_acc_ms  = duplex_add_u32_sat(eng->rescore_acc_ms, frame_ms);
             if (eng->stats.last_eot_prob < eng->cfg.commit_eot_thresh && eng->rescore_acc_ms >= 80u) {
                 eng->rescore_acc_ms = 0u;
-                need_score     = true;
-                score_for_spec = false;
-                score_gen_chk  = eng->generation_id;
-                score_sil_ms   = eng->silence_ms;
+                need_score         = true;
+                score_for_spec     = false;
+                score_gen_chk      = eng->generation_id;
+                score_speech_epoch = eng->speech_epoch;
+                score_sil_ms       = eng->silence_ms;
             }
         }
     } else if (eng->state == Q4_DUPLEX_STATE_COMMIT_SPEAK) {
@@ -3568,7 +3602,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
             if (pcm16_opt) duplex_ring_push_pcm16_locked(eng, pcm16_opt, n_samples);
             else           duplex_ring_push_f32_locked(eng, pcm_f32_opt, n_samples);
 
-            eng->barge_speech_ms += frame_ms;
+            eng->barge_speech_ms = duplex_add_u32_sat(eng->barge_speech_ms, frame_ms);
             eng->barge_silence_ms = 0u;
 
             if (eng->barge_speech_ms >= eng->cfg.barge_in_onset_ms) {
@@ -3589,6 +3623,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
                 eng->barge_speech_ms      = 0u;
                 eng->barge_silence_ms     = 0u;
                 eng->silence_ms           = 0u;
+                eng->speech_epoch++;
                 eng->spec_elapsed_ms      = 0u;
                 eng->rescore_acc_ms       = 0u;
                 eng->speak_rescore_acc_ms = 0u;
@@ -3622,7 +3657,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
             }
         } else {
             if (eng->barge_speech_ms > 0u) {
-                eng->barge_silence_ms += frame_ms;
+                eng->barge_silence_ms = duplex_add_u32_sat(eng->barge_silence_ms, frame_ms);
                 if (eng->barge_silence_ms >= 30u) {
                     if (eng->barge_speech_ms <= eng->cfg.backchannel_max_ms) {
                         eng->stats.backchannels_ignored++;
@@ -3658,11 +3693,13 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
 
         pthread_mutex_lock(&eng->mu);
         if (eng->generation_id == score_gen_chk &&
+            eng->speech_epoch == score_speech_epoch &&
             (eng->state == Q4_DUPLEX_STATE_SPEAKING || eng->state == Q4_DUPLEX_STATE_PAUSE_SPECULATE)) {
             eng->stats.last_eot_prob      = eot_prob;
             eng->stats.last_smart_turn_ms = eot_ms;
 
-            if (score_for_spec && eng->state == Q4_DUPLEX_STATE_SPEAKING) {
+            if (score_for_spec && eng->state == Q4_DUPLEX_STATE_SPEAKING &&
+                eng->silence_ms >= eng->cfg.pause_speculate_ms) {
                 if (eot_prob >= eng->cfg.speculate_eot_thresh ||
                     eng->silence_ms >= eng->cfg.max_pause_commit_ms) {
                     const uint64_t sgen = duplex_bump_gen_locked(eng);
@@ -3712,10 +3749,12 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
         if (fast_confirm || hard_ceiling) {
             const uint64_t commit_gen = eng->generation_id;
             size_t         commit_len = eng->hold_len;
+            const bool     commit_fin = eng->hold_is_final;
             duplex_pb_clear_locked(eng);
-            if (commit_len > 0u && eng->cfg.playback_cb != NULL) {
-                if (duplex_pb_enqueue_locked(eng, commit_gen, eng->hold_buf,
-                                             commit_len, eng->hold_is_final) != Q4_DUPLEX_OK) {
+            if ((commit_len > 0u || commit_fin) && eng->cfg.playback_cb != NULL) {
+                if (duplex_pb_enqueue_locked(eng, commit_gen,
+                                             commit_len > 0u ? eng->hold_buf : NULL,
+                                             commit_len, commit_fin) != Q4_DUPLEX_OK) {
                     commit_len = 0u;
                 }
             }
@@ -3870,7 +3909,7 @@ int q4_duplex_push_held_tts_pcm16(q4_duplex_engine_t *eng,
 
     if (eng->state == Q4_DUPLEX_STATE_COMMIT_SPEAK) {
         bool own_drain = false;
-        if (n_samples > 0u && eng->cfg.playback_cb != NULL) {
+        if ((n_samples > 0u || is_final) && eng->cfg.playback_cb != NULL) {
             const int rc = duplex_pb_enqueue_locked(eng, generation_id, pcm16, n_samples, is_final);
             if (rc != Q4_DUPLEX_OK) {
                 pthread_mutex_unlock(&eng->mu);
@@ -3945,6 +3984,7 @@ int q4_duplex_trigger_barge_in(q4_duplex_engine_t *eng) {
     duplex_pb_clear_locked(eng);
     (void)duplex_bump_gen_locked(eng);
     eng->silence_ms           = 0u;
+    eng->speech_epoch++;
     eng->spec_elapsed_ms      = 0u;
     eng->rescore_acc_ms       = 0u;
     eng->speak_rescore_acc_ms = 0u;
@@ -3974,6 +4014,8 @@ int q4_duplex_trigger_barge_in(q4_duplex_engine_t *eng) {
                      prev_eot, eng->stats.last_vad_prob,
                      eng->ring_len, discarded, barge_ms, NULL);
 
+    duplex_ring_clear_locked(eng);
+    eng->speech_epoch++;
     duplex_set_state_locked(eng, Q4_DUPLEX_STATE_IDLE);
     duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                      Q4_DUPLEX_STATE_BARGE_IN, Q4_DUPLEX_STATE_IDLE, eng->generation_id,

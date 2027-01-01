@@ -8,6 +8,7 @@
 #include "q4_audio_format.h"
 #include "q4_audio_pipeline.h"
 #include "q4_tts_supertonic3.h"
+#include "q4_eager_duplex.h"
 
 #include <dirent.h>
 #include <math.h>
@@ -163,10 +164,11 @@ static bool mock_q4au_add_const(mock_q4au_t *m, const char *name, uint32_t qtype
 
 static size_t align64(size_t v) { return (v + 63u) & ~(size_t)63u; }
 
-static bool mock_q4au_write(const mock_q4au_t *m, const char *path) {
-    const size_t meta_len  = m->meta_json  ? strlen(m->meta_json)  : 0u;
-    const size_t vocab_len = m->vocab_utf8 ? strlen(m->vocab_utf8) : 0u;
-
+static bool mock_q4au_write_bin_vocab(const mock_q4au_t *m,
+                                      const uint8_t *vocab_bin,
+                                      size_t vocab_len,
+                                      const char *path) {
+    const size_t meta_len = m->meta_json ? strlen(m->meta_json) : 0u;
     size_t off = Q4_AUD_HEADER_BYTES;
     const size_t meta_off = (meta_len > 0u) ? off : 0u;
     if (meta_len > 0u) off = align64(off + meta_len);
@@ -197,7 +199,7 @@ static bool mock_q4au_write(const mock_q4au_t *m, const char *path) {
     if (!file_buf) { free(entries); return false; }
 
     if (meta_len > 0u)  memcpy(file_buf + meta_off, m->meta_json, meta_len);
-    if (vocab_len > 0u) memcpy(file_buf + vocab_off, m->vocab_utf8, vocab_len);
+    if (vocab_len > 0u) memcpy(file_buf + vocab_off, vocab_bin, vocab_len);
     if (m->n_tensors > 0u) {
         memcpy(file_buf + tbl_off, entries, (size_t)m->n_tensors * Q4_AUD_TENSOR_ENTRY_SIZE);
     }
@@ -236,6 +238,11 @@ static bool mock_q4au_write(const mock_q4au_t *m, const char *path) {
     free(entries);
     free(file_buf);
     return ok;
+}
+
+static bool mock_q4au_write(const mock_q4au_t *m, const char *path) {
+    const size_t vocab_len = m->vocab_utf8 ? strlen(m->vocab_utf8) : 0u;
+    return mock_q4au_write_bin_vocab(m, (const uint8_t *)m->vocab_utf8, vocab_len, path);
 }
 
 /* =========================================================================
@@ -6147,6 +6154,602 @@ static void test_v421_wave_v1_fft_packed_rope_and_spec(void) {
     }
 }
 
+/* =========================================================================
+ * Test 18: v4.2.2 E-6 Audio Hardening (#355 P1-1..P2-8 + #367 #2/#3/#4)
+ * ========================================================================= */
+
+typedef struct e6_vad_probe_s {
+    size_t  last_n;
+    int16_t last_tail_s16;
+    float   fixed_prob;
+} e6_vad_probe_t;
+
+static float e6_ext_vad_cb(const int16_t *pcm16, size_t n_samples, uint32_t sample_rate, void *user) {
+    (void)sample_rate;
+    e6_vad_probe_t *pr = (e6_vad_probe_t *)user;
+    pr->last_n = n_samples;
+    pr->last_tail_s16 = (pcm16 && n_samples > 0u) ? pcm16[n_samples - 1u] : 0;
+    return pr->fixed_prob;
+}
+
+typedef struct e6_race_scorer_s {
+    q4_duplex_engine_t *eng;
+    e6_vad_probe_t     *vad;
+    bool                resumed;
+} e6_race_scorer_t;
+
+static int e6_race_scorer_cb(const float *pcm, size_t n, float *out_prob, void *user) {
+    (void)pcm; (void)n;
+    e6_race_scorer_t *rs = (e6_race_scorer_t *)user;
+    if (!rs->resumed) {
+        rs->resumed = true;
+        /* Simulate concurrent resumed speech while unlocked scorer is running! */
+        rs->vad->fixed_prob = 0.95f;
+        int16_t sp[160];
+        for (int i = 0; i < 160; i++) sp[i] = 10000;
+        (void)q4_duplex_push_audio_pcm16(rs->eng, sp, 160u, 16000u);
+    }
+    *out_prob = 0.99f;
+    return Q4_DUPLEX_OK;
+}
+
+static int e6_always_high_eot_cb(const float *pcm, size_t n, float *out_prob, void *user) {
+    (void)pcm; (void)n; (void)user;
+    *out_prob = 0.95f;
+    return Q4_DUPLEX_OK;
+}
+
+typedef struct e6_pb_log_s {
+    uint32_t calls;
+    uint32_t eof_calls;
+    uint32_t zero_eof_calls;
+    size_t   total_samples;
+} e6_pb_log_t;
+
+static void e6_pb_cb(const int16_t *pcm, size_t n_samples, uint32_t sr,
+                     uint64_t gen, bool is_final, void *user) {
+    (void)pcm; (void)sr; (void)gen;
+    e6_pb_log_t *lg = (e6_pb_log_t *)user;
+    lg->calls++;
+    lg->total_samples += n_samples;
+    if (is_final) {
+        lg->eof_calls++;
+        if (n_samples == 0u) lg->zero_eof_calls++;
+    }
+}
+
+typedef struct e6_npu_mock_s {
+    _Atomic uint32_t barge_signals;
+    _Atomic uint32_t gemm_calls;
+} e6_npu_mock_t;
+
+static void e6_npu_sig_barge(void *ctx) {
+    e6_npu_mock_t *m = (e6_npu_mock_t *)ctx;
+    atomic_fetch_add_explicit(&m->barge_signals, 1u, memory_order_acq_rel);
+}
+
+static int e6_npu_mock_gemm(void *ctx, q4_audio_npu_domain_t domain,
+                            const uint8_t *w_data, uint32_t qtype,
+                            uint32_t M, uint32_t N, uint32_t K,
+                            const float *bias_opt, const float *X, float *Y,
+                            const _Atomic bool *abort_opt) {
+    (void)domain; (void)w_data; (void)qtype; (void)M; (void)N; (void)K;
+    (void)bias_opt; (void)X; (void)Y; (void)abort_opt;
+    e6_npu_mock_t *m = (e6_npu_mock_t *)ctx;
+    atomic_fetch_add_explicit(&m->gemm_calls, 1u, memory_order_acq_rel);
+    return Q4_AUD_NPU_OK;
+}
+
+typedef struct e6_slow_dec_ctx_s {
+    _Atomic bool entered;
+} e6_slow_dec_ctx_t;
+
+static int e6_slow_decode_fn(const uint32_t *codes, uint32_t n_codes,
+                             uint32_t ctx_left, uint32_t ctx_right,
+                             const _Atomic bool *abort_flag,
+                             float **out_pcm, size_t *out_n, void *user) {
+    (void)codes; (void)ctx_left; (void)ctx_right;
+    e6_slow_dec_ctx_t *dc = (e6_slow_dec_ctx_t *)user;
+    atomic_store_explicit(&dc->entered, true, memory_order_release);
+    for (int i = 0; i < 400; i++) {
+        if (abort_flag && atomic_load_explicit(abort_flag, memory_order_acquire)) {
+            *out_pcm = NULL;
+            *out_n = 0u;
+            return Q4_AUD_OK;
+        }
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    const size_t ns = (size_t)n_codes * 480u;
+    float *pcm = (float *)calloc(ns, sizeof(float));
+    if (!pcm) return Q4_AUD_ERR_OOM;
+    *out_pcm = pcm;
+    *out_n   = ns;
+    return Q4_AUD_OK;
+}
+
+static bool e6_noop_pcm16_cb(const int16_t *pcm, size_t n, uint32_t sr, bool is_final, void *user) {
+    (void)pcm; (void)n; (void)sr; (void)is_final; (void)user;
+    return true;
+}
+
+static bool e6_st3_add_cn(mock_q4au_t *m, const char *pfx, uint32_t d, uint32_t inter, uint32_t k) {
+    char nm[96];
+    const uint32_t d1[4] = { d, 0u, 0u, 0u }, di[4] = { inter, 0u, 0u, 0u };
+    const uint32_t d_dw[4] = { d, k, 0u, 0u }, d_p1[4] = { inter, d, 0u, 0u }, d_p2[4] = { d, inter, 0u, 0u };
+    bool ok = true;
+    snprintf(nm, sizeof(nm), "%s.dw.w", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 2u, d_dw, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.dw.b", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1,   0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.norm.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1,   1.0f, 0.02f);
+    snprintf(nm, sizeof(nm), "%s.norm.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1,   0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.pw1.w", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_p1, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.pw1.b", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, di,   0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.pw2.w", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_p2, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.pw2.b", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1,   0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.gamma", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1,   0.5f, 0.02f);
+    return ok;
+}
+
+static bool e6_st3_add_rel_attn(mock_q4au_t *m, const char *pfx, uint32_t d, uint32_t heads, uint32_t ffn, uint32_t win) {
+    char nm[96];
+    const uint32_t dh = d / heads;
+    const uint32_t d1[4] = { d, 0u, 0u, 0u }, df[4] = { ffn, 0u, 0u, 0u };
+    const uint32_t d_rel[4] = { 2u * win + 1u, dh, 0u, 0u };
+    const uint32_t d_dd[4] = { d, d, 0u, 0u }, d_fd[4] = { ffn, d, 0u, 0u }, d_df[4] = { d, ffn, 0u, 0u };
+    bool ok = true;
+    snprintf(nm, sizeof(nm), "%s.rel_k", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 2u, d_rel, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.rel_v", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 2u, d_rel, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.q.w", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_dd, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.q.b", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.k.w", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_dd, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.k.b", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.v.w", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_dd, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.v.b", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.o.w", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_dd, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.o.b", pfx);   ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.n1.w", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 1.0f, 0.02f);
+    snprintf(nm, sizeof(nm), "%s.n1.b", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.ff1.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_fd, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.ff1.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, df, 0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.ff2.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, d_df, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.ff2.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.n2.w", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 1.0f, 0.02f);
+    snprintf(nm, sizeof(nm), "%s.n2.b", pfx);  ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.01f);
+    return ok;
+}
+
+static bool e6_st3_add_xattn(mock_q4au_t *m, const char *pfx, uint32_t qd, uint32_t kvd, uint32_t u, bool norm) {
+    char nm[96];
+    const uint32_t dq[4] = { qd, 0u, 0u, 0u }, du[4] = { u, 0u, 0u, 0u };
+    const uint32_t uq[4] = { u, qd, 0u, 0u }, ukv[4] = { u, kvd, 0u, 0u }, qu[4] = { qd, u, 0u, 0u };
+    bool ok = true;
+    snprintf(nm, sizeof(nm), "%s.q.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, uq,  0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.q.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, du,  0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.k.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, ukv, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.k.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, du,  0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.v.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, ukv, 0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.v.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, du,  0.0f, 0.01f);
+    snprintf(nm, sizeof(nm), "%s.o.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_Q8_0_G32, 2u, qu,  0.0f, 0.05f);
+    snprintf(nm, sizeof(nm), "%s.o.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, dq,  0.0f, 0.01f);
+    if (norm) {
+        snprintf(nm, sizeof(nm), "%s.norm.w", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, dq, 1.0f, 0.02f);
+        snprintf(nm, sizeof(nm), "%s.norm.b", pfx); ok &= mock_q4au_add_const(m, nm, Q4_AUD_QT_F32, 1u, dq, 0.0f, 0.01f);
+    }
+    return ok;
+}
+
+static bool e6_build_mini_st3_pack(const char *path) {
+    mock_q4au_t m;
+    memset(&m, 0, sizeof(m));
+    m.model_kind  = Q4_AUD_MODEL_SUPERTONIC3;
+    m.flags       = Q4_AUD_FLAG_BILINGUAL_AR_EN;
+    m.sample_rate = 44100u;
+    m.meta_json   =
+        "{\"model_id\":\"supertone-oss-archive/supertonic-3-e6-test\","
+        "\"license\":\"BigScience-Open-RAIL-M\","
+        "\"open_rail_m_notice\":\"BigScience Open RAIL-M Attachment A.\","
+        "\"sample_rate\":44100,\"base_chunk_size\":64,\"chunk_compress_factor\":2,"
+        "\"latent_dim\":8,\"normalizer_scale\":0.25,\"cfg_scale\":3.0,"
+        "\"default_steps\":2,\"default_speed\":1.05,\"vocab_size\":256,"
+        "\"n_style_ttl\":4,\"style_ttl_dim\":64,\"n_style_dp\":2,\"style_dp_dim\":8,"
+        "\"dp_dim\":64,\"dp_conv_layers\":1,\"dp_conv_k\":5,\"dp_conv_inter\":128,\"dp_conv_dilations\":[2],"
+        "\"dp_attn_layers\":1,\"dp_attn_heads\":4,\"dp_attn_ffn\":128,\"dp_attn_rel_window\":4,\"dp_pred_hdim\":64,"
+        "\"te_dim\":64,\"te_conv_layers\":1,\"te_conv_k\":5,\"te_conv_inter\":128,\"te_conv_dilations\":[2],"
+        "\"te_attn_layers\":1,\"te_attn_heads\":4,\"te_attn_ffn\":128,\"te_attn_rel_window\":4,"
+        "\"te_spte_heads\":4,\"te_spte_units\":64,"
+        "\"ve_dim\":64,\"ve_time_dim\":32,\"ve_time_hdim\":64,\"ve_n_blocks\":1,"
+        "\"ve_c0_layers\":1,\"ve_c0_dilations\":[2],\"ve_conv_k\":5,\"ve_conv_inter\":128,"
+        "\"ve_tattn_heads\":4,\"ve_tattn_units\":64,\"ve_tattn_rotary_base\":10000.0,\"ve_tattn_rotary_scale\":10.0,"
+        "\"ve_sattn_heads\":4,\"ve_sattn_units\":64,\"ve_last_layers\":1,\"ve_last_dilations\":[2],"
+        "\"voc_dim\":64,\"voc_embed_k\":5,\"voc_conv_layers\":1,\"voc_conv_k\":5,\"voc_conv_inter\":128,"
+        "\"voc_conv_dilations\":[1],\"voc_head1_k\":3,\"voc_head_hdim\":64}";
+
+    const uint32_t d1_64[4] = { 64u,0,0,0 }, d1_32[4] = { 32u,0,0,0 }, d1_8[4] = { 8u,0,0,0 }, d1_1[4] = { 1u,0,0,0 };
+    const uint32_t d_emb[4] = { 256u,64u,0,0 }, d_64_64[4] = { 64u,64u,0,0 }, d_64_80[4] = { 64u,80u,0,0 };
+    const uint32_t d_1_64[4] = { 1u,64u,0,0 }, d_st[4] = { 4u,64u,0,0 }, d_dp[4] = { 2u,8u,0,0 };
+    const uint32_t d_64_16[4] = { 64u,16u,0,0 }, d_16_64[4] = { 16u,64u,0,0 };
+    const uint32_t d_64_32[4] = { 64u,32u,0,0 }, d_32_64[4] = { 32u,64u,0,0 };
+    const uint32_t d_64_40[4] = { 64u,40u,0,0 }, d_64_192[4] = { 64u,192u,0,0 };
+    bool ok = true;
+    ok &= mock_q4au_add_const(&m, "dp.sentence_token", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.1f);
+    ok &= mock_q4au_add_const(&m, "dp.char_emb.weight", Q4_AUD_QT_F32, 2u, d_emb, 0.0f, 0.1f);
+    ok &= e6_st3_add_cn(&m, "dp.conv.0", 64u, 128u, 5u);
+    ok &= e6_st3_add_rel_attn(&m, "dp.attn.0", 64u, 4u, 128u, 4u);
+    ok &= mock_q4au_add_const(&m, "dp.proj_out.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_64, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "dp.pred.fc0.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_80, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "dp.pred.fc0.b", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "dp.pred.prelu", Q4_AUD_QT_F32, 1u, d1_1, 0.21f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "dp.pred.fc1.w", Q4_AUD_QT_Q8_0_G32, 2u, d_1_64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "dp.pred.fc1.b", Q4_AUD_QT_F32, 1u, d1_1, -2.0f, 0.0f);
+
+    ok &= mock_q4au_add_const(&m, "te.char_emb.weight", Q4_AUD_QT_F32, 2u, d_emb, 0.0f, 0.1f);
+    ok &= e6_st3_add_cn(&m, "te.conv.0", 64u, 128u, 5u);
+    ok &= e6_st3_add_rel_attn(&m, "te.attn.0", 64u, 4u, 128u, 4u);
+    ok &= mock_q4au_add_const(&m, "te.style_key", Q4_AUD_QT_F32, 2u, d_st, 0.0f, 0.1f);
+    ok &= e6_st3_add_xattn(&m, "te.spte.a1", 64u, 64u, 64u, false);
+    ok &= e6_st3_add_xattn(&m, "te.spte.a2", 64u, 64u, 64u, false);
+    ok &= mock_q4au_add_const(&m, "te.spte.norm.w", Q4_AUD_QT_F32, 1u, d1_64, 1.0f, 0.02f);
+    ok &= mock_q4au_add_const(&m, "te.spte.norm.b", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+
+    ok &= mock_q4au_add_const(&m, "ve.uncond.text", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.1f);
+    ok &= mock_q4au_add_const(&m, "ve.uncond.skey", Q4_AUD_QT_F32, 2u, d_st, 0.0f, 0.1f);
+    ok &= mock_q4au_add_const(&m, "ve.uncond.sval", Q4_AUD_QT_F32, 2u, d_st, 0.0f, 0.1f);
+    ok &= mock_q4au_add_const(&m, "ve.proj_in.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_16, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "ve.time.fc0.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_32, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "ve.time.fc0.b", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "ve.time.fc2.w", Q4_AUD_QT_Q8_0_G32, 2u, d_32_64, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "ve.time.fc2.b", Q4_AUD_QT_F32, 1u, d1_32, 0.0f, 0.01f);
+    ok &= e6_st3_add_cn(&m, "ve.b0.c0.0", 64u, 128u, 5u);
+    ok &= mock_q4au_add_const(&m, "ve.b0.time.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_32, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "ve.b0.time.b", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+    ok &= e6_st3_add_cn(&m, "ve.b0.c1", 64u, 128u, 5u);
+    ok &= e6_st3_add_xattn(&m, "ve.b0.tattn", 64u, 64u, 64u, true);
+    ok &= e6_st3_add_cn(&m, "ve.b0.c2", 64u, 128u, 5u);
+    ok &= e6_st3_add_xattn(&m, "ve.b0.sattn", 64u, 64u, 64u, true);
+    ok &= e6_st3_add_cn(&m, "ve.last.0", 64u, 128u, 5u);
+    ok &= mock_q4au_add_const(&m, "ve.proj_out.w", Q4_AUD_QT_Q8_0_G32, 2u, d_16_64, 0.0f, 0.05f);
+
+    ok &= mock_q4au_add_const(&m, "voc.latent_mean", Q4_AUD_QT_F32, 1u, d1_8, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "voc.latent_std",  Q4_AUD_QT_F32, 1u, d1_8, 1.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "voc.embed.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_40, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "voc.embed.b", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+    ok &= e6_st3_add_cn(&m, "voc.conv.0", 64u, 128u, 5u);
+    ok &= mock_q4au_add_const(&m, "voc.bn.w",    Q4_AUD_QT_F32, 1u, d1_64, 1.0f, 0.02f);
+    ok &= mock_q4au_add_const(&m, "voc.bn.b",    Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "voc.bn.mean", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "voc.bn.var",  Q4_AUD_QT_F32, 1u, d1_64, 1.0f, 0.02f);
+    ok &= mock_q4au_add_const(&m, "voc.head1.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_192, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "voc.head1.b", Q4_AUD_QT_F32, 1u, d1_64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "voc.head_prelu", Q4_AUD_QT_F32, 1u, d1_1, 0.002f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "voc.head2.w", Q4_AUD_QT_Q8_0_G32, 2u, d_64_64, 0.0f, 0.08f);
+
+    static const char *const k_v[10] = { "M1","M2","M3","M4","M5","F1","F2","F3","F4","F5" };
+    for (int vi = 0; vi < 10; vi++) {
+        char nm[64];
+        snprintf(nm, sizeof(nm), "style.%s.ttl", k_v[vi]);
+        ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 2u, d_st, 0.0f, 0.15f);
+        snprintf(nm, sizeof(nm), "style.%s.dp", k_v[vi]);
+        ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 2u, d_dp, 0.0f, 0.15f);
+    }
+
+    int16_t *idx = (int16_t *)malloc(65536u * sizeof(int16_t));
+    if (!idx) { mock_q4au_free(&m); return false; }
+    for (size_t i = 0u; i < 65536u; i++) idx[i] = -1;
+    int16_t nid = 1;
+    for (uint32_t cp = 0x20u; cp <= 0x7Eu; cp++) idx[cp] = nid++;
+    bool wr = ok && mock_q4au_write_bin_vocab(&m, (const uint8_t *)idx, 65536u * sizeof(int16_t), path);
+    free(idx);
+    mock_q4au_free(&m);
+    return wr;
+}
+
+typedef struct e6_st3_cap_s {
+    int16_t *buf;
+    size_t   len;
+    size_t   cap;
+} e6_st3_cap_t;
+
+static bool e6_st3_cap_cb(const int16_t *pcm, size_t n, uint32_t sr, bool is_final, void *user) {
+    (void)sr; (void)is_final;
+    e6_st3_cap_t *c = (e6_st3_cap_t *)user;
+    if (n > 0u) {
+        if (c->len + n > c->cap) {
+            size_t nc = c->cap ? c->cap * 2u : 16384u;
+            while (nc < c->len + n) nc *= 2u;
+            int16_t *nb = (int16_t *)realloc(c->buf, nc * sizeof(int16_t));
+            if (!nb) return false;
+            c->buf = nb;
+            c->cap = nc;
+        }
+        memcpy(c->buf + c->len, pcm, n * sizeof(int16_t));
+        c->len += n;
+    }
+    return true;
+}
+
+static void test_v422_e6_audio_hardening(void) {
+    printf("[test] 18. v4.2.2 E-6 Audio Hardening (#355 P1-1..P2-8, #367 #2/#3/#4)...\n");
+
+    /* 18a. #355 P1-1: Stale unlocked Smart Turn scorer must NOT trigger PAUSE_SPECULATE after resumed speech */
+    {
+        e6_vad_probe_t vpr = { 0u, 0, 0.95f };
+        e6_race_scorer_t rsc = { NULL, &vpr, false };
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        cfg.vad_cfg.ext_vad_fn   = e6_ext_vad_cb;
+        cfg.vad_cfg.ext_vad_user = &vpr;
+        cfg.vad_cfg.onset_ms     = 10u;
+        cfg.vad_cfg.hangover_ms  = 10u;
+        cfg.pause_speculate_ms   = 40u;
+        cfg.commit_confirm_ms    = 40u;
+        cfg.max_pause_commit_ms  = 200u;
+        cfg.eot_scorer_fn        = e6_race_scorer_cb;
+        cfg.eot_scorer_user      = &rsc;
+
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK && eng != NULL, "#355[P1-1] create duplex");
+        if (eng) {
+            rsc.eng = eng;
+            int16_t f10[160];
+            memset(f10, 0, sizeof(f10));
+            /* 20 ms speech -> SPEAKING */
+            vpr.fixed_prob = 0.95f;
+            (void)q4_duplex_push_audio_pcm16(eng, f10, 160u, 16000u);
+            (void)q4_duplex_push_audio_pcm16(eng, f10, 160u, 16000u);
+            /* 50 ms silence -> triggers unlocked scorer which concurrently resumes speech */
+            vpr.fixed_prob = 0.05f;
+            for (int k = 0; k < 6; k++) {
+                (void)q4_duplex_push_audio_pcm16(eng, f10, 160u, 16000u);
+            }
+            q4_duplex_stats_t st;
+            q4_duplex_get_stats(eng, &st);
+            CHECK(rsc.resumed && q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_SPEAKING && st.spec_triggers == 0u,
+                  "#355[P1-1] stale Smart Turn scorer does NOT fire PAUSE_SPECULATE after resumed speech");
+            q4_duplex_destroy(eng);
+        }
+    }
+
+    /* 18b. #355 P1-2: Streaming TTS EOF sentinel (NULL, 0, true) delivered in empty-hold & COMMIT_SPEAK */
+    {
+        e6_vad_probe_t vpr = { 0u, 0, 0.95f };
+        e6_pb_log_t pbl;
+        memset(&pbl, 0, sizeof(pbl));
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        cfg.vad_cfg.ext_vad_fn   = e6_ext_vad_cb;
+        cfg.vad_cfg.ext_vad_user = &vpr;
+        cfg.vad_cfg.onset_ms     = 10u;
+        cfg.vad_cfg.hangover_ms  = 10u;
+        cfg.pause_speculate_ms   = 20u;
+        cfg.commit_confirm_ms    = 20u;
+        cfg.max_pause_commit_ms  = 80u;
+        cfg.eot_scorer_fn        = e6_always_high_eot_cb;
+        cfg.playback_cb          = e6_pb_cb;
+        cfg.user                 = &pbl;
+
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK && eng != NULL, "#355[P1-2] create duplex");
+        if (eng) {
+            int16_t f10[160];
+            memset(f10, 0, sizeof(f10));
+            /* Enter SPEAKING -> PAUSE_SPECULATE */
+            vpr.fixed_prob = 0.95f;
+            (void)q4_duplex_push_audio_pcm16(eng, f10, 160u, 16000u);
+            vpr.fixed_prob = 0.05f;
+            for (int k = 0; k < 5 && q4_duplex_get_state(eng) != Q4_DUPLEX_STATE_PAUSE_SPECULATE; k++) {
+                (void)q4_duplex_push_audio_pcm16(eng, f10, 160u, 16000u);
+            }
+            const uint64_t g_spec = q4_duplex_get_generation(eng);
+            /* Case A: empty hold with is_final=true pushed during PAUSE_SPECULATE */
+            const int rc_h = q4_duplex_push_held_tts_pcm16(eng, g_spec, NULL, 0u, true);
+            for (int k = 0; k < 10 && q4_duplex_get_state(eng) != Q4_DUPLEX_STATE_COMMIT_SPEAK; k++) {
+                (void)q4_duplex_push_audio_pcm16(eng, f10, 160u, 16000u);
+            }
+            const bool case_a_ok = (rc_h == Q4_DUPLEX_OK &&
+                                    q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_COMMIT_SPEAK &&
+                                    pbl.eof_calls == 1u && pbl.zero_eof_calls == 1u);
+
+            /* Case B: in COMMIT_SPEAK, push non-final audio then zero-sample EOF sentinel */
+            int16_t chunk[80];
+            for (int i = 0; i < 80; i++) chunk[i] = (int16_t)(i * 10);
+            const uint64_t g_com = q4_duplex_get_generation(eng);
+            const int rc_c1 = q4_duplex_push_held_tts_pcm16(eng, g_com, chunk, 80u, false);
+            const int rc_c2 = q4_duplex_push_held_tts_pcm16(eng, g_com, NULL, 0u, true);
+            const bool case_b_ok = (rc_c1 == Q4_DUPLEX_OK && rc_c2 == Q4_DUPLEX_OK &&
+                                    pbl.total_samples == 80u &&
+                                    pbl.eof_calls == 2u && pbl.zero_eof_calls == 2u);
+            CHECK(case_a_ok && case_b_ok,
+                  "#355[P1-2] streaming TTS (NULL,0,true) EOF sentinel delivered across empty-hold & COMMIT_SPEAK");
+            q4_duplex_destroy(eng);
+        }
+    }
+
+    /* 18c. #355 P1-3: Manual q4_duplex_trigger_barge_in clears ring_buf */
+    {
+        e6_vad_probe_t vpr = { 0u, 0, 0.95f };
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        cfg.vad_cfg.ext_vad_fn   = e6_ext_vad_cb;
+        cfg.vad_cfg.ext_vad_user = &vpr;
+        cfg.vad_cfg.onset_ms     = 10u;
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK && eng != NULL, "#355[P1-3] create duplex");
+        if (eng) {
+            int16_t sp[320];
+            for (int i = 0; i < 320; i++) sp[i] = 12000;
+            (void)q4_duplex_push_audio_pcm16(eng, sp, 320u, 16000u);
+            float out_r[640];
+            size_t n_before = 0u, n_after = 999u;
+            (void)q4_duplex_copy_turn_audio_f32(eng, out_r, 640u, &n_before);
+            (void)q4_duplex_trigger_barge_in(eng);
+            (void)q4_duplex_copy_turn_audio_f32(eng, out_r, 640u, &n_after);
+            CHECK(n_before == 320u && n_after == 0u && q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_IDLE,
+                  "#355[P1-3] q4_duplex_trigger_barge_in clears ring_buf (0 stale samples leaked)");
+            q4_duplex_destroy(eng);
+        }
+    }
+
+    /* 18d. #355 P1-4 & P2-5: ext_vad FP32 frames > 320 (512 stack + 1600 heap) & non-finite safety */
+    {
+        e6_vad_probe_t vpr = { 0u, 0, 0.75f };
+        q4_duplex_vad_cfg_t vcfg;
+        q4_duplex_vad_cfg_default(&vcfg, Q4_DUPLEX_LANG_DEFAULT);
+        vcfg.ext_vad_fn   = e6_ext_vad_cb;
+        vcfg.ext_vad_user = &vpr;
+        q4_duplex_vad_state_t vst;
+        q4_duplex_vad_init(&vst, &vcfg);
+
+        float f512[512];
+        memset(f512, 0, sizeof(f512));
+        f512[511] = 0.5f;
+        bool is_sp = false;
+        (void)q4_duplex_vad_step_f32(&vst, f512, 512u, 16000u, &is_sp);
+        const bool ok512 = (vpr.last_n == 512u && abs((int)vpr.last_tail_s16 - 16384) <= 2);
+
+        float f1600[1600];
+        memset(f1600, 0, sizeof(f1600));
+        f1600[0]    = NAN;
+        f1600[1]    = INFINITY;
+        f1600[2]    = -INFINITY;
+        f1600[1599] = -0.25f;
+        const float p1600 = q4_duplex_vad_step_f32(&vst, f1600, 1600u, 48000u, &is_sp);
+        const bool ok1600 = (vpr.last_n == 1600u && abs((int)vpr.last_tail_s16 - (-8192)) <= 2 &&
+                             isfinite(p1600) && p1600 >= 0.0f && p1600 <= 1.0f);
+        CHECK(ok512 && ok1600,
+              "#355[P1-4/P2-5] ext_vad FP32 handles 512 & 1600 samples without 320-sample truncation or NaN UB");
+    }
+
+    /* 18e. #355 P1-6 & P1-7: external_abort signals Hexagon HTP barge-in + CLOCK_MONOTONIC condvars */
+    {
+        e6_npu_mock_t nmock;
+        atomic_init(&nmock.barge_signals, 0u);
+        atomic_init(&nmock.gemm_calls, 0u);
+        q4_audio_npu_backend_t nb;
+        memset(&nb, 0, sizeof(nb));
+        nb.ctx             = &nmock;
+        nb.gemm            = e6_npu_mock_gemm;
+        nb.signal_barge_in = e6_npu_sig_barge;
+        CHECK(q4_audio_npu_register_backend(&nb) == Q4_AUD_OK, "#355[P1-6] register mock HTP backend");
+
+        _Atomic bool ext_abort;
+        atomic_init(&ext_abort, false);
+        e6_slow_dec_ctx_t dctx;
+        atomic_init(&dctx.entered, false);
+
+        q4_aud_pipe_cfg_t pcfg;
+        q4_aud_pipe_cfg_default(&pcfg);
+        pcfg.backend        = Q4_AUD_PIPE_BACKEND_HEXAGON_HTP;
+        pcfg.exec_mode      = Q4_AUD_PIPE_MODE_ASYNC;
+        pcfg.first_chunk_toks = 2u;
+        pcfg.steady_chunk_toks = 2u;
+        pcfg.right_ctx_toks = 0u;
+        pcfg.external_abort = &ext_abort;
+        pcfg.decode_fn      = e6_slow_decode_fn;
+        pcfg.pcm16_cb       = e6_noop_pcm16_cb;
+        pcfg.user           = &dctx;
+
+        q4_audio_pipeline_t *pipe = NULL;
+        CHECK(q4_aud_pipe_create(&pcfg, &pipe) == Q4_AUD_OK && pipe != NULL, "#355[P1-6/7] create HTP async pipe");
+        if (pipe) {
+            const uint32_t toks[2] = { 1u, 2u };
+            (void)q4_aud_pipe_push_codes(pipe, toks, 2u);
+            for (int spin = 0; spin < 200 && !atomic_load_explicit(&dctx.entered, memory_order_acquire); spin++) {
+                struct timespec ts = { 0, 1000000L };
+                nanosleep(&ts, NULL);
+            }
+            atomic_store_explicit(&ext_abort, true, memory_order_release);
+            const int frc = q4_aud_pipe_finish(pipe);
+            const uint32_t sigs = atomic_load_explicit(&nmock.barge_signals, memory_order_acquire);
+            CHECK(frc == Q4_AUD_OK && q4_aud_pipe_is_aborted(pipe) && sigs >= 1u,
+                  "#355[P1-6/7] external_abort triggers q4_audio_npu_signal_barge_in on Hexagon HTP & finishes cleanly");
+            q4_aud_pipe_destroy(pipe);
+        }
+
+        /* 18f. #355 P2-8: q4_audio_npu_auto_release does NOT unregister externally registered custom backend */
+        (void)q4_audio_npu_auto_acquire();
+        q4_audio_npu_auto_release();
+        const bool still_avail = q4_audio_npu_is_available();
+        float x1 = 1.0f, y1 = 0.0f;
+        uint8_t w1 = 0u;
+        const int grc = q4_audio_npu_try_gemm(Q4_AUD_NPU_DOMAIN_DUPLEX, &w1, 0u, 1u, 1u, 1u, NULL, &x1, &y1, NULL);
+        q4_audio_npu_unregister_backend();
+        CHECK(still_avail && grc == Q4_AUD_NPU_OK &&
+              atomic_load_explicit(&nmock.gemm_calls, memory_order_acquire) == 1u,
+              "#355[P2-8] q4_audio_npu_auto_release preserves externally registered custom backend");
+    }
+
+    /* 18g. #367 #2: q4_audio_loader packed weight wraparound rejection */
+    {
+        uint8_t dummy_w[64];
+        memset(dummy_w, 0, sizeof(dummy_w));
+        q4_aud_packed_w_t *p1 = q4_aud_packed_w_create_q8_0(dummy_w, UINT32_MAX, 32u);
+        q4_aud_packed_w_t *p2 = q4_aud_packed_w_create_i8_per_row(dummy_w, 8u, UINT32_MAX);
+        q4_aud_packed_w_t *p3 = q4_aud_packed_w_create_i8_per_row(dummy_w, 8u, 0xFFFFFFFCu);
+        q4_aud_packed_w_t *p4 = q4_aud_packed_w_create_i8_per_row(dummy_w, UINT32_MAX, 32u);
+        CHECK(p1 == NULL && p2 == NULL && p3 == NULL && p4 == NULL,
+              "#367[2] q4_aud_packed_w_create_* rejects wrapping N/K cleanly without 0-tile/rstride wrap");
+        q4_aud_packed_w_destroy(p1);
+        q4_aud_packed_w_destroy(p2);
+        q4_aud_packed_w_destroy(p3);
+        q4_aud_packed_w_destroy(p4);
+    }
+
+    /* 18h. #367 #3: Supertonic-3 streaming Chunk-0 does NOT split >75-char continuous sentence at ASCII space */
+    {
+        char p_st3[256];
+        snprintf(p_st3, sizeof(p_st3), "/tmp/q4aud_e6_st3_%ld.q4aud", (long)getpid());
+        bool mk = e6_build_mini_st3_pack(p_st3);
+        char err[256] = { 0 };
+        q4_tts_st3_ctx_t *st3 = NULL;
+        int orc = mk ? q4_tts_supertonic3_open(p_st3, true, 2, &st3, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        CHECK(mk && orc == Q4_AUD_OK && st3 != NULL, "#367[3] build & open mini Supertonic-3 pack");
+        if (st3) {
+            q4_tts_st3_params_t prm;
+            q4_tts_supertonic3_default_params(&prm);
+            prm.voice       = "M1";
+            prm.lang        = "en";
+            prm.steps       = 2u;
+            prm.seed        = 424242ULL;
+            prm.silence_sec = 0.30f;
+
+            /* 103-char continuous sentence with NO punctuation inside first 75 chars */
+            const char *cont_sent =
+                "This is a continuous hundred character sentence without any comma or period before the final word here.";
+            int16_t *batch_pcm = NULL;
+            size_t   batch_n   = 0u;
+            uint32_t batch_sr  = 0u;
+            e6_st3_cap_t sc_cont = { NULL, 0u, 0u };
+            int r_b = q4_tts_supertonic3_synthesize_pcm16(st3, cont_sent, &prm, &batch_pcm, &batch_n, &batch_sr, NULL);
+            int r_s = q4_tts_supertonic3_synthesize_stream(st3, cont_sent, &prm, e6_st3_cap_cb, &sc_cont, NULL);
+            const bool no_mid_split = (r_b == Q4_AUD_OK && r_s == Q4_AUD_OK &&
+                                       batch_n > 0u && sc_cont.len == batch_n &&
+                                       memcmp(sc_cont.buf, batch_pcm, batch_n * sizeof(int16_t)) == 0);
+            free(batch_pcm);
+            free(sc_cont.buf);
+
+            /* 106-char sentence WITH a comma at char 33: streaming MUST still split at natural comma! */
+            const char *clause_sent =
+                "Welcome to Harmony offline voice, where streaming splits cleanly at natural punctuation pauses right here.";
+            e6_st3_cap_t sc_sil0 = { NULL, 0u, 0u };
+            e6_st3_cap_t sc_sil3 = { NULL, 0u, 0u };
+            prm.silence_sec = 0.0f;
+            int r_c0 = q4_tts_supertonic3_synthesize_stream(st3, clause_sent, &prm, e6_st3_cap_cb, &sc_sil0, NULL);
+            prm.silence_sec = 0.30f;
+            int r_c3 = q4_tts_supertonic3_synthesize_stream(st3, clause_sent, &prm, e6_st3_cap_cb, &sc_sil3, NULL);
+            const size_t exp_sil = (size_t)llround(0.30 * 44100.0);
+            const bool punct_splits = (r_c0 == Q4_AUD_OK && r_c3 == Q4_AUD_OK &&
+                                       sc_sil3.len == sc_sil0.len + exp_sil);
+            free(sc_sil0.buf);
+            free(sc_sil3.buf);
+
+            CHECK(no_mid_split && punct_splits,
+                  "#367[3] ST3 Chunk-0 preserves continuous >75ch sentence (0 silence) while splitting at comma");
+            q4_tts_supertonic3_close(st3);
+        }
+        unlink(p_st3);
+    }
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -6166,6 +6769,7 @@ int main(void) {
     test_v41_cohere_fitq4_and_spec_verify();
     test_v42_issue_301_audio_regressions();
     test_v421_wave_v1_fft_packed_rope_and_spec();
+    test_v422_e6_audio_hardening();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

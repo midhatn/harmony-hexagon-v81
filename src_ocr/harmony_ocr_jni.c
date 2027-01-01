@@ -226,10 +226,11 @@ typedef struct ocr_jni_slot {
     bool                      in_use;
 } ocr_jni_slot_t;
 
-static pthread_mutex_t g_ocr_jni_mu    = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_ocr_jni_cv    = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_ocr_jni_mu         = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ocr_jni_cv         = PTHREAD_COND_INITIALIZER;
 static ocr_jni_slot_t  g_ocr_slots[OCR_JNI_MAX_HANDLES];
-static jlong           g_ocr_next_id   = 1;
+static uint32_t        g_ocr_destroying_cnt = 0u;
+static jlong           g_ocr_next_id        = 1;
 static JavaVM         *g_ocr_jvm       = NULL;
 static jclass          g_ocr_bridge_cls = NULL;
 
@@ -324,33 +325,70 @@ static void ocr_slot_destroy(jlong handle) {
     if (handle <= 0) return;
     pthread_mutex_lock(&g_ocr_jni_mu);
     ocr_jni_slot_t *slot = ocr_slot_find_locked(handle);
-    if (!slot || slot->closing) {
+    if (!slot) {
+        pthread_mutex_unlock(&g_ocr_jni_mu);
+        return;
+    }
+    if (slot->closing) {
+        /* Concurrent close() or JNI_OnUnload: wait until active teardown finishes
+         * so callers never return while q4_ocr_destroy/q4_vlocr_close is still running. */
+        while (slot->in_use && slot->id == handle) {
+            pthread_cond_wait(&g_ocr_jni_cv, &g_ocr_jni_mu);
+        }
         pthread_mutex_unlock(&g_ocr_jni_mu);
         return;
     }
     slot->closing = true;
+    g_ocr_destroying_cnt++;
     while (slot->active_calls > 0u) {
         pthread_cond_wait(&g_ocr_jni_cv, &g_ocr_jni_mu);
     }
 
     q4_ocr_engine_t   *weng = slot->waraqa_eng;
     q4_vlocr_engine_t *veng = slot->vlocr_eng;
+    slot->waraqa_eng = NULL;
+    slot->vlocr_eng  = NULL;
     if (slot->exec_mu_init) {
         (void)pthread_mutex_destroy(&slot->exec_mu);
+        slot->exec_mu_init = false;
     }
-    memset(slot, 0, sizeof(*slot));
+    /* Keep slot occupied (in_use=true, closing=true, id=handle) while tearing down
+     * outside g_ocr_jni_mu so concurrent waiters block until teardown completes. */
     pthread_mutex_unlock(&g_ocr_jni_mu);
 
     if (weng) q4_ocr_destroy(weng);
     if (veng) q4_vlocr_close(veng);
+
+    pthread_mutex_lock(&g_ocr_jni_mu);
+    memset(slot, 0, sizeof(*slot));
+    if (g_ocr_destroying_cnt > 0u) g_ocr_destroying_cnt--;
+    pthread_cond_broadcast(&g_ocr_jni_cv);
+    pthread_mutex_unlock(&g_ocr_jni_mu);
 }
 
 static void ocr_slots_destroy_all(void) {
-    for (uint32_t i = 0u; i < OCR_JNI_MAX_HANDLES; i++) {
+    for (;;) {
+        jlong hid = (jlong)0;
         pthread_mutex_lock(&g_ocr_jni_mu);
-        const jlong hid = g_ocr_slots[i].in_use ? g_ocr_slots[i].id : (jlong)0;
+        for (uint32_t i = 0u; i < OCR_JNI_MAX_HANDLES; i++) {
+            if (g_ocr_slots[i].in_use && !g_ocr_slots[i].closing) {
+                hid = g_ocr_slots[i].id;
+                break;
+            }
+        }
+        if (hid == 0) {
+            if (g_ocr_destroying_cnt == 0u) {
+                pthread_mutex_unlock(&g_ocr_jni_mu);
+                break;
+            }
+            while (g_ocr_destroying_cnt > 0u) {
+                pthread_cond_wait(&g_ocr_jni_cv, &g_ocr_jni_mu);
+            }
+            pthread_mutex_unlock(&g_ocr_jni_mu);
+            continue;
+        }
         pthread_mutex_unlock(&g_ocr_jni_mu);
-        if (hid > 0) ocr_slot_destroy(hid);
+        ocr_slot_destroy(hid);
     }
 }
 

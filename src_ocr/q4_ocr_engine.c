@@ -50,6 +50,21 @@
  * 1. Q4OCR001 Binary Container Validation (ABI types in q4_ocr.h)
  * ========================================================================= */
 
+static inline bool ocr_mul_sz(size_t a, size_t b, size_t *out) {
+    if (a == 0u || b == 0u) { *out = 0u; return true; }
+    if (b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool ocr_u64_fits_size(uint64_t v) {
+    return (uint64_t)(size_t)v == v;
+}
+
+static inline double ocr_json_finite(double v) {
+    return isfinite(v) ? v : 0.0;
+}
+
 /* Portable IEEE-754 binary32 finiteness check (avoids __builtin_isfinite body gap in CBMC) */
 static inline bool q4_ocr_f32_isfinite(float v) {
     uint32_t bits = 0u;
@@ -450,7 +465,8 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < (off_t)(sizeof(q4ocr_header_t) + Q4OCR_SHA256_BYTES)) {
+        st.st_size < (off_t)(sizeof(q4ocr_header_t) + Q4OCR_SHA256_BYTES) ||
+        !ocr_u64_fits_size((uint64_t)st.st_size)) {
         close(fd);
         return Q4_OCR_ERR_FORMAT;
     }
@@ -1042,14 +1058,29 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 }
                 const uint64_t oh64 = h_num - 2ULL * (uint64_t)op->pad_h;
                 const uint64_t ow64 = w_num - 2ULL * (uint64_t)op->pad_w;
-                if (oh64 > 65536ULL || ow64 > 65536ULL ||
-                    (uint64_t)op->out_c * oh64 * ow64 > (1ULL << 28)) {
+                if (oh64 == 0ULL || ow64 == 0ULL || oh64 > 65536ULL || ow64 > 65536ULL ||
+                    (uint64_t)op->out_c > (1ULL << 28) / (oh64 * ow64)) {
                     rc = Q4_OCR_ERR_FORMAT; break;
                 }
                 const ocr_tensor_view_t *wt = &eng->tensors[op->w_idx];
                 const uint64_t w_elem = (wt->dtype == Q4OCR_DTYPE_Q8_ROW) ? 1ULL : (uint64_t)sizeof(float);
-                const uint64_t w_need = (uint64_t)in0->c * (uint64_t)op->out_c *
-                                        (uint64_t)op->kh * (uint64_t)op->kw * w_elem;
+                uint64_t w_need = (uint64_t)in0->c;
+                if (w_need == 0ULL || (uint64_t)op->out_c > UINT64_MAX / w_need) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                w_need *= (uint64_t)op->out_c;
+                if ((uint64_t)op->kh > UINT64_MAX / w_need) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                w_need *= (uint64_t)op->kh;
+                if ((uint64_t)op->kw > UINT64_MAX / w_need) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                w_need *= (uint64_t)op->kw;
+                if (w_elem > UINT64_MAX / w_need) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                w_need *= w_elem;
                 if (wt->data_bytes < w_need ||
                     (wt->dtype == Q4OCR_DTYPE_Q8_ROW &&
                      (!wt->scales || wt->scale_bytes < (uint64_t)in0->c * sizeof(float)))) {
@@ -1844,20 +1875,33 @@ static int run_reader_batch(q4_ocr_engine_t *eng,
     if (T == 0u || B > (UINT32_MAX - 7u) / T) return Q4_OCR_ERR_FORMAT;
     const uint32_t BT    = B * T;
     const uint32_t BT8   = (BT + 7u) & ~7u;
-    const uint32_t max_k = (FFN > fdim) ? FFN : fdim;
-    const size_t   a_scr_bytes = (size_t)BT8 * ((max_k + 7u) & ~7u);
+    uint32_t max_k = (FFN > fdim) ? FFN : fdim;
+    if (D > max_k) max_k = D;
+    if (max_k > UINT32_MAX - 7u) return Q4_OCR_ERR_FORMAT;
+    const uint32_t max_k8 = (max_k + 7u) & ~7u;
 
+    size_t a_scr_bytes = 0u, vl_bytes = 0u, pad_img_bytes = 0u;
+    size_t stem_b1 = 0u, stem_b2 = 0u, stem_buf_bytes = 0u, stem_feat_bytes = 0u;
     const uint32_t h1 = H / 2u, w1 = W_pad / 2u;
     const uint32_t h2 = H / 4u, w2 = W_pad / 4u;
-    const size_t   stem_buf_sz = ((size_t)64u * h1 * w1 > (size_t)96u * h2 * w2)
-                               ? ((size_t)64u * h1 * w1) : ((size_t)96u * h2 * w2);
+    if (!ocr_mul_sz((size_t)BT8, (size_t)max_k8, &a_scr_bytes) ||
+        !ocr_mul_sz((size_t)B, sizeof(uint32_t), &vl_bytes) ||
+        !ocr_mul_sz((size_t)H, (size_t)W_pad, &pad_img_bytes) ||
+        !ocr_mul_sz(pad_img_bytes, sizeof(float), &pad_img_bytes) ||
+        !ocr_mul_sz((size_t)64u * h1, (size_t)w1, &stem_b1) ||
+        !ocr_mul_sz((size_t)96u * h2, (size_t)w2, &stem_b2) ||
+        !ocr_mul_sz((stem_b1 > stem_b2) ? stem_b1 : stem_b2, sizeof(float), &stem_buf_bytes) ||
+        !ocr_mul_sz((size_t)BT, (size_t)fdim, &stem_feat_bytes) ||
+        !ocr_mul_sz(stem_feat_bytes, sizeof(float), &stem_feat_bytes)) {
+        return Q4_OCR_ERR_OOM;
+    }
 
     ocr_reader_ws_t *ws = &eng->reader_ws;
-    if (!ocr_ws_ensure((void **)&ws->valid_lens, &ws->cap_valid_lens, (size_t)B * sizeof(uint32_t)) ||
-        !ocr_ws_ensure((void **)&ws->pad_img,    &ws->cap_pad_img,    (size_t)H * W_pad * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->stem_bA,    &ws->cap_stem_bA,    stem_buf_sz * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->stem_bB,    &ws->cap_stem_bB,    stem_buf_sz * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->stem_feat,  &ws->cap_stem_feat,  (size_t)BT * fdim * sizeof(float))) {
+    if (!ocr_ws_ensure((void **)&ws->valid_lens, &ws->cap_valid_lens, vl_bytes) ||
+        !ocr_ws_ensure((void **)&ws->pad_img,    &ws->cap_pad_img,    pad_img_bytes) ||
+        !ocr_ws_ensure((void **)&ws->stem_bA,    &ws->cap_stem_bA,    stem_buf_bytes) ||
+        !ocr_ws_ensure((void **)&ws->stem_bB,    &ws->cap_stem_bB,    stem_buf_bytes) ||
+        !ocr_ws_ensure((void **)&ws->stem_feat,  &ws->cap_stem_feat,  stem_feat_bytes)) {
         return Q4_OCR_ERR_OOM;
     }
     uint32_t *valid_lens = ws->valid_lens;
@@ -1886,14 +1930,27 @@ static int run_reader_batch(q4_ocr_engine_t *eng,
     if (rc != Q4_OCR_OK) return rc;
 
     const uint64_t tx0 = q4_ocr_now_ns();
-    if (!ocr_ws_ensure((void **)&ws->z,       &ws->cap_z,       (size_t)BT * D * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->z_tmp,   &ws->cap_z_tmp,   (size_t)BT * D * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->qkv,     &ws->cap_qkv,     (size_t)BT * 3u * D * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->kv_pack, &ws->cap_kv_pack, (size_t)2u * BT * D * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->ff,      &ws->cap_ff,      (size_t)BT * FFN * sizeof(float)) ||
-        !ocr_ws_ensure((void **)&ws->logits,  &ws->cap_logits,  (size_t)BT * Ccls * sizeof(float)) ||
+    size_t z_bytes = 0u, qkv_bytes = 0u, kv_pack_bytes = 0u;
+    size_t ff_bytes = 0u, logits_bytes = 0u, asc_bytes = 0u;
+    if (!ocr_mul_sz((size_t)BT, (size_t)D, &z_bytes) ||
+        !ocr_mul_sz(z_bytes, sizeof(float), &z_bytes) ||
+        !ocr_mul_sz(z_bytes, 3u, &qkv_bytes) ||
+        !ocr_mul_sz(z_bytes, 2u, &kv_pack_bytes) ||
+        !ocr_mul_sz((size_t)BT, (size_t)FFN, &ff_bytes) ||
+        !ocr_mul_sz(ff_bytes, sizeof(float), &ff_bytes) ||
+        !ocr_mul_sz((size_t)BT, (size_t)Ccls, &logits_bytes) ||
+        !ocr_mul_sz(logits_bytes, sizeof(float), &logits_bytes) ||
+        !ocr_mul_sz((size_t)BT8, sizeof(float), &asc_bytes)) {
+        return Q4_OCR_ERR_OOM;
+    }
+    if (!ocr_ws_ensure((void **)&ws->z,       &ws->cap_z,       z_bytes) ||
+        !ocr_ws_ensure((void **)&ws->z_tmp,   &ws->cap_z_tmp,   z_bytes) ||
+        !ocr_ws_ensure((void **)&ws->qkv,     &ws->cap_qkv,     qkv_bytes) ||
+        !ocr_ws_ensure((void **)&ws->kv_pack, &ws->cap_kv_pack, kv_pack_bytes) ||
+        !ocr_ws_ensure((void **)&ws->ff,      &ws->cap_ff,      ff_bytes) ||
+        !ocr_ws_ensure((void **)&ws->logits,  &ws->cap_logits,  logits_bytes) ||
         !ocr_ws_ensure((void **)&ws->a_scr,   &ws->cap_a_scr,   a_scr_bytes) ||
-        !ocr_ws_ensure((void **)&ws->asc_scr, &ws->cap_asc_scr, (size_t)BT8 * sizeof(float))) {
+        !ocr_ws_ensure((void **)&ws->asc_scr, &ws->cap_asc_scr, asc_bytes)) {
         return Q4_OCR_ERR_OOM;
     }
     float  *z       = ws->z;
@@ -2584,7 +2641,11 @@ static int recognize_gray_page_core(q4_ocr_engine_t *eng,
 static char *join_lines_text(const q4_ocr_line_result_t *lines, uint32_t n) {
     size_t tot = 1u;
     for (uint32_t i = 0u; i < n; i++) {
-        if (lines[i].text) tot += strlen(lines[i].text) + 1u;
+        if (lines[i].text) {
+            const size_t l = strlen(lines[i].text);
+            if (l >= SIZE_MAX - tot) return NULL;
+            tot += l + 1u;
+        }
     }
     char *out = (char *)malloc(tot);
     if (!out) return NULL;
@@ -2688,7 +2749,12 @@ int q4_ocr_recognize_page_rgba(q4_ocr_engine_t *eng,
                                bool auto_orient,
                                q4_ocr_page_result_t *out_page) {
     if (out_page) memset(out_page, 0, sizeof(*out_page));
-    if (!eng || !rgba || width == 0u || height == 0u || !out_page) return Q4_OCR_ERR_ARG;
+    if (!eng || !rgba || width == 0u || height == 0u || !out_page ||
+        width > (uint32_t)INT32_MAX || height > (uint32_t)INT32_MAX ||
+        (size_t)width > SIZE_MAX / (size_t)height ||
+        (size_t)width * (size_t)height > SIZE_MAX / 4u) {
+        return Q4_OCR_ERR_ARG;
+    }
 
     const double saved_sha  = eng->prof.init_sha_ms;
     const double saved_pack = eng->prof.init_pack_ms;
@@ -2811,6 +2877,13 @@ int q4_ocr_recognize_page_rgba(q4_ocr_engine_t *eng,
         return rc;
     }
 
+    char *joined_text = join_lines_text(lines, n_lines);
+    if (!joined_text) {
+        for (uint32_t i = 0u; i < n_lines; i++) q4_ocr_line_result_free(&lines[i]);
+        free(lines);
+        return Q4_OCR_ERR_OOM;
+    }
+
     eng->stats.detect_ms      = eng->prof.db_ms + eng->prof.db_post_ms;
     eng->stats.read_ms        = eng->prof.stem_ms + eng->prof.xformer_ms;
     eng->stats.n_lines        = n_lines;
@@ -2820,7 +2893,7 @@ int q4_ocr_recognize_page_rgba(q4_ocr_engine_t *eng,
     eng->prof.n_dsp_buckets   = eng->stats.n_dsp_buckets;
     eng->prof.n_dsp_fallbacks = eng->stats.n_dsp_fallbacks;
     eng->prof.last_dsp_rc     = eng->stats.last_dsp_rc;
-    out_page->text            = join_lines_text(lines, n_lines);
+    out_page->text            = joined_text;
     out_page->lines           = lines;
     out_page->n_lines         = n_lines;
     out_page->rotation        = rotation;
@@ -2838,7 +2911,12 @@ int q4_ocr_recognize_line_rgba(q4_ocr_engine_t *eng,
                                double *out_elapsed_ms) {
     if (out_line)       memset(out_line, 0, sizeof(*out_line));
     if (out_elapsed_ms) *out_elapsed_ms = 0.0;
-    if (!eng || !rgba || width == 0u || height == 0u || !out_line) return Q4_OCR_ERR_ARG;
+    if (!eng || !rgba || width == 0u || height == 0u || !out_line ||
+        width > (uint32_t)INT32_MAX || height > (uint32_t)INT32_MAX ||
+        (size_t)width > SIZE_MAX / (size_t)height ||
+        (size_t)width * (size_t)height > SIZE_MAX / 4u) {
+        return Q4_OCR_ERR_ARG;
+    }
 
     const double saved_sha  = eng->prof.init_sha_ms;
     const double saved_pack = eng->prof.init_pack_ms;
@@ -2916,8 +2994,17 @@ int q4_ocr_recognize_line_rgba(q4_ocr_engine_t *eng,
         *out_line = parts[0];
         free(parts);
     } else if (nv > 1u) {
-        out_line->text   = join_lines_text(parts, nv);
-        out_line->visual = trim_ascii_ws_dup("");
+        char *joined_txt = join_lines_text(parts, nv);
+        char *empty_vis  = trim_ascii_ws_dup("");
+        if (!joined_txt || !empty_vis) {
+            free(joined_txt);
+            free(empty_vis);
+            for (uint32_t i = 0u; i < nv; i++) q4_ocr_line_result_free(&parts[i]);
+            free(parts);
+            return Q4_OCR_ERR_OOM;
+        }
+        out_line->text   = joined_txt;
+        out_line->visual = empty_vis;
         out_line->box    = (q4_ocr_box_t){ 0.0f, 0.0f, (float)width, (float)height };
         double csum = 0.0;
         uint32_t cnt = 0u;
@@ -2928,8 +3015,16 @@ int q4_ocr_recognize_line_rgba(q4_ocr_engine_t *eng,
         out_line->conf = cnt ? (float)(csum / (double)cnt) : 0.0f;
         free(parts);
     } else {
-        out_line->text   = trim_ascii_ws_dup("");
-        out_line->visual = trim_ascii_ws_dup("");
+        char *empty_txt = trim_ascii_ws_dup("");
+        char *empty_vis = trim_ascii_ws_dup("");
+        if (!empty_txt || !empty_vis) {
+            free(empty_txt);
+            free(empty_vis);
+            free(parts);
+            return Q4_OCR_ERR_OOM;
+        }
+        out_line->text   = empty_txt;
+        out_line->visual = empty_vis;
         out_line->box    = (q4_ocr_box_t){ 0.0f, 0.0f, (float)width, (float)height };
         out_line->conf   = 0.0f;
         free(parts);
@@ -2976,9 +3071,17 @@ typedef struct json_buf {
 } json_buf_t;
 
 static bool jb_reserve(json_buf_t *jb, size_t add) {
-    if (jb->len + add + 1u <= jb->cap) return true;
+    if (add >= SIZE_MAX - jb->len) return false;
+    const size_t need = jb->len + add + 1u;
+    if (need <= jb->cap) return true;
     size_t nc = jb->cap ? jb->cap : 512u;
-    while (nc < jb->len + add + 1u) nc *= 2u;
+    while (nc < need) {
+        if (nc > SIZE_MAX / 2u) {
+            nc = need;
+            break;
+        }
+        nc *= 2u;
+    }
     char *p = (char *)realloc(jb->data, nc);
     if (!p) return false;
     jb->data = p;
@@ -3100,13 +3203,13 @@ char *q4_ocr_format_page_json(const q4_ocr_page_result_t *page) {
             free(jb.data); return NULL;
         }
         snprintf(num, sizeof(num), ",\"conf\":%.4f,\"box\":[%.1f,%.1f,%.1f,%.1f]}",
-                 (double)ln->conf,
-                 (double)ln->box.x0, (double)ln->box.y0,
-                 (double)ln->box.x1, (double)ln->box.y1);
+                 ocr_json_finite((double)ln->conf),
+                 ocr_json_finite((double)ln->box.x0), ocr_json_finite((double)ln->box.y0),
+                 ocr_json_finite((double)ln->box.x1), ocr_json_finite((double)ln->box.y1));
         if (!jb_append(&jb, num)) { free(jb.data); return NULL; }
     }
     snprintf(num, sizeof(num), "],\"rotation\":%d,\"elapsed_ms\":%.2f,\"backend\":",
-             page->rotation, page->elapsed_ms);
+             page->rotation, ocr_json_finite(page->elapsed_ms));
     if (!jb_append(&jb, num) ||
         !jb_append_json_str(&jb, page->backend ? page->backend : "cpu_scalar") ||
         !jb_append(&jb, "}")) {

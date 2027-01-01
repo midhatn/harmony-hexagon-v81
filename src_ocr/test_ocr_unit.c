@@ -21,6 +21,7 @@
 #define Q4_OCR_JNI_MOCK_HEADER "test_ocr_jni_mock.h"
 
 #include "q4_ocr.h"
+#include "q4_ocr_charlm.h"
 #include "q4_ocr_dsp.h"
 #include "q4_img_ocr.h"
 #include "harmony_ocr_jni.c"
@@ -5235,6 +5236,439 @@ static void test_v421_oryon_hilbert_and_smmla_8x12(void) {
     }
 }
 
+typedef struct e6_jni_destroy_arg_s {
+    jlong       handle;
+    bool        destroy_all;
+    _Atomic int done;
+} e6_jni_destroy_arg_t;
+
+static void *e6_jni_destroy_thread(void *raw) {
+    e6_jni_destroy_arg_t *a = (e6_jni_destroy_arg_t *)raw;
+    if (a->destroy_all) {
+        ocr_slots_destroy_all();
+    } else {
+        ocr_slot_destroy(a->handle);
+    }
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+static size_t e6_build_corrupt_ac_jpeg(uint8_t *out, size_t cap, const uint8_t *ecs, size_t ecs_len) {
+    /* Minimal valid baseline 8x8 grayscale JPEG header (SOI, DQT, SOF0, DHT DC+AC, SOS, ecs, EOI).
+     * DC table: 1 symbol 0x00 of length 1 (bit '0').
+     * AC table: 3 symbols of lengths 1, 2, 3:
+     *   bit '0'   -> 0x00 (EOB)
+     *   bits '10' -> 0xF0 (ZRL: 16 zeros)
+     *   bits '110'-> 0xF1 (run=15, sz=1) */
+    static const uint8_t k_hdr[] = {
+        0xFF, 0xD8, /* SOI */
+        0xFF, 0xDB, 0x00, 0x43, 0x00, /* DQT len=67, id=0 */
+        1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+        1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00, /* SOF0 8x8 1c */
+        0xFF, 0xC4, 0x00, 0x14, 0x00, /* DHT DC id=0: 1 sym len 1 -> 0x00 */
+        1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0x00,
+        0xFF, 0xC4, 0x00, 0x16, 0x10, /* DHT AC id=0: 1 len1(0x00), 1 len2(0xF0), 1 len3(0xF1) */
+        1,1,1,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0x00, 0xF0, 0xF1,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00 /* SOS */
+    };
+    if (sizeof(k_hdr) + ecs_len + 2u > cap) return 0u;
+    memcpy(out, k_hdr, sizeof(k_hdr));
+    memcpy(out + sizeof(k_hdr), ecs, ecs_len);
+    out[sizeof(k_hdr) + ecs_len + 0u] = 0xFFu;
+    out[sizeof(k_hdr) + ecs_len + 1u] = 0xD9u;
+    return sizeof(k_hdr) + ecs_len + 2u;
+}
+
+static void test_v422_e6_ocr_hardening(void) {
+    printf("[test] 4m. v4.2.2 E-6 OCR Hardening (#368, #324, #381)...\n");
+
+    /* 4m-1. #324 & #381 box_blur_u8 narrow/edge widths + page_norm bounds */
+    {
+        const uint32_t widths[5] = { 8u, 9u, 10u, 16u, 4096u };
+        bool blur_ok = true;
+        for (int i = 0; i < 5; i++) {
+            const uint32_t w = widths[i];
+            const uint32_t h = (w == 4096u) ? 8u : 12u;
+            uint8_t *in  = (uint8_t *)malloc((size_t)w * h);
+            uint8_t *out = (uint8_t *)malloc((size_t)w * h);
+            if (!in || !out) { free(in); free(out); blur_ok = false; break; }
+            for (size_t p = 0u; p < (size_t)w * h; p++) in[p] = (uint8_t)(40u + (p * 17u) % 200u);
+            if (q4_ocr_normalize_contrast(in, w, h, false, out) != Q4_OCR_OK) blur_ok = false;
+            q4_ocr_page_norm_t pn;
+            if (q4_ocr_page_norm_init(in, w, h, false, &pn) != Q4_OCR_OK) blur_ok = false;
+            q4_ocr_page_norm_free(&pn);
+            free(in);
+            free(out);
+        }
+        q4_ocr_page_norm_t pn_bad;
+        uint8_t dummy = 128u;
+        const int r_ovf = q4_ocr_page_norm_init(&dummy, 0x80000001u, 4u, false, &pn_bad);
+        CHECK(blur_ok && r_ovf == Q4_OCR_ERR_ARG,
+              "#324/#381 box_blur_u8 narrow/4096px widths & page_norm overflow guards pass cleanly");
+    }
+
+    /* 4m-2. #368 #1 despeckle realloc growth (>64 bodies & >64 specks), split_box_midpoint NaN/Inf, resize guards */
+    {
+        const uint32_t W = 512u, H = 512u;
+        uint8_t *img = (uint8_t *)malloc((size_t)W * H);
+        uint8_t *out = (uint8_t *)malloc((size_t)W * H);
+        CHECK(img != NULL && out != NULL, "#368[1] alloc 512x512 despeckle test page");
+        if (img && out) {
+            memset(img, 240, (size_t)W * H);
+            /* 80 distinct letter-body blocks (7x9) -> grows body_hs past initial cap 64 -> 128 */
+            for (uint32_t b = 0u; b < 80u; b++) {
+                const uint32_t gx = 16u + (b % 10u) * 44u;
+                const uint32_t gy = 16u + (b / 10u) * 24u;
+                for (uint32_t dy = 0u; dy < 9u; dy++) {
+                    for (uint32_t dx = 0u; dx < 7u; dx++) {
+                        img[(size_t)(gy + dy) * W + (gx + dx)] = 20u;
+                    }
+                }
+            }
+            /* 80 isolated 1x1 dust specks in lower half far from bodies -> grows specks past 64 -> 128 */
+            for (uint32_t s = 0u; s < 80u; s++) {
+                const uint32_t sx = 24u + (s % 16u) * 28u;
+                const uint32_t sy = 260u + (s / 16u) * 44u;
+                img[(size_t)sy * W + sx] = 15u;
+            }
+            const int drc = q4_ocr_despeckle_preserve_nuqat(img, W, H, out);
+            const int dovf1 = q4_ocr_despeckle_preserve_nuqat(img, 0x80000001u, 2u, out);
+            const int dovf2 = q4_ocr_despeckle_preserve_nuqat(img, 65536u, 65537u, out);
+            bool specks_cleaned = true;
+            for (uint32_t s = 0u; s < 80u; s++) {
+                const uint32_t sx = 24u + (s % 16u) * 28u;
+                const uint32_t sy = 260u + (s / 16u) * 44u;
+                if (out[(size_t)sy * W + sx] < 180u) specks_cleaned = false;
+            }
+            bool bodies_kept = (out[(size_t)20u * W + 19u] < 60u);
+            CHECK(drc == Q4_OCR_OK && specks_cleaned && bodies_kept &&
+                  dovf1 == Q4_OCR_ERR_ARG && dovf2 == Q4_OCR_ERR_OOM,
+                  "#368[1] despeckle grows >64 bodies/specks safely & rejects overflow dims");
+
+            q4_ocr_box_t pair[2];
+            bool did_split = true;
+            const q4_ocr_box_t b_nan  = { NAN, 0.0f, 100.0f, 100.0f };
+            const q4_ocr_box_t b_inf  = { 0.0f, INFINITY, 100.0f, 100.0f };
+            const q4_ocr_box_t b_huge = { -1e20f, -1e20f, 1e20f, 1e20f };
+            const int sr_nan  = q4_ocr_try_split_box_midpoint(img, W, H, b_nan, 24.0f, pair, &did_split);
+            const int sr_inf  = q4_ocr_try_split_box_midpoint(img, W, H, b_inf, 24.0f, pair, &did_split);
+            const int sr_huge = q4_ocr_try_split_box_midpoint(img, W, H, b_huge, NAN, pair, &did_split);
+            CHECK(sr_nan == Q4_OCR_ERR_ARG && sr_inf == Q4_OCR_ERR_ARG && sr_huge == Q4_OCR_OK,
+                  "#368[1] q4_ocr_try_split_box_midpoint rejects NaN/Inf & clamps huge coords without UB");
+
+            /* Resize NULL / 0 / overflow safe no-ops */
+            q4_ocr_resize_u8_linear(NULL, 16u, 16u, out, 8u, 8u);
+            q4_ocr_resize_u8_linear(img, 0u, 16u, out, 8u, 8u);
+            q4_ocr_resize_u8_cubic(img, 16u, 16u, out, 0u, 8u);
+            q4_ocr_resize_u8_area(img, 0x80000001u, 16u, out, 8u, 8u);
+            CHECK(true, "#368[1] q4_ocr_resize_u8_{linear,cubic,area} NULL/0/overflow guards safe");
+        }
+        free(img);
+        free(out);
+    }
+
+    /* 4m-3. #368 #2 Q4OCR_DB_CONV_TRANSPOSE u64 wrap, JSON NaN/Inf sanitization & RGBA overflow */
+    {
+        char p_ct[256];
+        snprintf(p_ct, sizeof(p_ct), "/tmp/q4ocr_e6_ctwrap_%ld.q4ocr", (long)getpid());
+        synth_q4ocr_cfg_t cfg = { false, 4u, 1u, 1.0f, false, 0 };
+        bool ok_setup = write_synth_q4ocr(p_ct, &cfg);
+        bool ct_rejected = false;
+        if (ok_setup) {
+            FILE *fp = fopen(p_ct, "rb");
+            uint8_t *buf = NULL;
+            long fsz = 0;
+            if (fp) {
+                fseek(fp, 0, SEEK_END); fsz = ftell(fp); fseek(fp, 0, SEEK_SET);
+                if (fsz > (long)(sizeof(q4ocr_header_t) + Q4OCR_SHA256_BYTES)) {
+                    buf = (uint8_t *)malloc((size_t)fsz);
+                    if (buf && fread(buf, 1u, (size_t)fsz, fp) != (size_t)fsz) { free(buf); buf = NULL; }
+                }
+                fclose(fp);
+            }
+            if (buf) {
+                q4ocr_header_t hdr;
+                memcpy(&hdr, buf, sizeof(hdr));
+                q4ocr_db_op_t *ops = (q4ocr_db_op_t *)(buf + hdr.db_ops_offset);
+                if (hdr.db_op_count > 0u) {
+                    /* Huge uint16 kernel/out_c dims => w_need exceeds payload (overflow-checked) */
+                    ops[0].opcode = Q4OCR_DB_CONV_TRANSPOSE;
+                    ops[0].out_c  = 65535u;
+                    ops[0].kh     = 65535u;
+                    ops[0].kw     = 65535u;
+                    ops[0].sh     = 1u;
+                    ops[0].sw     = 1u;
+                    ops[0].pad_h  = 32767u;
+                    ops[0].pad_w  = 32767u;
+                    const size_t body_sz = (size_t)fsz - Q4OCR_SHA256_BYTES;
+                    q4_ocr_sha256(buf, body_sz, buf + body_sz);
+                    FILE *fw = fopen(p_ct, "wb");
+                    if (fw) { (void)fwrite(buf, 1u, (size_t)fsz, fw); fclose(fw); }
+                }
+                free(buf);
+
+                q4_ocr_engine_t *eng = NULL;
+                int irc = q4_ocr_init(p_ct, 1, &eng);
+                if (irc == Q4_OCR_OK && eng) {
+                    uint8_t pg[32 * 32 * 4];
+                    memset(pg, 200, sizeof(pg));
+                    q4_ocr_page_result_t pr;
+                    int prc = q4_ocr_recognize_page_rgba(eng, pg, 32u, 32u, false, &pr);
+                    ct_rejected = (prc == Q4_OCR_ERR_FORMAT);
+                    q4_ocr_page_result_free(&pr);
+                    /* Also check huge overflowing RGBA dimensions rejected cleanly */
+                    q4_ocr_line_result_t lr;
+                    int r_pg_ovf = q4_ocr_recognize_page_rgba(eng, pg, 0x80000001u, 2u, false, &pr);
+                    int r_ln_ovf = q4_ocr_recognize_line_rgba(eng, pg, 0x80000001u, 2u, &lr, NULL);
+                    CHECK(r_pg_ovf == Q4_OCR_ERR_ARG && r_ln_ovf == Q4_OCR_ERR_ARG,
+                          "#368[2] recognize_{page,line}_rgba reject overflowing RGBA dims");
+                    q4_ocr_destroy(eng);
+                } else if (irc == Q4_OCR_ERR_FORMAT) {
+                    ct_rejected = true;
+                }
+            }
+            (void)remove(p_ct);
+        }
+        CHECK(ok_setup && ct_rejected,
+              "#368[2] Q4OCR_DB_CONV_TRANSPOSE rejects uint64_t wraparound w_need fail-closed");
+
+        q4_ocr_line_result_t bad_ln;
+        memset(&bad_ln, 0, sizeof(bad_ln));
+        bad_ln.text   = (char *)"ok";
+        bad_ln.conf   = NAN;
+        bad_ln.box    = (q4_ocr_box_t){ INFINITY, -INFINITY, NAN, 12.5f };
+        q4_ocr_page_result_t bad_pg;
+        memset(&bad_pg, 0, sizeof(bad_pg));
+        bad_pg.text       = (char *)"ok";
+        bad_pg.lines      = &bad_ln;
+        bad_pg.n_lines    = 1u;
+        bad_pg.elapsed_ms = INFINITY;
+        bad_pg.backend    = "cpu_scalar";
+        char *js = q4_ocr_format_page_json(&bad_pg);
+        const bool js_ok = (js != NULL &&
+                            strstr(js, "nan") == NULL && strstr(js, "NaN") == NULL &&
+                            strstr(js, "inf") == NULL && strstr(js, "Inf") == NULL &&
+                            strstr(js, "\"conf\":0.0000,\"box\":[0.0,0.0,0.0,12.5]") != NULL &&
+                            strstr(js, "\"elapsed_ms\":0.00") != NULL);
+        free(js);
+        CHECK(js_ok, "#368[2] q4_ocr_format_page_json sanitizes NaN/Inf to finite 0.0 valid JSON");
+    }
+
+    /* 4m-4. #368 #3 DBNet BFS index & map overflow guards */
+    {
+        float dummy_p = 0.0f;
+        q4_ocr_box_t *boxes = NULL;
+        uint32_t nb = 0u;
+        const int r1 = q4_ocr_db_boxes_from_map_ex(&dummy_p, 65536u, 65537u, 100u, 100u, NULL, &boxes, &nb, NULL);
+        const int r2 = q4_ocr_db_boxes_from_map_ex(&dummy_p, 0x80000001u, 1u, 100u, 100u, NULL, &boxes, &nb, NULL);
+        const int r3 = q4_ocr_db_recover_weak_lines(&dummy_p, 65536u, 65537u, 100u, 100u, NULL, NULL, 0u, &boxes, &nb);
+        CHECK(r1 == Q4_OCR_ERR_OOM && r2 == Q4_OCR_ERR_OOM && r3 == Q4_OCR_ERR_OOM && boxes == NULL,
+              "#368[3] DBNet rejects >UINT32_MAX / >INT32_MAX map dims with Q4_OCR_ERR_OOM");
+    }
+
+    /* 4m-5. #368 #4 DSP scratch & IO layout overflow guards */
+    {
+        const uint32_t bad_stem[8] = { UINT32_MAX, 64u, 96u, 96u, 96u, 128u, 128u, 128u };
+        const uint32_t bad_stem2[8] = { 32u, 0x20000000u, 96u, 96u, 96u, 128u, 128u, 128u };
+        const size_t s1 = q4_ocr_dsp_scratch_bytes(1u, 64u, 256u, 256u, 512u, bad_stem);
+        const size_t s2 = q4_ocr_dsp_scratch_bytes(1u, 64u, 256u, 256u, 512u, bad_stem2);
+        const size_t s3 = q4_ocr_dsp_scratch_bytes(UINT32_MAX, 64u, 0xFFFFFFFCu, UINT32_MAX, UINT32_MAX, NULL);
+        q4_ocr_dsp_io_layout_t lay;
+        const bool l1 = q4_ocr_dsp_plan_io_layout(1u, 64u, 256u, 256u, 512u, 100u, bad_stem, &lay);
+        const bool l2 = q4_ocr_dsp_plan_io_layout(UINT32_MAX, 64u, 0xFFFFFFFCu, 256u, 512u, UINT32_MAX, NULL, &lay);
+        CHECK(s1 == 0u && s2 == 0u && s3 == 0u && !l1 && !l2,
+              "#368[4] q4_ocr_dsp_{scratch_bytes,plan_io_layout} fail closed on arithmetic overflow");
+    }
+
+    /* 4m-6. #368 #5 PDF/VLOCR HTML tag delimiters, JSON trailing-garbage number & corrupt JPEG AC */
+    {
+        char *plain1 = NULL, *plain2 = NULL, *plain3 = NULL, *plain4 = NULL;
+        const int p1 = q4_vlocr_parse_table_to_text("Read <this> line", &plain1);
+        const int p2 = q4_vlocr_parse_table_to_text("Use <true> and <tree> with <table_name> here", &plain2);
+        const int p3 = q4_vlocr_parse_table_to_text(
+            "<table><tr><th>Name</th><td>Ali</td></tr><tr><td>Age</td><td>30<br/>yrs</td></tr></table>", &plain3);
+        const int p4 = q4_vlocr_parse_table_to_text(
+            "<table><tr><td>Keep </this> and </true> and <break> ok</td></tr></table>", &plain4);
+        CHECK(p1 == Q4_OCR_OK && plain1 && strcmp(plain1, "Read <this> line") == 0 &&
+              p2 == Q4_OCR_OK && plain2 && strcmp(plain2, "Use <true> and <tree> with <table_name> here") == 0 &&
+              p3 == Q4_OCR_OK && plain3 && strcmp(plain3, "Name\tAli\nAge\t30 yrs") == 0 &&
+              p4 == Q4_OCR_OK && plain4 && strcmp(plain4, "Keep  and  and  ok") == 0,
+              "#368[5] HTML table tag parser requires tag delimiter (<this>/<true>/<table_name> keep spaces)");
+        free(plain1); free(plain2); free(plain3); free(plain4);
+
+        q4_vlocr_doc_t doc;
+        const int g1 = q4_vlocr_parse_grounded_output("Read <this> line", 800u, 600u, &doc);
+        const bool g1_ok = (g1 == Q4_OCR_OK && doc.n_blocks == 1u &&
+                            doc.blocks[0].type == Q4_VLOCR_BLK_TEXT &&
+                            doc.blocks[0].plain_text != NULL &&
+                            strcmp(doc.blocks[0].plain_text, "Read <this> line") == 0);
+        q4_vlocr_doc_free(&doc);
+
+        /* Trailing-garbage JSON number "1.2.3" must NOT parse as valid JSON bbox */
+        const char *bad_json_bbox = "[{\"type\":\"text\",\"bbox\":[1.2.3,10,200,50],\"text\":\"bad\"}]";
+        const int g2 = q4_vlocr_parse_grounded_output(bad_json_bbox, 1000u, 1000u, &doc);
+        const bool g2_ok = (g2 == Q4_OCR_OK &&
+                            !(doc.n_blocks == 1u && fabsf(doc.blocks[0].bbox_norm[0] - 1.2f) < 0.05f &&
+                              doc.blocks[0].plain_text && strcmp(doc.blocks[0].plain_text, "bad") == 0));
+        q4_vlocr_doc_free(&doc);
+        CHECK(g1_ok && g2_ok,
+              "#368[5] grounded parser keeps <this> as BLK_TEXT & rejects malformed '1.2.3' JSON bbox");
+
+        /* Corrupt JPEG AC:
+         * Case A: DC=0 (bit '0') + 4x ZRL 0xF0 ('10' x4 => k=1+64=65 > 64) -> Q4_OCR_ERR_FORMAT
+         *   bits: 0 10 10 10 10 0000000 -> 01010101 00000000 = 0x55, 0x00
+         * Case B: DC=0 ('0') + 3x ZRL ('10'x3 => k=49) + 0xF1 ('110' => k=49+15=64 >= 64) -> Q4_OCR_ERR_FORMAT
+         *   bits: 0 10 10 10 110 000000 -> 01010101 10000000 = 0x55, 0x80 */
+        uint8_t jpg_buf[256];
+        const uint8_t ecs_zrl_ovf[2] = { 0x55u, 0x00u };
+        const uint8_t ecs_run_ovf[2] = { 0x55u, 0x80u };
+        const uint8_t ecs_valid[1]   = { 0x00u }; /* DC=0 ('0'), AC=EOB ('0') -> valid 8x8 block */
+        uint8_t *jrgba = NULL;
+        uint32_t jw = 0u, jh = 0u;
+        size_t jl_ok  = e6_build_corrupt_ac_jpeg(jpg_buf, sizeof(jpg_buf), ecs_valid, sizeof(ecs_valid));
+        int jrc_ok    = q4_ocr_decode_jpeg_mem(jpg_buf, jl_ok, &jrgba, &jw, &jh);
+        free(jrgba); jrgba = NULL;
+        size_t jl_zrl = e6_build_corrupt_ac_jpeg(jpg_buf, sizeof(jpg_buf), ecs_zrl_ovf, sizeof(ecs_zrl_ovf));
+        int jrc_zrl   = q4_ocr_decode_jpeg_mem(jpg_buf, jl_zrl, &jrgba, &jw, &jh);
+        free(jrgba); jrgba = NULL;
+        size_t jl_run = e6_build_corrupt_ac_jpeg(jpg_buf, sizeof(jpg_buf), ecs_run_ovf, sizeof(ecs_run_ovf));
+        int jrc_run   = q4_ocr_decode_jpeg_mem(jpg_buf, jl_run, &jrgba, &jw, &jh);
+        free(jrgba); jrgba = NULL;
+        CHECK(jrc_ok == Q4_OCR_OK && jrc_zrl == Q4_OCR_ERR_FORMAT && jrc_run == Q4_OCR_ERR_FORMAT,
+              "#368[5] q4_ocr_decode_jpeg_mem accepts valid AC & rejects ZRL k>64 / run k>=64 with ERR_FORMAT");
+    }
+
+    /* 4m-7. #368 #7 math packed_bytes / GEMM wrap & resize_nearest_2x_nchw zero-dim/64-bit guards */
+    {
+        const size_t pb0 = q4_ocr_q8_packed_bytes(Q4_OCR_BACKEND_ARM64_I8MM, 0u, 32u);
+        const size_t pb1 = q4_ocr_q8_packed_bytes(Q4_OCR_BACKEND_ARM64_I8MM, UINT32_MAX, 32u);
+        const size_t pb2 = q4_ocr_q8_packed_bytes(Q4_OCR_BACKEND_ARM64_SDOT, 32u, UINT32_MAX);
+        float a1 = 1.0f, bsc1 = 1.0f, c1 = 0.0f;
+        int8_t b1 = 1;
+        const int gr = q4_ocr_gemm_i8_f32_ex(NULL, Q4_OCR_BACKEND_SCALAR, &a1, &b1, NULL, &bsc1, NULL, NULL,
+                                             &c1, UINT32_MAX, 1u, 1u, 1u, Q4_OCR_ACT_NONE, false, NULL, 0u, NULL, 0u);
+        float r_in[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        float r_out[16];
+        memset(r_out, 0, sizeof(r_out));
+        /* Zero-dim and NULL calls must not divide by zero or crash */
+        q4_ocr_resize_nearest_2x_nchw(r_in, r_out, 1u, 2u, 2u, 0u, 4u);
+        q4_ocr_resize_nearest_2x_nchw(r_in, r_out, 1u, 2u, 2u, 4u, 0u);
+        q4_ocr_resize_nearest_2x_nchw(r_in, r_out, 1u, 0u, 2u, 4u, 4u);
+        q4_ocr_resize_nearest_2x_nchw(NULL, r_out, 1u, 2u, 2u, 4u, 4u);
+        /* Valid 2x and non-2x resize parity */
+        q4_ocr_resize_nearest_2x_nchw(r_in, r_out, 1u, 2u, 2u, 4u, 4u);
+        float r_out3[9];
+        q4_ocr_resize_nearest_2x_nchw(r_in, r_out3, 1u, 2u, 2u, 3u, 3u);
+        CHECK(pb0 == 0u && pb1 == 0u && pb2 == 0u && gr == Q4_OCR_ERR_OOM &&
+              r_out[0] == 1.0f && r_out[1] == 1.0f && r_out[2] == 2.0f && r_out[15] == 4.0f &&
+              r_out3[0] == 1.0f && r_out3[8] == 4.0f,
+              "#368[7] math overflow guards & resize_nearest_2x_nchw zero-dim/exact output verified");
+    }
+
+    /* 4m-8. #368 #8 order split_spread NaN / negative / Inf / huge dims & box coords */
+    {
+        q4_ocr_box_t bxs[8] = {
+            { 10.0f, 10.0f, 90.0f, 30.0f },  { 200.0f, 10.0f, 290.0f, 30.0f },
+            { 10.0f, 50.0f, 90.0f, 70.0f },  { 200.0f, 50.0f, 290.0f, 70.0f },
+            { 10.0f, 90.0f, 90.0f, 110.0f }, { 200.0f, 90.0f, 290.0f, 110.0f },
+            { -1e20f, 130.0f, 1e20f, 150.0f }, { NAN, INFINITY, 100.0f, 180.0f }
+        };
+        const float test_w[5] = { NAN, -500.0f, INFINITY, 1e20f, 400.0f };
+        const float test_h[5] = { 100.0f, 100.0f, 100.0f, 100.0f, 200.0f };
+        bool ord_ok = true;
+        for (int ti = 0; ti < 5; ti++) {
+            uint32_t ord[8];
+            memset(ord, 0xFF, sizeof(ord));
+            if (q4_ocr_order_lines(bxs, 8u, test_w[ti], test_h[ti], ord) != Q4_OCR_OK) {
+                ord_ok = false;
+                break;
+            }
+            uint8_t seen[8] = { 0 };
+            for (int k = 0; k < 8; k++) {
+                if (ord[k] >= 8u || seen[ord[k]]) { ord_ok = false; break; }
+                seen[ord[k]] = 1u;
+            }
+        }
+        CHECK(ord_ok, "#368[8] q4_ocr_order_lines handles NaN/-500/Inf/1e20 width & bad box coords safely");
+    }
+
+    /* 4m-9. #368 #9 concurrent ocr_slot_destroy / ocr_slots_destroy_all waits for teardown completion */
+    {
+        char p_jni[256];
+        snprintf(p_jni, sizeof(p_jni), "/tmp/q4ocr_e6_jni_%ld.q4ocr", (long)getpid());
+        synth_q4ocr_cfg_t cfg = { false, 4u, 1u, 1.0f, false, 0 };
+        q4_ocr_engine_t *eng = NULL;
+        bool ok_setup = write_synth_q4ocr(p_jni, &cfg) && (q4_ocr_init(p_jni, 1, &eng) == Q4_OCR_OK) && eng;
+        if (ok_setup) {
+            const jlong h = ocr_slot_register(Q4_VLOCR_CONTAINER_WARAQA, eng, NULL);
+            ocr_jni_slot_t *slot = ocr_slot_acquire(h);
+            CHECK(h > 0 && slot != NULL, "#368[9] register & acquire OCR JNI slot");
+            if (slot) {
+                e6_jni_destroy_arg_t arg_a = { h, false, 0 };
+                e6_jni_destroy_arg_t arg_b = { h, false, 0 };
+                e6_jni_destroy_arg_t arg_c = { 0, true,  0 };
+                pthread_t ta, tb, tc;
+                pthread_create(&ta, NULL, e6_jni_destroy_thread, &arg_a);
+                /* Wait until Thread A enters closing=true */
+                for (int spin = 0; spin < 200; spin++) {
+                    pthread_mutex_lock(&g_ocr_jni_mu);
+                    const bool is_closing = slot->closing;
+                    pthread_mutex_unlock(&g_ocr_jni_mu);
+                    if (is_closing) break;
+                    struct timespec ts = { 0, 1000000L };
+                    nanosleep(&ts, NULL);
+                }
+                pthread_create(&tb, NULL, e6_jni_destroy_thread, &arg_b);
+                pthread_create(&tc, NULL, e6_jni_destroy_thread, &arg_c);
+                struct timespec wait_ts = { 0, 15000000L };
+                nanosleep(&wait_ts, NULL);
+                /* Neither concurrent close nor destroy_all may return while active_calls > 0! */
+                const bool blocked_while_active =
+                    (atomic_load_explicit(&arg_a.done, memory_order_acquire) == 0 &&
+                     atomic_load_explicit(&arg_b.done, memory_order_acquire) == 0 &&
+                     atomic_load_explicit(&arg_c.done, memory_order_acquire) == 0);
+                ocr_slot_release(slot);
+                pthread_join(ta, NULL);
+                pthread_join(tb, NULL);
+                pthread_join(tc, NULL);
+                pthread_mutex_lock(&g_ocr_jni_mu);
+                const bool clean_after = (g_ocr_destroying_cnt == 0u && ocr_slot_find_locked(h) == NULL);
+                pthread_mutex_unlock(&g_ocr_jni_mu);
+                CHECK(blocked_while_active && clean_after &&
+                      atomic_load(&arg_a.done) == 1 && atomic_load(&arg_b.done) == 1 && atomic_load(&arg_c.done) == 1,
+                      "#368[9] concurrent ocr_slot_destroy & ocr_slots_destroy_all block until teardown finishes");
+            } else {
+                q4_ocr_destroy(eng);
+            }
+        }
+        (void)remove(p_jni);
+    }
+
+    /* 4m-10. #368 #10 charlm6_load_file rejects symlinks (O_NOFOLLOW) and directories (!S_ISREG) */
+    {
+        char p_tgt[256], p_lnk[256];
+        snprintf(p_tgt, sizeof(p_tgt), "/tmp/q4ocr_e6_clm_tgt_%ld.bin", (long)getpid());
+        snprintf(p_lnk, sizeof(p_lnk), "/tmp/q4ocr_e6_clm_lnk_%ld.bin", (long)getpid());
+        FILE *fp = fopen(p_tgt, "wb");
+        if (fp) {
+            uint8_t zeros[256];
+            memset(zeros, 0, sizeof(zeros));
+            (void)fwrite(zeros, 1u, sizeof(zeros), fp);
+            fclose(fp);
+        }
+        (void)unlink(p_lnk);
+        const bool made_link = (symlink(p_tgt, p_lnk) == 0);
+        q4_ocr_charlm6_t *lm = NULL;
+        const int r_dir = q4_ocr_charlm6_load_file("/tmp", 0u, &lm);
+        const int r_lnk = made_link ? q4_ocr_charlm6_load_file(p_lnk, 0u, &lm) : Q4_OCR_ERR_IO;
+        (void)unlink(p_lnk);
+        (void)unlink(p_tgt);
+        CHECK(r_dir == Q4_OCR_ERR_FORMAT && r_lnk == Q4_OCR_ERR_IO && lm == NULL,
+              "#368[10] q4_ocr_charlm6_load_file rejects directories (!S_ISREG) & symlinks (O_NOFOLLOW)");
+    }
+}
+
 int main(void) {
     printf("=== q4-ocr bare-metal Waraqa v1 Arabic OCR unit tests ===\n");
     test_gemm_and_ops();
@@ -5252,6 +5686,7 @@ int main(void) {
     test_v41_waraqa_stem_regression_and_parity();
     test_v42_issue_301_ocr_regressions();
     test_v421_oryon_hilbert_and_smmla_8x12();
+    test_v422_e6_ocr_hardening();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
