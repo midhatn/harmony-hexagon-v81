@@ -2451,6 +2451,12 @@ static mokv_posting_bucket_t *mokv_ht_find(const q4_mokv_router_t *r, int32_t to
     }
 }
 
+static inline bool mokv_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    if (out) *out = a * b;
+    return true;
+}
+
 static int mokv_ht_insert_slot(q4_mokv_router_t *r, int32_t tok_id, uint32_t slot_id) {
     if (!r->ht || (r->ht_used + 1u) * 10u >= r->ht_cap * 6u) {
         uint32_t ncap = (r->ht_cap == 0u) ? 256u : (r->ht_cap * 2u);
@@ -2463,16 +2469,22 @@ static int mokv_ht_insert_slot(q4_mokv_router_t *r, int32_t tok_id, uint32_t slo
     }
     mokv_posting_bucket_t *b = &r->ht[idx];
     if (!b->used) {
+        uint32_t *ns = (uint32_t *)malloc(4u * sizeof(uint32_t));
+        if (!ns) return -1;
         b->used      = 1u;
         b->token_id  = tok_id;
         b->df        = 0u;
-        b->slots     = NULL;
-        b->slots_cap = 0u;
+        b->slots     = ns;
+        b->slots_cap = 4u;
         r->ht_used++;
-    }
-    if (b->df == b->slots_cap) {
-        uint32_t ncap = (b->slots_cap == 0u) ? 4u : (b->slots_cap * 2u);
-        uint32_t *ns = (uint32_t *)realloc(b->slots, (size_t)ncap * sizeof(uint32_t));
+    } else if (b->df == b->slots_cap) {
+        size_t alloc_b = 0u;
+        if (b->slots_cap > UINT32_MAX / 2u ||
+            !mokv_mul_size_ok((size_t)(b->slots_cap * 2u), sizeof(uint32_t), &alloc_b)) {
+            return -1;
+        }
+        uint32_t ncap = b->slots_cap * 2u;
+        uint32_t *ns = (uint32_t *)realloc(b->slots, alloc_b);
         if (!ns) return -1;
         b->slots     = ns;
         b->slots_cap = ncap;
@@ -2604,15 +2616,22 @@ static int mokv_router_filter_tokens(const q4_mokv_router_t *r,
     if (n_in == 0u) return 0;
 
     if (!r->cfg.content_token_filter || !r->tok_decoder) {
-        int32_t *cp = (int32_t *)malloc((size_t)n_in * sizeof(int32_t));
+        size_t alloc_b = 0u;
+        if (!mokv_mul_size_ok((size_t)n_in, sizeof(int32_t), &alloc_b)) return -1;
+        int32_t *cp = (int32_t *)malloc(alloc_b);
         if (!cp) return -1;
-        memcpy(cp, in_toks, (size_t)n_in * sizeof(int32_t));
+        memcpy(cp, in_toks, alloc_b);
         *out_toks = cp;
         *out_n    = n_in;
         return 0;
     }
 
-    int32_t *buf = (int32_t *)malloc((size_t)(n_in + 1u) * sizeof(int32_t));
+    size_t buf_b = 0u;
+    if (n_in == UINT32_MAX ||
+        !mokv_mul_size_ok((size_t)n_in + 1u, sizeof(int32_t), &buf_b)) {
+        return -1;
+    }
+    int32_t *buf = (int32_t *)malloc(buf_b);
     if (!buf) return -1;
     uint32_t w = 0u;
 
@@ -3695,11 +3714,12 @@ static int mokv_serialize_meta(const q4_mokv_meta_t *m, uint8_t **out_buf, size_
     const size_t ns_len  = strlen(ns_str);
     const size_t src_len = strlen(m->source);
     const size_t txt_len = (m->text && m->text_len > 0u) ? m->text_len : 0u;
-    const size_t tok_b   = (size_t)m->n_tokens * 4u;
     if (m->n_tokens > 0u && !m->token_ids) return -1;
 
+    uint64_t tok_b = 0ULL;
     uint64_t tot = MOKV_META_HDR_B;
-    if (!mokv_add_u64(tot, ns_len, &tot) ||
+    if (!mokv_mul_u64((uint64_t)m->n_tokens, 4ULL, &tok_b) ||
+        !mokv_add_u64(tot, ns_len, &tot) ||
         !mokv_add_u64(tot, src_len, &tot) ||
         !mokv_add_u64(tot, txt_len, &tot) ||
         !mokv_add_u64(tot, tok_b, &tot) ||
@@ -3858,6 +3878,18 @@ static int mokv_cmp_id_str(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
 }
 
+static bool mokv_is_valid_shard_char(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F') || c == '_' || c == '-';
+}
+
+static bool mokv_is_valid_shard_dir(const char *name) {
+    if (!name) return false;
+    return name[0] != '\0' && name[1] != '\0' && name[2] == '\0' &&
+           mokv_is_valid_shard_char((unsigned char)name[0]) &&
+           mokv_is_valid_shard_char((unsigned char)name[1]);
+}
+
 int q4_mokv_store_list_ids(q4_mokv_store_t *store,
                            const char *namespace_filter,
                            char (**out_ids)[Q4_MOKV_MEM_ID_MAX_LEN + 1u],
@@ -3878,7 +3910,7 @@ int q4_mokv_store_list_ids(q4_mokv_store_t *store,
 
     struct dirent *e0 = NULL;
     while ((e0 = readdir(d0)) != NULL) {
-        if (strlen(e0->d_name) != 2u) continue;
+        if (!mokv_is_valid_shard_dir(e0->d_name)) continue;
         char p1[896];
         int n1 = snprintf(p1, sizeof(p1), "%s/%s", ns_root, e0->d_name);
         if (n1 <= 0 || (size_t)n1 >= sizeof(p1)) continue;
@@ -3886,7 +3918,7 @@ int q4_mokv_store_list_ids(q4_mokv_store_t *store,
         if (!d1) continue;
         struct dirent *e1 = NULL;
         while ((e1 = readdir(d1)) != NULL) {
-            if (strlen(e1->d_name) != 2u) continue;
+            if (!mokv_is_valid_shard_dir(e1->d_name)) continue;
             char p2[960];
             int n2 = snprintf(p2, sizeof(p2), "%s/%s", p1, e1->d_name);
             if (n2 <= 0 || (size_t)n2 >= sizeof(p2)) continue;
@@ -3902,6 +3934,10 @@ int q4_mokv_store_list_ids(q4_mokv_store_t *store,
                 memcpy(id, e2->d_name, idl);
                 id[idl] = '\0';
                 if (!q4_mokv_validate_mem_id(id)) continue;
+                if (id[0] != e0->d_name[0] || id[1] != e0->d_name[1] ||
+                    id[2] != e1->d_name[0] || id[3] != e1->d_name[1]) {
+                    continue;
+                }
                 if (namespace_filter) {
                     q4_mokv_meta_t m;
                     memset(&m, 0, sizeof(m));
@@ -3983,19 +4019,30 @@ int q4_mokv_store_upsert(q4_mokv_store_t *store,
     }
     if (meta) {
         if (mokv_serialize_meta(meta, &mbuf, &mlen) != 0 ||
-            mokv_store_build_path(store, resolved_id, ".meta", mp, sizeof(mp)) != 0 ||
-            mokv_atomic_write_file(store, mp, mbuf, mlen) != 0) {
+            mokv_store_build_path(store, resolved_id, ".meta", mp, sizeof(mp)) != 0) {
+            free(mbuf);
+            free(raw);
+            return -1;
+        }
+    }
+
+    struct stat prev_mokv_st;
+    const bool existed_mokv = (stat(kp, &prev_mokv_st) == 0);
+
+    if (mokv_atomic_write_file(store, kp, raw, raw_len) != 0) {
+        free(mbuf);
+        free(raw);
+        return -1;
+    }
+
+    if (meta) {
+        if (mokv_atomic_write_file(store, mp, mbuf, mlen) != 0) {
+            if (!existed_mokv) (void)unlink(kp);
             free(mbuf);
             free(raw);
             return -1;
         }
         free(mbuf);
-    }
-
-    if (mokv_atomic_write_file(store, kp, raw, raw_len) != 0) {
-        if (meta) (void)unlink(mp);
-        free(raw);
-        return -1;
     }
 
     mokv_lru_put(store, resolved_id, raw, raw_len);

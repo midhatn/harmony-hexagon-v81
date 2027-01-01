@@ -101,8 +101,8 @@ typedef struct q4_reflex_sample_cfg {
     /* Extra stop tokens & repetition / loop guards (zero-initialized = safe defaults) */
     int32_t  stop_token_ids[Q4_RF_MAX_STOP_TOKENS];
     uint32_t n_stop_tokens;        /* 0 => default (hdr.eos_token_id + header/fallback <|im_end|>) */
-    float    repeat_penalty;       /* <= 1.0f (incl. 0.0f) => disabled; > 1.0f penalizes recent tokens */
-    uint32_t repeat_last_n;        /* 0 => default 64 when repeat_penalty > 1.0f */
+    float    repeat_penalty;       /* <= 1.0f (incl. 0.0f) => disabled; > 1.0f penalizes recent prompt + generated tokens in both step() and generate() */
+    uint32_t repeat_last_n;        /* 0 => default 64 (capped at 256) when repeat_penalty > 1.0f */
     bool     ignore_eos;           /* true => ignore EOS, <|im_end|>, and stop_token_ids */
     bool     disable_loop_guard;   /* true => disable degenerate n-gram repetition loop stop */
 } q4_reflex_sample_cfg_t;
@@ -214,8 +214,11 @@ int  q4_reflex_prefill(q4_reflex_engine_t *eng,
                        uint32_t logits_cap);
 
 /* Single-token decode step (STRICTLY ZERO MALLOC):
- * Processes canonical token_id, applies bus pacer if enabled, computes logits,
- * and returns next sampled canonical token ID in *out_next_token (if non-NULL). */
+ * Processes canonical token_id, applies bus pacer if enabled, computes logits
+ * (applying sample_opt->repeat_penalty over the active slot's recent prompt+step token ring
+ * when > 1.0f), and returns next sampled canonical token ID in *out_next_token (if non-NULL).
+ * A non-zero sample_opt->seed initializes the active slot's SplitMix64 stream once per slot
+ * lifecycle (reset via q4_reflex_reset / q4_reflex_slot_reset) and advances per token. */
 int  q4_reflex_step(q4_reflex_engine_t *eng,
                     int32_t token_id,
                     const q4_reflex_sample_cfg_t *sample_opt,
