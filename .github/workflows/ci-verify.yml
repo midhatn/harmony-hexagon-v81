@@ -23,7 +23,7 @@ env:
 jobs:
   changes:
     name: Classify Changed Paths (Fail-Open)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -80,7 +80,7 @@ jobs:
 
   hygiene-and-static:
     name: Hygiene, Ledger, Static Auditors & Vulkan SPIR-V Guardrails
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -91,6 +91,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python 3.12
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -194,7 +195,7 @@ jobs:
     name: DSP Golden Shard (${{ matrix.shard }}/4)
     needs: [changes]
     if: needs.changes.outputs.run_dsp == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -216,6 +217,7 @@ jobs:
           persist-credentials: false
 
       - name: Restore ccache (DSP golden)
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/ccache
@@ -225,6 +227,12 @@ jobs:
 
       - name: Enable ccache
         run: |
+          if [[ -d /cache/ccache ]]; then
+            echo "CCACHE_DIR=/cache/ccache" >> "${GITHUB_ENV}"
+            echo "CCACHE_MAXSIZE=2G" >> "${GITHUB_ENV}"
+            export CCACHE_DIR=/cache/ccache
+            export CCACHE_MAXSIZE=2G
+          fi
           if ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends ccache
@@ -281,7 +289,7 @@ jobs:
     name: DSP Golden Reference Unit Suite (test_golden_host)
     needs: [changes, dsp-golden-shard]
     if: always() && !cancelled()
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -321,7 +329,7 @@ jobs:
     name: Host C11 LLM Units + q4_recv ASan
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -339,6 +347,7 @@ jobs:
           persist-credentials: false
 
       - name: Restore ccache (C11 LLM)
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/ccache
@@ -348,6 +357,12 @@ jobs:
 
       - name: Enable ccache & verify host toolchains
         run: |
+          if [[ -d /cache/ccache ]]; then
+            echo "CCACHE_DIR=/cache/ccache" >> "${GITHUB_ENV}"
+            echo "CCACHE_MAXSIZE=2G" >> "${GITHUB_ENV}"
+            export CCACHE_DIR=/cache/ccache
+            export CCACHE_MAXSIZE=2G
+          fi
           if ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends ccache
@@ -407,7 +422,7 @@ jobs:
     name: Host C11 Multimodal Units (Image, OCR, Audio, Reflex)
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -425,6 +440,7 @@ jobs:
           persist-credentials: false
 
       - name: Restore ccache (C11 Multimodal)
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/ccache
@@ -434,6 +450,12 @@ jobs:
 
       - name: Enable ccache
         run: |
+          if [[ -d /cache/ccache ]]; then
+            echo "CCACHE_DIR=/cache/ccache" >> "${GITHUB_ENV}"
+            echo "CCACHE_MAXSIZE=2G" >> "${GITHUB_ENV}"
+            export CCACHE_DIR=/cache/ccache
+            export CCACHE_MAXSIZE=2G
+          fi
           if ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends ccache
@@ -501,7 +523,7 @@ jobs:
     name: EG-B12 Stage 1 Formal Contracts (ASan + UBSan + Bounds + Overflow)
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -519,6 +541,7 @@ jobs:
           persist-credentials: false
 
       - name: Restore ccache (EG-B12 Stage 1)
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/ccache
@@ -528,6 +551,12 @@ jobs:
 
       - name: Enable ccache
         run: |
+          if [[ -d /cache/ccache ]]; then
+            echo "CCACHE_DIR=/cache/ccache" >> "${GITHUB_ENV}"
+            echo "CCACHE_MAXSIZE=2G" >> "${GITHUB_ENV}"
+            export CCACHE_DIR=/cache/ccache
+            export CCACHE_MAXSIZE=2G
+          fi
           if ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends ccache
@@ -544,7 +573,7 @@ jobs:
     name: EG-B12 Stage 3 Clang Static Analyzer (${{ matrix.shard }}/4)
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -575,7 +604,7 @@ jobs:
       - eg-b12-formal-contracts
       - clang-static-analyzer
     if: always() && !cancelled()
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -626,7 +655,7 @@ jobs:
     name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
     needs: [changes]
     if: always() && !cancelled()
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -656,14 +685,31 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Activate pre-baked Python CI venv (self-hosted)
+        id: prebaked_py
+        if: needs.changes.outputs.run_hw_quant == 'true' && startsWith(runner.name, 'harmony-')
+        run: |
+          set -euo pipefail
+          if [[ -x /opt/ci-venv/bin/python3 && -f /opt/ci-venv/requirements-ci.sha256 ]]; then
+            REQ_SHA="$(sha256sum .github/requirements-ci.txt | awk '{print $1}')"
+            PRE_SHA="$(cat /opt/ci-venv/requirements-ci.sha256)"
+            if [[ "${REQ_SHA}" == "${PRE_SHA}" ]]; then
+              echo "/opt/ci-venv/bin" >> "${GITHUB_PATH}"
+              echo "use_prebaked=true" >> "${GITHUB_OUTPUT}"
+              echo "Using pre-baked /opt/ci-venv (requirements SHA-256 ${REQ_SHA})"
+              exit 0
+            fi
+          fi
+          echo "use_prebaked=false" >> "${GITHUB_OUTPUT}"
+
       - name: Set up Python 3.12
-        if: needs.changes.outputs.run_hw_quant == 'true'
+        if: needs.changes.outputs.run_hw_quant == 'true' && steps.prebaked_py.outputs.use_prebaked != 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Restore pip wheel cache (requirements-ci + torch==2.6.0 CPU)
-        if: needs.changes.outputs.run_hw_quant == 'true'
+        if: needs.changes.outputs.run_hw_quant == 'true' && steps.prebaked_py.outputs.use_prebaked != 'true' && !startsWith(runner.name, 'harmony-')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/pip
@@ -672,7 +718,7 @@ jobs:
             pip-v1-${{ runner.os }}-py312-
 
       - name: Install pinned CPU-only Python test dependencies
-        if: needs.changes.outputs.run_hw_quant == 'true'
+        if: needs.changes.outputs.run_hw_quant == 'true' && steps.prebaked_py.outputs.use_prebaked != 'true'
         run: |
           python3 -m pip install -r .github/requirements-ci.txt
           python3 -m pip install \
@@ -762,7 +808,7 @@ jobs:
     name: ASan + LSan + UBSan Adversarial Fuzz Suite (10 Targets)
     needs: [changes]
     if: needs.changes.outputs.run_fuzz == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -781,6 +827,7 @@ jobs:
           persist-credentials: false
 
       - name: Restore ccache (ASan+UBSan Fuzz)
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/ccache
@@ -790,6 +837,12 @@ jobs:
 
       - name: Enable ccache
         run: |
+          if [[ -d /cache/ccache ]]; then
+            echo "CCACHE_DIR=/cache/ccache" >> "${GITHUB_ENV}"
+            echo "CCACHE_MAXSIZE=2G" >> "${GITHUB_ENV}"
+            export CCACHE_DIR=/cache/ccache
+            export CCACHE_MAXSIZE=2G
+          fi
           if ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends ccache
