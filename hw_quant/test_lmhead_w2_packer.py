@@ -37,13 +37,13 @@ import torch
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR.parent
-V4_DIR = THIS_DIR / "v4"
-for _p in (str(THIS_DIR), str(V4_DIR)):
+COMPAT_DIR = THIS_DIR / "v7" / "_compat"
+for _p in (str(THIS_DIR), str(COMPAT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import pack_lmhead_w2_fwht128_sidecar as w2p  # noqa: E402
-import test_lm_head_w1_ceiling as lm_v4  # noqa: E402
+import lm_head_w1_helpers as lm_v4  # noqa: E402
 
 
 def _c_ref_128b_interleaved_tile128_k1(
