@@ -160,7 +160,12 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
             free(mtp_arena);
             return Q4_ERR_INTERNAL;
         }
-        q4_tensor_load_f32(w_enorm, enw_tmp, 2048u);
+        int lrc = q4_tensor_load_f32(w_enorm, enw_tmp, 2048u);
+        if (lrc != Q4_OK) {
+            free(enw_tmp);
+            free(mtp_arena);
+            return lrc;
+        }
         enw = enw_tmp;
     }
     if (!hnw) {
@@ -170,7 +175,13 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
             free(mtp_arena);
             return Q4_ERR_INTERNAL;
         }
-        q4_tensor_load_f32(w_hnorm, hnw_tmp, 8192u);
+        int lrc = q4_tensor_load_f32(w_hnorm, hnw_tmp, 8192u);
+        if (lrc != Q4_OK) {
+            free(hnw_tmp);
+            free(enw_tmp);
+            free(mtp_arena);
+            return lrc;
+        }
         hnw = hnw_tmp;
     }
 
@@ -318,13 +329,15 @@ static int sp_mtp_catchup_batch(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd,
     if (!enw) {
         enw_tmp = (float *)malloc(2048u * sizeof(float));
         if (!enw_tmp) { free(arena); return Q4_ERR_INTERNAL; }
-        q4_tensor_load_f32(w_enorm, enw_tmp, 2048u);
+        int lrc = q4_tensor_load_f32(w_enorm, enw_tmp, 2048u);
+        if (lrc != Q4_OK) { free(enw_tmp); free(arena); return lrc; }
         enw = enw_tmp;
     }
     if (!hnw) {
         hnw_tmp = (float *)malloc(8192u * sizeof(float));
         if (!hnw_tmp) { free(enw_tmp); free(arena); return Q4_ERR_INTERNAL; }
-        q4_tensor_load_f32(w_hnorm, hnw_tmp, 8192u);
+        int lrc = q4_tensor_load_f32(w_hnorm, hnw_tmp, 8192u);
+        if (lrc != Q4_OK) { free(hnw_tmp); free(enw_tmp); free(arena); return lrc; }
         hnw = hnw_tmp;
     }
 

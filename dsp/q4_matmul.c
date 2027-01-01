@@ -3131,14 +3131,17 @@ typedef struct {
 } q4_vtcm_span_t;
 
 static int q4_vtcm_span_alloc(q4_vtcm_span_t *sp, uint32_t *n_sp,
-                              uintptr_t base_va, size_t size,
-                              size_t align, size_t guard, int is_hmx,
-                              size_t *out_off) {
+                              uintptr_t base_va, size_t budget_bytes,
+                              size_t size, size_t align, size_t guard,
+                              int is_hmx, size_t *out_off) {
+    const size_t tail_guard = is_hmx ? guard : 0u;
     for (uint32_t i = 0u; i < *n_sp; ++i) {
         const size_t cand = is_hmx
             ? q4_hmx_vtcm_sec_off_ex(sp[i].lo, size, align, guard, base_va)
             : q4_hmx_vtcm_align_va(sp[i].lo, align, base_va);
-        if (cand + size <= sp[i].hi) {
+        if (cand >= sp[i].lo && cand <= sp[i].hi && size <= sp[i].hi - cand &&
+            cand <= budget_bytes && size <= budget_bytes - cand &&
+            tail_guard <= budget_bytes - cand - size) {
             *out_off = cand;
             const size_t old_lo = sp[i].lo;
             const size_t old_hi = sp[i].hi;
@@ -3199,7 +3202,7 @@ int q4_fitq_hmx_plan_vtcm_ex(q4_fitq_hmx_vtcm_layout_t *L,
     sp_pin[0].hi = budget_bytes;
     if (pin_act) {
         for (uint32_t i = 0u; i < n_act_slots; ++i) {
-            if (!q4_vtcm_span_alloc(sp_pin, &n_sp_pin, base_va, act_slot_bytes,
+            if (!q4_vtcm_span_alloc(sp_pin, &n_sp_pin, base_va, budget_bytes, act_slot_bytes,
                                     4096u, guard_8k, 1, &pin_acts[i])) {
                 memset(L, 0, sizeof(*L));
                 return 0;
@@ -3228,101 +3231,108 @@ int q4_fitq_hmx_plan_vtcm_ex(q4_fitq_hmx_vtcm_layout_t *L,
                 if (mode == 0) {
                     if (!pin_act) {
                         for (uint32_t i = 0u; i < n_act_slots && ok; ++i)
-                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
+                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                 } else if (mode == 1) {
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (!pin_act) {
                         for (uint32_t i = 0u; i < n_act_slots && ok; ++i)
-                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
+                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                 } else if (mode == 2) {
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                     if (!pin_act) {
                         for (uint32_t i = 0u; i < n_act_slots && ok; ++i)
-                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
+                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
                 } else if (mode == 3) {
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
                     if (!pin_act) {
                         for (uint32_t i = 0u; i < n_act_slots && ok; ++i)
-                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
+                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                 } else {
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                     if (!pin_act) {
                         for (uint32_t i = 0u; i < n_act_slots && ok; ++i)
-                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
+                            ok = q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[i]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
                 }
 
                 if (ok) {
                     size_t he = 0u;
                     for (uint32_t i = 0u; i < n_act_slots; ++i) {
-                        if (t.off_act[i] + act_slot_bytes > he) he = t.off_act[i] + act_slot_bytes;
+                        const size_t e_act = t.off_act[i] + act_slot_bytes + guard_8k;
+                        if (e_act > he) he = e_act;
                     }
                     for (uint32_t i = 0u; i < 2u; ++i) {
-                        if (t.off_out[i]  + out_slot_bytes  > he) he = t.off_out[i]  + out_slot_bytes;
-                        if (t.off_bias[i] + bias_band_bytes > he) he = t.off_bias[i] + bias_band_bytes;
-                        if (t.off_wgt[i]  + wgt_band_bytes  > he) he = t.off_wgt[i]  + wgt_band_bytes;
+                        const size_t e_out  = t.off_out[i]  + out_slot_bytes  + guard_8k;
+                        const size_t e_bias = t.off_bias[i] + bias_band_bytes + guard_8k;
+                        const size_t e_wgt  = t.off_wgt[i]  + wgt_band_bytes  + wgt_guard;
+                        if (e_out  > he) he = e_out;
+                        if (e_bias > he) he = e_bias;
+                        if (e_wgt  > he) he = e_wgt;
                     }
+                    if (he > budget_bytes) he = budget_bytes;
                     size_t tot = he;
                     if (req_u) {
                         for (uint32_t i = 0u; i < 2u; ++i) {
-                            if (t.off_vbuf[i] + raw_band_bytes > tot) tot = t.off_vbuf[i] + raw_band_bytes;
+                            const size_t e_vb = t.off_vbuf[i] + raw_band_bytes;
+                            if (e_vb > tot) tot = e_vb;
                         }
                         t.use_udma = 1;
                     }
+                    if (tot > budget_bytes) tot = budget_bytes;
                     t.hmx_end     = he;
                     t.total_bytes = tot;
                     t.valid       = 1;
@@ -3368,79 +3378,86 @@ int q4_fitq_hmx_plan_vtcm_1024(q4_fitq_hmx_vtcm_layout_t *L,
 
                 if (mode == 0) {
                     /* Mode 0: Largest-first (wgt[0..1], act[0..1], out[0..1], bias[0..1], vbuf[0..1]) */
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                 } else if (mode == 1) {
                     /* Mode 1: True largest-first incl. vbuf[0..1] right after wgt[0..1] (solves R0 in (0..2 MiB)!) */
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
                 } else if (mode == 2) {
                     /* Mode 2: Interleave HVX-only vbuf[0] across 4 MiB boundary before wgt[1] */
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
                     }
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                 } else {
                     /* Mode 3: Classic order (act, out, bias, wgt[0..1], vbuf[0..1]) */
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
-                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, act_slot_bytes, 4096u, guard_8k, 1, &t.off_act[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, out_slot_bytes, 2048u, guard_8k, 1, &t.off_out[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, bias_band_bytes, 2048u, guard_8k, 1, &t.off_bias[1]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[0]);
+                    ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, wgt_band_bytes, 4096u, wgt_guard, 1, &t.off_wgt[1]);
                     if (req_u) {
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
-                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[0]);
+                        ok = ok && q4_vtcm_span_alloc(sp, &n_sp, base_va, budget_bytes, raw_band_bytes, 128u, 0u, 0, &t.off_vbuf[1]);
                     }
                 }
 
                 if (ok) {
                     size_t he = 0u;
                     for (uint32_t i = 0u; i < 2u; ++i) {
-                        if (t.off_act[i]  + act_slot_bytes  > he) he = t.off_act[i]  + act_slot_bytes;
-                        if (t.off_out[i]  + out_slot_bytes  > he) he = t.off_out[i]  + out_slot_bytes;
-                        if (t.off_bias[i] + bias_band_bytes > he) he = t.off_bias[i] + bias_band_bytes;
-                        if (t.off_wgt[i]  + wgt_band_bytes  > he) he = t.off_wgt[i]  + wgt_band_bytes;
+                        const size_t e_act  = t.off_act[i]  + act_slot_bytes  + guard_8k;
+                        const size_t e_out  = t.off_out[i]  + out_slot_bytes  + guard_8k;
+                        const size_t e_bias = t.off_bias[i] + bias_band_bytes + guard_8k;
+                        const size_t e_wgt  = t.off_wgt[i]  + wgt_band_bytes  + wgt_guard;
+                        if (e_act  > he) he = e_act;
+                        if (e_out  > he) he = e_out;
+                        if (e_bias > he) he = e_bias;
+                        if (e_wgt  > he) he = e_wgt;
                     }
+                    if (he > budget_bytes) he = budget_bytes;
                     size_t tot = he;
                     if (req_u) {
                         for (uint32_t i = 0u; i < 2u; ++i) {
-                            if (t.off_vbuf[i] + raw_band_bytes > tot) tot = t.off_vbuf[i] + raw_band_bytes;
+                            const size_t e_vb = t.off_vbuf[i] + raw_band_bytes;
+                            if (e_vb > tot) tot = e_vb;
                         }
                         t.use_udma = 1;
                     }
+                    if (tot > budget_bytes) tot = budget_bytes;
                     t.hmx_end     = he;
                     t.total_bytes = tot;
                     t.valid       = 1;
@@ -19257,51 +19274,64 @@ void q4_linear_multi_shared_x(q4_engine_ctx_t *ctx, uint32_t n_dst,
         if (q4_fitq2_read_validate_hdr(W0->data, q4_fitq_max_bytes(W0),
                                        W0->qtype, W0->n_rows, W0->k_cols, &h0) == Q4_OK &&
             q4_fitq2_hmx_code_meta(h0.code_id, NULL, NULL, NULL, &k0)) {
-            q4_fitq_hmx_act_cache_t ac;
-            memset(&ac, 0, sizeof(ac));
-            if (q4_linear_fitq_t4_hmx_w8a16(ctx, W0, X, batch_k, 0u, rows_arr[0], flags,
-                                            Y_arr[0], ys_arr[0], &ac, 0)) {
-                const uint32_t isz = ((W0->k_cols + 31u) >> 5) * 4u;
-                for (uint32_t i = 1u; i < n_dst; ++i) {
-                    const q4_tensor_view_t *Wi = W_arr[i];
-                    q4_fitq2_mat_hdr_t hi __attribute__((aligned(128)));
-                    int32_t ki = 0;
-                    int reuse_i = 0;
-                    if (ac.valid && q4_fitq_hmx_supported_w(Wi) == 2 &&
-                        q4_fitq2_read_validate_hdr(Wi->data, q4_fitq_max_bytes(Wi),
-                                                   Wi->qtype, Wi->n_rows, Wi->k_cols, &hi) == Q4_OK &&
-                        q4_fitq2_hmx_code_meta(hi.code_id, NULL, NULL, NULL, &ki) &&
-                        hi.rot_in == h0.rot_in && ki == k0 &&
-                        (hi.flags & Q4_FITQ2_FLAG_IN_SIGNS) == (h0.flags & Q4_FITQ2_FLAG_IN_SIGNS)) {
-                        if (!(h0.flags & Q4_FITQ2_FLAG_IN_SIGNS)) {
-                            reuse_i = 1;
-                        } else {
-                            int can_cmp = 1;
-#ifdef __hexagon__
-                            q4_vtcm_arena_t *vtcm_f2 = q4_session_vtcm(ctx->sess);
-                            can_cmp = (q4_ptr_is_ddr(vtcm_f2, W0->data) && q4_ptr_is_ddr(vtcm_f2, Wi->data)) ? 1 : 0;
-#endif
-                            if (can_cmp && memcmp(W0->data + h0.insign_off, Wi->data + hi.insign_off, isz) == 0) {
+            const uint32_t multi_nw = q4_session_n_workers(ctx->sess);
+            uint32_t multi_hmx_min = q4_fitq2_hmx_min_bk_for_hdr(&h0, W0->k_cols, multi_nw);
+            for (uint32_t i = 1u; i < n_dst; ++i) {
+                const q4_tensor_view_t *Wi = W_arr[i];
+                q4_fitq2_mat_hdr_t hi_min __attribute__((aligned(128)));
+                if (q4_fitq2_read_validate_hdr(Wi->data, q4_fitq_max_bytes(Wi),
+                                               Wi->qtype, Wi->n_rows, Wi->k_cols, &hi_min) == Q4_OK) {
+                    const uint32_t mi = q4_fitq2_hmx_min_bk_for_hdr(&hi_min, W0->k_cols, multi_nw);
+                    if (mi > multi_hmx_min) multi_hmx_min = mi;
+                }
+            }
+            if (batch_k >= multi_hmx_min) {
+                q4_fitq_hmx_act_cache_t ac;
+                memset(&ac, 0, sizeof(ac));
+                if (q4_linear_fitq_t4_hmx_w8a16(ctx, W0, X, batch_k, 0u, rows_arr[0], flags,
+                                                Y_arr[0], ys_arr[0], &ac, 0)) {
+                    const uint32_t isz = ((W0->k_cols + 31u) >> 5) * 4u;
+                    for (uint32_t i = 1u; i < n_dst; ++i) {
+                        const q4_tensor_view_t *Wi = W_arr[i];
+                        q4_fitq2_mat_hdr_t hi __attribute__((aligned(128)));
+                        int32_t ki = 0;
+                        int reuse_i = 0;
+                        if (ac.valid && q4_fitq_hmx_supported_w(Wi) == 2 &&
+                            q4_fitq2_read_validate_hdr(Wi->data, q4_fitq_max_bytes(Wi),
+                                                       Wi->qtype, Wi->n_rows, Wi->k_cols, &hi) == Q4_OK &&
+                            q4_fitq2_hmx_code_meta(hi.code_id, NULL, NULL, NULL, &ki) &&
+                            hi.rot_in == h0.rot_in && ki == k0 &&
+                            (hi.flags & Q4_FITQ2_FLAG_IN_SIGNS) == (h0.flags & Q4_FITQ2_FLAG_IN_SIGNS)) {
+                            if (!(h0.flags & Q4_FITQ2_FLAG_IN_SIGNS)) {
                                 reuse_i = 1;
+                            } else {
+                                int can_cmp = 1;
+#ifdef __hexagon__
+                                q4_vtcm_arena_t *vtcm_f2 = q4_session_vtcm(ctx->sess);
+                                can_cmp = (q4_ptr_is_ddr(vtcm_f2, W0->data) && q4_ptr_is_ddr(vtcm_f2, Wi->data)) ? 1 : 0;
+#endif
+                                if (can_cmp && memcmp(W0->data + h0.insign_off, Wi->data + hi.insign_off, isz) == 0) {
+                                    reuse_i = 1;
+                                }
                             }
                         }
+                        if (!reuse_i) ac.valid = 0;
+                        if (!q4_linear_fitq_t4_hmx_w8a16(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
+                                                         Y_arr[i], ys_arr[i], reuse_i ? &ac : NULL, reuse_i)) {
+                            ac.valid = 0;
+                            q4_linear_fitq2_f32(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
+                                                Y_arr[i], ys_arr[i], NULL, NULL, NULL, 0u);
+                        }
                     }
-                    if (!reuse_i) ac.valid = 0;
-                    if (!q4_linear_fitq_t4_hmx_w8a16(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
-                                                     Y_arr[i], ys_arr[i], reuse_i ? &ac : NULL, reuse_i)) {
-                        ac.valid = 0;
-                        q4_linear_fitq2_f32(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
-                                            Y_arr[i], ys_arr[i], NULL, NULL, NULL, 0u);
-                    }
+#ifndef __hexagon__
+                    free(ac.host_act_arena);
+#endif
+                    return;
                 }
 #ifndef __hexagon__
                 free(ac.host_act_arena);
 #endif
-                return;
             }
-#ifndef __hexagon__
-            free(ac.host_act_arena);
-#endif
         }
     }
     if (all_fitq2 && W0->k_cols <= 12288u && batch_k <= ctx->act_q8_cap_k &&

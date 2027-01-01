@@ -1284,7 +1284,11 @@ static CV2_NOINLINE int cv2_svd_proj_b_mt(q4_img_session_t *sess,
                                                        row_va, row_b, 1);
                         if (rc != Q4_OK) break;
                     }
-                    if (rc != Q4_OK) break;
+                    if (rc != Q4_OK) {
+                        /* Drain any earlier hardware uDMA slots launched in this 4-row batch. */
+                        (void)q4_dma_wait_all(dma);
+                        break;
+                    }
                     (void)q4_dma_wait_all(dma);
                     q4_hvx_copy_vecs_v81(b_stage_ddr, vtcm_stage, (4u * row_b) >> 7);
                 } else {
@@ -2303,7 +2307,12 @@ static CV2_NOINLINE int cv2_run_fullk_pipeline(q4_img_session_t *sess,
         q4_submk_barrier_init(&pipe->bar);
 
         rc = cv2_fullk_dma_kick(pipe, 0u, 0u, 0u);
-        if (rc != Q4_OK) break;
+        if (rc != Q4_OK) {
+            /* Drain any earlier hardware uDMA slots already launched by cv2_fullk_dma_kick
+             * before returning/freeing pipe or unlocking VTCM. */
+            if (use_udma) (void)q4_dma_wait_all(dma);
+            break;
+        }
 
         q4_img_pool_dispatch(sess, cv2_pipe_fullk_worker, pipe);
         if (use_udma) (void)q4_dma_wait_all(dma);
@@ -2678,7 +2687,10 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
 
             /* Kick initial direct uDMA straight into wgt_crot[0] + bias_buf[0]! */
             rc = cv2_dma_kick_unit(pipe, 0u, 0u, 0u);
-            if (rc != Q4_OK) break;
+            if (rc != Q4_OK) {
+                if (use_udma) (void)q4_dma_wait_all(dma);
+                break;
+            }
 
             q4_img_pool_dispatch(sess, cv2_pipe_worker, pipe);
             if (use_udma) (void)q4_dma_wait_all(dma);
@@ -3380,7 +3392,10 @@ static CV2_NOINLINE int cv2_swiglu_run_direct_vtcm(const cv2_swiglu_exec_t *e,
         dctx->mode_bits      = e->mode_bits;
 
         rc = cv2_dma_kick_unit(pipe, 0u, 0u, 0u);
-        if (rc != Q4_OK) break;
+        if (rc != Q4_OK) {
+            if (e->use_udma) (void)q4_dma_wait_all(e->dma);
+            break;
+        }
         q4_img_pool_dispatch(e->sess, cv2_etn2_direct_worker, dctx);
         if (e->use_udma) (void)q4_dma_wait_all(e->dma);
         *total_dmas_io += pipe->dma_transfers;
@@ -3517,7 +3532,10 @@ static CV2_NOINLINE int cv2_swiglu_l2_stream_m(const cv2_swiglu_exec_t *e,
             q4_submk_barrier_init(&pipe->bar);
 
             rc = cv2_dma_kick_unit(pipe, 0u, 0u, 0u);
-            if (rc != Q4_OK) break;
+            if (rc != Q4_OK) {
+                if (e->use_udma) (void)q4_dma_wait_all(e->dma);
+                break;
+            }
             q4_img_pool_dispatch(e->sess, cv2_pipe_worker, pipe);
             if (e->use_udma) (void)q4_dma_wait_all(e->dma);
             *total_dmas_io += pipe->dma_transfers;
@@ -3671,7 +3689,10 @@ static CV2_NOINLINE int cv2_swiglu_l2_fallback_m(const cv2_swiglu_exec_t *e,
             q4_submk_barrier_init(&pipe->bar);
 
             rc = cv2_dma_kick_unit(pipe, 0u, 0u, 0u);
-            if (rc != Q4_OK) break;
+            if (rc != Q4_OK) {
+                if (e->use_udma) (void)q4_dma_wait_all(e->dma);
+                break;
+            }
             q4_img_pool_dispatch(e->sess, cv2_pipe_worker, pipe);
             if (e->use_udma) (void)q4_dma_wait_all(e->dma);
             *total_dmas_io += pipe->dma_transfers;
