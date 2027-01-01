@@ -44,6 +44,30 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* Issue #397: q4_note_scalar_fallback() is compiled only under #ifdef __hexagon__.
+ * On non-Hexagon host builds the fallback counters are never incremented, so
+ * asserting them == 0 would create a coverage illusion. Gate the assertion on
+ * __hexagon__ and explicitly print sfb=N/A(host) on host CI builds. */
+#ifdef __hexagon__
+static inline int q4_test_sfb_ok(const q4_engine_ctx_t *c) {
+    return (c->scalar_fallbacks == 0u && c->tile32_scalar_fallbacks == 0u);
+}
+static inline const char *q4_test_sfb_fmt(const q4_engine_ctx_t *c, char *buf, size_t cap) {
+    snprintf(buf, cap, "%u/%u", c->scalar_fallbacks, c->tile32_scalar_fallbacks);
+    return buf;
+}
+#else
+static inline int q4_test_sfb_ok(const q4_engine_ctx_t *c) {
+    (void)c;
+    return 1;
+}
+static inline const char *q4_test_sfb_fmt(const q4_engine_ctx_t *c, char *buf, size_t cap) {
+    (void)c;
+    snprintf(buf, cap, "N/A(host)");
+    return buf;
+}
+#endif
+
 static int pread_all(int fd, void *buf, size_t n, uint64_t off) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -7051,10 +7075,11 @@ static int run_arm30a_v5a_unit(void) {
                 ok3 = 0;
             }
         }
-        if (cf.scalar_fallbacks != 0u || cf.tile32_scalar_fallbacks != 0u) ok3 = 0;
-        printf("  [%s] V5-A Synthetic Dense FITQ-t4 GDN+QSA Smoke (nw=%u): gdn(K1=%.7f,K64=%.7f) qsa(K1=%.7f,K64_k8v4=%.7f,K64_i8=%.7f) sfb=%u/%u\n",
+        if (!q4_test_sfb_ok(&cf)) ok3 = 0;
+        char sfb_buf[32];
+        printf("  [%s] V5-A Synthetic Dense FITQ-t4 GDN+QSA Smoke (nw=%u): gdn(K1=%.7f,K64=%.7f) qsa(K1=%.7f,K64_k8v4=%.7f,K64_i8=%.7f) sfb=%s\n",
                ok3 ? "PASS" : "FAIL", nw, gdn_cos[0], gdn_cos[1], qsa_cos[0], qsa_cos[1], qsa_i8_cos,
-               cf.scalar_fallbacks, cf.tile32_scalar_fallbacks);
+               q4_test_sfb_fmt(&cf, sfb_buf, sizeof(sfb_buf)));
         if (!ok3) fails++;
 
         q4_engine_destroy(&cr); q4_engine_destroy(&cf);
@@ -7314,10 +7339,11 @@ static int run_arm31a_hmx_moe_unit(void) {
         }
         int ref_zero = 1;
         for (uint32_t e = 0u; e < n_exp_syn; ++e) if (slots[e].ref_count != 0u) ref_zero = 0;
-        if (!ref_zero || ctx.scalar_fallbacks != 0u || ctx.tile32_scalar_fallbacks != 0u) ok3 = 0;
-        printf("  [%s] V5-B All-4-Code + Mixed HMX MoE (M=16,32,64,72, y_slots & NULL, nw=%u): worst_cos=%.7f yn_abs=%.2e ref0=%d sfb=%u/%u\n",
+        if (!ref_zero || !q4_test_sfb_ok(&ctx)) ok3 = 0;
+        char sfb_buf[32];
+        printf("  [%s] V5-B All-4-Code + Mixed HMX MoE (M=16,32,64,72, y_slots & NULL, nw=%u): worst_cos=%.7f yn_abs=%.2e ref0=%d sfb=%s\n",
                ok3 ? "PASS" : "FAIL", nw, worst_cos, worst_yn, ref_zero,
-               ctx.scalar_fallbacks, ctx.tile32_scalar_fallbacks);
+               q4_test_sfb_fmt(&ctx, sfb_buf, sizeof(sfb_buf)));
         if (!ok3) fails++;
     }
 
@@ -7855,10 +7881,11 @@ static int run_arm31b_two_pass_unit(void) {
     for (uint32_t si = 0u; si < ch->max_slots; ++si) {
         if (slots[si].ref_count != 0u) ref0_ok = 0;
     }
-    if (!ref0_ok || ctx.scalar_fallbacks != 0u || ctx.tile32_scalar_fallbacks != 0u) e2e_ok = 0;
-    printf("  [%s] Two-Pass Multi-Layer E2E Parity (GDN+PLE+QSA+MoE+HC+LM, P=17/128/256/512, nw=%u): min_cos=(%.7f,%.7f,%.7f,%.7f) ref0=%d sfb=%u/%u\n",
+    if (!ref0_ok || !q4_test_sfb_ok(&ctx)) e2e_ok = 0;
+    char sfb_buf[32];
+    printf("  [%s] Two-Pass Multi-Layer E2E Parity (GDN+PLE+QSA+MoE+HC+LM, P=17/128/256/512, nw=%u): min_cos=(%.7f,%.7f,%.7f,%.7f) ref0=%d sfb=%s\n",
            e2e_ok ? "PASS" : "FAIL", nw, worst_h_cos, worst_l_cos, worst_r_cos, worst_t_cos,
-           ref0_ok, ctx.scalar_fallbacks, ctx.tile32_scalar_fallbacks);
+           ref0_ok, q4_test_sfb_fmt(&ctx, sfb_buf, sizeof(sfb_buf)));
     if (!e2e_ok) fails++;
 
     /* 2. Direct PASS_B Stress at s_tok = 1024 (csr_tok_idx up to 1023 > 255, multi-chunk nt=135 HMX
@@ -7943,10 +7970,12 @@ static int run_arm31b_two_pass_unit(void) {
                        rc_bad_k == Q4_ERR_INVALID_ARG &&
                        rc_bad_tok == Q4_ERR_INVALID_ARG &&
                        rc_bad_off == Q4_ERR_INVALID_ARG &&
-                       dyn_zero && ctx.scalar_fallbacks == 0u && ctx.tile32_scalar_fallbacks == 0u);
-        printf("  [%s] Pass B s_tok=1024 Flat-u16 CSR (nt=135 3-chunk W8A8 + nt=3 HVX @ tok=1023, nw=%u): hmx=%u/10 cos=%.7f t1023=%.7f bad=(%d,%d,%d) ref0=%d\n",
+                       dyn_zero && q4_test_sfb_ok(&ctx));
+        char sfb_b2[32];
+        printf("  [%s] Pass B s_tok=1024 Flat-u16 CSR (nt=135 3-chunk W8A8 + nt=3 HVX @ tok=1023, nw=%u): hmx=%u/10 cos=%.7f t1023=%.7f bad=(%d,%d,%d) ref0=%d sfb=%s\n",
                ok_1024 ? "PASS" : "FAIL", nw, hmx_cnt_1024, cs_all.cos_sim, cs_t1023.cos_sim,
-               rc_bad_k, rc_bad_tok, rc_bad_off, dyn_zero);
+               rc_bad_k, rc_bad_tok, rc_bad_off, dyn_zero,
+               q4_test_sfb_fmt(&ctx, sfb_b2, sizeof(sfb_b2)));
         if (!ok_1024) fails++;
     }
 
@@ -9452,11 +9481,12 @@ static int run_arm32b_layer_major_dense_unit_ex(uint32_t part_mask) {
         int neg_ok = (r1 == Q4_ERR_INVALID_ARG && r2 == Q4_ERR_INVALID_ARG &&
                       r3 == Q4_ERR_INVALID_ARG && r4 == Q4_ERR_INVALID_ARG &&
                       r5 == Q4_ERR_INVALID_ARG && ref0_ok &&
-                      ctx.scalar_fallbacks == 0u && ctx.tile32_scalar_fallbacks == 0u);
+                      q4_test_sfb_ok(&ctx));
         if (!neg_ok) part_b_ok = 0;
-        printf("  [%s] Wave-13C 4L FITQ-t4 E2E (mask=0x%x, o_gated==dense_qkv alias, L1 PLE fb/dir, nw=%u): min_cos=(%.7f,%.7f,%.7f,%.7f) neg=%d ref0=%d sfb=%u/%u\n",
+        char sfb_buf[32];
+        printf("  [%s] Wave-13C 4L FITQ-t4 E2E (mask=0x%x, o_gated==dense_qkv alias, L1 PLE fb/dir, nw=%u): min_cos=(%.7f,%.7f,%.7f,%.7f) neg=%d ref0=%d sfb=%s\n",
                part_b_ok ? "PASS" : "FAIL", part_mask, nw, worst_h_cos, worst_l_cos, worst_r_cos, worst_t_cos,
-               neg_ok, ref0_ok, ctx.scalar_fallbacks, ctx.tile32_scalar_fallbacks);
+               neg_ok, ref0_ok, q4_test_sfb_fmt(&ctx, sfb_buf, sizeof(sfb_buf)));
         if (!part_b_ok) fails++;
     }
 
@@ -10113,11 +10143,12 @@ static int run_arm32c_tree_verify_unit(void) {
 
     int ok = (all_paths_0ulp && all_nomut_ok && all_commit_0ulp && all_next_0ulp &&
               all_range_0ulp && all_op19_ok && neg_ok &&
-              ctx_tr.scalar_fallbacks == 0u && ctx_tr.tile32_scalar_fallbacks == 0u);
-    printf("  [%s] Wave-14C-2 K=8 Spine-Tree (3 trees/6 paths, nw=%u): path0ulp=%d nomut=%d commit0ulp=%d next0ulp=%d range=%d op19_top2=%d neg10=%d sfb=%u/%u\n",
+              q4_test_sfb_ok(&ctx_tr));
+    char sfb_buf[32];
+    printf("  [%s] Wave-14C-2 K=8 Spine-Tree (3 trees/6 paths, nw=%u): path0ulp=%d nomut=%d commit0ulp=%d next0ulp=%d range=%d op19_top2=%d neg10=%d sfb=%s\n",
            ok ? "PASS" : "FAIL", nw, all_paths_0ulp, all_nomut_ok, all_commit_0ulp,
            all_next_0ulp, all_range_0ulp, all_op19_ok, neg_ok,
-           ctx_tr.scalar_fallbacks, ctx_tr.tile32_scalar_fallbacks);
+           q4_test_sfb_fmt(&ctx_tr, sfb_buf, sizeof(sfb_buf)));
     if (!ok) fails++;
 
     q4_engine_destroy(&ctx_tr); q4_engine_destroy(&ctx_ln);
@@ -10399,11 +10430,12 @@ static int run_arm32d_hmx_miss_drain_unit(void) {
                   cs_fwd_ref.cos_sim >= 0.9999 && fwd_ref0);
     int m5_ok  = (min_m5_cos >= 0.99995);
     int ok     = (csr_ok && fwd_ok && m5_ok &&
-                  ctx.scalar_fallbacks == 0u && ctx.tile32_scalar_fallbacks == 0u);
-    printf("  [%s] HMX FITQ Miss-Drain (nw=%u): CSR(hmx=%u/%u hit_err=%.1e ref_cos=%.6f ref0=%d) FWD(hmx=%u/%u hit_err=%.1e ref_cos=%.6f ref0=%d) M5_8_cos=%.6f sfb=%u/%u\n",
+                  q4_test_sfb_ok(&ctx));
+    char sfb_buf[32];
+    printf("  [%s] HMX FITQ Miss-Drain (nw=%u): CSR(hmx=%u/%u hit_err=%.1e ref_cos=%.6f ref0=%d) FWD(hmx=%u/%u hit_err=%.1e ref_cos=%.6f ref0=%d) M5_8_cos=%.6f sfb=%s\n",
            ok ? "PASS" : "FAIL", nw, csr_hmx_misses, csr_hmx_hits, cs_csr_hit.max_abs, cs_csr_ref.cos_sim, csr_ref0,
            fwd_hmx_misses, fwd_hmx_hits, cs_fwd_hit.max_abs, cs_fwd_ref.cos_sim, fwd_ref0,
-           min_m5_cos, ctx.scalar_fallbacks, ctx.tile32_scalar_fallbacks);
+           min_m5_cos, q4_test_sfb_fmt(&ctx, sfb_buf, sizeof(sfb_buf)));
     if (!ok) fails++;
 
     q4_engine_destroy(&ctx);
@@ -10602,10 +10634,11 @@ static int run_v110_v5a_fitq_readiness_unit(void) {
     int p2_ok = (min_cm0 >= 0.9999 && min_cm1 >= 0.99999 &&
                  min_cd0 >= 0.9999 && min_cd1 >= 0.9999 &&
                  min_co4 >= 0.9999 &&
-                 ctx.scalar_fallbacks == 0u && ctx.tile32_scalar_fallbacks == 0u);
-    printf("  [%s] Part 2 Mixed-WS(160)=(%.6f,%.6f) Dual-WS(129)=(%.6f,%.6f) K4096-rot128(160)=%.6f sfb=%u/%u\n",
+                 q4_test_sfb_ok(&ctx));
+    char sfb_buf[32];
+    printf("  [%s] Part 2 Mixed-WS(160)=(%.6f,%.6f) Dual-WS(129)=(%.6f,%.6f) K4096-rot128(160)=%.6f sfb=%s\n",
            p2_ok ? "PASS" : "FAIL", min_cm0, min_cm1, min_cd0, min_cd1,
-           min_co4, ctx.scalar_fallbacks, ctx.tile32_scalar_fallbacks);
+           min_co4, q4_test_sfb_fmt(&ctx, sfb_buf, sizeof(sfb_buf)));
     if (!p2_ok) fails++;
 
     q4_engine_destroy(&ctx);

@@ -1736,6 +1736,7 @@ void q4_chat_encode_opts_default(q4_chat_encode_opts_t *opts) {
     opts->reorder_tool_results  = true;
     opts->tool_choice           = Q4_TOOL_CHOICE_AUTO;
     opts->think_open_newline    = false;
+    opts->has_think_open_newline = false;
 }
 
 int q4_resolve_thinking_controls(bool has_en, bool en,
@@ -2141,10 +2142,14 @@ int32_t q4_tok_encode_chat_ex(const q4_tokenizer_t *tok,
                 id_vec_push(&v, tok->tool_open_id);
                 id_vec_push_seg(&v, tok, "\n", 1, false);
             }
-        } else if ((opts->think_open_newline || q4_think_open_newline_default(eff)) &&
-                   v.len > 0u && v.data[v.len - 1u] == tok->think_open_id) {
-            /* vllm-ascend#29435: dynamic tokenizer-encoded "\n" (NEVER hardcode 198). */
-            id_vec_push_seg(&v, tok, "\n", 1, false);
+        } else {
+            const bool use_think_nl = opts->has_think_open_newline
+                ? opts->think_open_newline
+                : (opts->think_open_newline || q4_think_open_newline_default(eff));
+            if (use_think_nl && v.len > 0u && v.data[v.len - 1u] == tok->think_open_id) {
+                /* vllm-ascend#29435: dynamic tokenizer-encoded "\n" (NEVER hardcode 198). */
+                id_vec_push_seg(&v, tok, "\n", 1, false);
+            }
         }
     }
 

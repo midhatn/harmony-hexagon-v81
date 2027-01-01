@@ -305,7 +305,7 @@ if bad_und_syms:
     errors += 1
 
 for obj in objs:
-    dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", obj], text=True)
+    dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", "--mattr=+hvx-length128b,+hmx", obj], text=True)
     fn = "<unknown>"
     in_loop = False
     loop_count = 0
@@ -340,7 +340,7 @@ for obj in objs:
     ok = (fn_spills == 0 and fn_calls == 0 and fn_ieee == 0)
     lines_out.append(f"[OK={ok}] {obj}: hw_loops={loop_count}, spills={fn_spills}, calls={fn_calls}, banned_ieee={fn_ieee}")
 
-skel_dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", skel_so], text=True)
+skel_dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", "--mattr=+hvx-length128b,+hmx", skel_so], text=True)
 skel_fn = "<unknown>"
 skel_ieee = 0
 hmx_cb_hvx = 0
