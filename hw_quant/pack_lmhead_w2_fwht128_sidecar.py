@@ -58,11 +58,11 @@ import numpy as np
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
-V4_DIR = THIS_DIR / "v4"
-if str(V4_DIR) not in sys.path:
-    sys.path.insert(0, str(V4_DIR))
+COMPAT_DIR = THIS_DIR / "v7" / "_compat"
+if str(COMPAT_DIR) not in sys.path:
+    sys.path.insert(0, str(COMPAT_DIR))
 
-import test_lm_head_w1_ceiling as lm_v4  # noqa: E402
+import lm_head_w1_helpers as lm_v4  # noqa: E402
 
 # Exact ABI constants synchronized with `dsp/q4_lmhead_w2.h` (#1536)
 Q4_QT_HVX_W2_LMHEAD = 65

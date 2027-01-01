@@ -17,9 +17,9 @@
 #include "q4_dsp_internal.h"
 #include "q4_vtcm_layout.h"
 #include "q4_fitq_v81.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 #ifndef __hexagon__
-#include "../hw_quant/v4/fitq_ref.h"
+#include "fitq_ref.h"
 #endif
 #include <stdlib.h>
 #include <string.h>

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
-test_lm_head_w1_ceiling.py — Rule #1 Real-Data Ceiling Proof for 2-Stage
-`W1_SIGN` / `W1_G64` / `W2_G64` / `W3_G64` Greedy `lm_head` Shortlist &
-Mathematically Certified Cauchy-Schwarz Branch-and-Bound on `Qwen4-35B-A3B`.
+lm_head_w1_helpers.py — Shared LM-head W6_G64 TILE32 reader & FWHT-64 helpers
+(relocated from hw_quant/v4/test_lm_head_w1_ceiling.py for pack_lmhead_w2_fwht128_sidecar.py).
 
 Tests directly against the REAL `248,320 x 2,048` `W6_G64 TILE32` `lm_head`
 from a Harmony `.q4rm` trunk, REAL captured `Qwen4-35B-A3B` golden hidden

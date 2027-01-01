@@ -9,7 +9,7 @@ Each track explicitly distinguishes between end-to-end compiled C11 inference an
 
 | Track | Shipped Pack(s) | Evaluation Backend | Scope Note |
 | :--- | :--- | :--- | :--- |
-| **Core 35B LLM** (`eval_qwen4_lm_eval.py`, `verify_q4rm_kl_gate.py`) | `.q4rm`, `.q4e2` | **Host C11 `libq4_dequant.so` weight dequant** (`dsp/q4_dequant_ref.c`, `dsp/q4_iq_tables.c`, `hw_quant/v4/fitq_ref.h`, `hw_quant/engram/engram_page4k_ref.h`) evaluated inside PyTorch FP16 `Qwen4ExpArch` | Validates exact C11 weight decoding; does not exercise on-device `K8V4_G64` KV quantization, `W2_LMHEAD`, or HVX/HMX INT8 activation quantization |
+| **Core 35B LLM** (`eval_qwen4_lm_eval.py`, `verify_q4rm_kl_gate.py`) | `.q4rm`, `.q4e2` | **Host C11 `libq4_dequant.so` weight dequant** (`dsp/q4_dequant_ref.c`, `dsp/q4_iq_tables.c`, `include/fitq_ref.h`, `hw_quant/engram/engram_page4k_ref.h`) evaluated inside PyTorch FP16 `Qwen4ExpArch` | Validates exact C11 weight decoding; does not exercise on-device `K8V4_G64` KV quantization, `W2_LMHEAD`, or HVX/HMX INT8 activation quantization |
 | **Voice ASR / TTS** (`eval_fleurs_asr.py`, `eval_audar_tts.py`) | `.q4aud` | **End-to-end compiled C11 `src_audio/build/q4-audio-host`** | Full C11 inference pipeline |
 | **Arabic OCR** (`eval_waraqa_ocr.py`) | `.q4ocr` | **End-to-end compiled C11 `src_ocr/build/q4-ocr-cpu`** | Full C11 inference pipeline |
 | **Vision 27L ViT** (`eval_vision_q4v.py`) | `.q4v` | **Python NumPy dequantized weights** (`tools/pack_vision.py`, default `merger_act=erf` matching C11 `dsp/vision_vit.c`) | Validates `.q4v` container weight parity; does not invoke C11 `dsp/vision_vit.c` |
@@ -21,7 +21,7 @@ Run from the repository root (`midhatn/harmony-hexagon-v81`):
 
 ```bash
 gcc -std=c11 -O2 -fopenmp -shared -fPIC -Wall -Wextra -Werror \
-  -Iinclude -Idsp -Ihw_quant/v4 -Ihw_quant/engram \
+  -Iinclude -Idsp -Ihw_quant/engram \
   tools/hf_intelligence_eval/q4_dequant_bridge.c \
   dsp/q4_dequant_ref.c \
   dsp/q4_iq_tables.c \
@@ -38,7 +38,7 @@ ties-to-even + `1e-8` floor quantization).
 ```bash
 # C11 standalone unit test (0-ULP across all 15 codes, 4 short rings, A8 ties, FTQ1/FTQ2)
 gcc -std=c11 -O2 -Wall -Wextra -Werror \
-  -Iinclude -Idsp -Ihw_quant/v4 -Ihw_quant/engram \
+  -Iinclude -Idsp -Ihw_quant/engram \
   tools/hf_intelligence_eval/test_fitq2_bridge_c11.c \
   tools/hf_intelligence_eval/q4_dequant_bridge.c \
   dsp/q4_dequant_ref.c \

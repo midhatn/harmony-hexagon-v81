@@ -60,11 +60,9 @@ from pathlib import Path
 from typing import Any
 
 THIS_DIR = Path(__file__).resolve().parent
-HW_QUANT_DIR = THIS_DIR.parent
-V5_DIR = HW_QUANT_DIR / "v5"
-for _d in (str(THIS_DIR), str(V5_DIR)):
-    if _d not in sys.path:
-        sys.path.insert(0, _d)
+V5_DIR = THIS_DIR
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
 
 import plan_v5a_width_map as p5  # noqa: E402
 import plan_v6_width_map as p6  # noqa: E402

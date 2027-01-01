@@ -1148,7 +1148,6 @@ def build_device_smoke_checklist(
             "command": (
                 f"python3 -B tools/qa_v42_sensory_harness.py voice-speed --adb-serial {serial_ph} "
                 f"--q4-audio-bin /data/local/tmp/q4/q4-audio "
-                f"--tts-model /data/local/tmp/q4/models/supertonic3.q4aud "
                 f"--lang both --speeds 0.8,1.0,1.3 --out-dir {out_dir}/voice_speed_{profile_name}"
             ),
         },
@@ -1557,11 +1556,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_vs = sub.add_parser("voice-speed", help="Voice speed slider regression (0.8x, 1.0x, 1.3x; #204)")
     p_vs.add_argument("--speeds", default="0.8,1.0,1.3", help="CSV speeds to verify (default: 0.8,1.0,1.3)")
     p_vs.add_argument("--lang", choices=("en", "ar", "both"), default="both", help="Utterance language(s)")
-    p_vs.add_argument("--style", default="M1", help="Supertonic-3 speaker style (default: M1)")
+    p_vs.add_argument("--style", default="M1", help="Optional speaker style selector (default: M1)")
     p_vs.add_argument("--text-en", default=DEFAULT_UTTERANCE_EN, help="English test utterance")
     p_vs.add_argument("--text-ar", default=DEFAULT_UTTERANCE_AR, help="Arabic test utterance")
     p_vs.add_argument("--q4-audio-bin", default=None, help="Path to q4-audio binary (local or on ADB device)")
-    p_vs.add_argument("--tts-model", default=None, help="Path to Supertonic-3/TTS .q4aud pack")
+    p_vs.add_argument("--tts-model", default=None, help="Optional path to external TTS .q4aud pack")
     p_vs.add_argument("--wav-map", nargs="*", default=None, help="Analyze existing WAVs as speed=path pairs")
     p_vs.add_argument("--adb-serial", default=os.environ.get("HARMONY_ADB_SERIAL"), help="Optional ADB serial")
     p_vs.add_argument("--adb", default=None, help="Optional adb binary path")
@@ -1586,7 +1585,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_av.add_argument("--verify-json", default=None, help="Verify an existing q4-av-video JSON timeline offline")
     p_av.add_argument("--synthesize-fixture", action="store_true", help="Build ephemeral 2-speaker clip in --out-dir")
     p_av.add_argument("--q4-audio-bin", default=None, help="Optional q4-audio for real-TTS 2-speaker synthesis")
-    p_av.add_argument("--tts-model", default=None, help="Optional Supertonic-3 .q4aud for real-TTS synthesis")
+    p_av.add_argument("--tts-model", default=None, help="Optional TTS .q4aud pack for real-TTS synthesis")
     p_av.add_argument("--test-unicode-path", action="store_true", help="Copy WAV to Arabic UTF-8 filename (#298)")
     p_av.add_argument("--run-pcm-210-check", action="store_true", help="Run 16/24/32-bit PCM & window clamp check (#210)")
     p_av.add_argument("--min-speakers", type=int, default=2, help="Minimum speakers expected (default: 2)")

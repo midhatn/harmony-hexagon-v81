@@ -45,10 +45,9 @@ import torch
 import torch.nn.functional as F
 
 THIS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = THIS_DIR.parent.parent
-HW_QUANT_V4_DIR = REPO_ROOT / "hw_quant" / "v4"
-if str(HW_QUANT_V4_DIR) not in sys.path:
-    sys.path.insert(0, str(HW_QUANT_V4_DIR))
+COMPAT_DIR = THIS_DIR / "_compat"
+if str(COMPAT_DIR) not in sys.path:
+    sys.path.insert(0, str(COMPAT_DIR))
 
 import fitq_syav_codecs as fq  # noqa: E402
 

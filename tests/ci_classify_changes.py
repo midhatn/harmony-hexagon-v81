@@ -145,8 +145,8 @@ def classify_changes(event_name: str, changed_files: Iterable[str]) -> Dict[str,
         ):
             return dict(ALL_ON)
 
-        # hw_quant/v4 and hw_quant/engram contain C headers included by dsp/ & formal contracts.
-        if f.startswith("hw_quant/v4/") or f.startswith("hw_quant/engram/"):
+        # hw_quant/engram contains C headers included by dsp/ & formal contracts.
+        if f.startswith("hw_quant/engram/"):
             return dict(ALL_ON)
 
         # Pure hw_quant Python packs/tests
@@ -164,14 +164,13 @@ def classify_changes(event_name: str, changed_files: Iterable[str]) -> Dict[str,
                 flags["run_hw_quant"] = True
             continue
 
-        # Host C11 pillars & embedded web UI; audio/ocr C ABI headers are parsed by hw_quant tests
+        # Host C11 pillars; audio/ocr C ABI headers are parsed by hw_quant tests
         # (e.g. src_audio/q4_audio_format.h, src_audio/q4_eager_duplex.h, src_ocr/q4_ocr.h).
         if (
             f.startswith("src/")
             or f.startswith("src_img/")
             or f.startswith("src_ocr/")
             or f.startswith("src_audio/")
-            or f.startswith("web/")
         ):
             flags["run_host"] = True
             flags["run_fuzz"] = True
@@ -205,7 +204,7 @@ def run_self_test() -> int:
         (
             "host_c_only_skips_dsp_and_hwquant",
             "pull_request",
-            ["src/http_server.c", "src_audio/q4_asr_cohere2.c", "web/index.html"],
+            ["src/http_server.c", "src_audio/q4_asr_cohere2.c"],
             {"run_host": True, "run_dsp": False, "run_hw_quant": False, "run_fuzz": True},
         ),
         (
@@ -221,9 +220,9 @@ def run_self_test() -> int:
             {"run_host": False, "run_dsp": False, "run_hw_quant": True, "run_fuzz": False},
         ),
         (
-            "hwquant_v4_header_fails_open_all",
+            "include_fitq_header_fails_open_all",
             "pull_request",
-            ["hw_quant/v4/q4_fitq_format.h"],
+            ["include/fitq_ref.h"],
             ALL_ON,
         ),
         (

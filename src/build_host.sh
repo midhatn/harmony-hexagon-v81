@@ -32,14 +32,24 @@ done
 
 mkdir -p "${BUILD_DIR}"
 
-# 1. Embed web/index.html into C11 const uint8_t[] header (preserve mtime if byte-identical!)
+# 1. Embed web/index.html (or minimal loopback stub if archived) into C11 header (preserve mtime!)
 if command -v python3 >/dev/null 2>&1; then
     python3 - "${WEB_HTML}" "${WEB_HDR}" <<'PYEOF'
 import os, sys
 src, dst = sys.argv[1], sys.argv[2]
-data = open(src, "rb").read()
+if os.path.isfile(src):
+    data = open(src, "rb").read()
+    src_desc = src
+else:
+    data = (
+        b"<!doctype html><html><head><meta charset=\"utf-8\">"
+        b"<title>Harmony q4-npu</title></head><body><h1>Harmony q4-npu</h1>"
+        b"<p>Local OpenAI-compatible API server (Qwen4-35B-A3B Hexagon v81).</p>"
+        b"</body></html>"
+    )
+    src_desc = "stub"
 parts = [
-    "/* Auto-generated from web/index.html - do not edit */\n",
+    "/* Auto-generated web UI stub/embed - do not edit */\n",
     "#ifndef Q4_WEB_INDEX_HEX_H\n#define Q4_WEB_INDEX_HEX_H\n",
     "#include <stddef.h>\n#include <stdint.h>\n",
     f"static const size_t q4_web_index_html_len = {len(data)}u;\n",
@@ -57,7 +67,7 @@ else:
     with open(tmp, "wb") as f:
         f.write(content)
     os.replace(tmp, dst)
-    print(f"[embed] {src} -> {dst} ({len(data)} bytes)")
+    print(f"[embed] {src_desc} -> {dst} ({len(data)} bytes)")
 PYEOF
 else
     echo "ERROR: python3 required to generate ${WEB_HDR} and track -MMD -MP deps" >&2

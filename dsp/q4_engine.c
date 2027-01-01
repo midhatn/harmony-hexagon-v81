@@ -12,7 +12,7 @@
 #include "q4_vtcm_layout.h"
 #include "q4_fitq_v81.h"
 #include "q4_lmhead_w2.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 
 #include <stdlib.h>
 #include <string.h>

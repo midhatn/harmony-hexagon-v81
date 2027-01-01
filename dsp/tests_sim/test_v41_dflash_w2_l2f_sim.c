@@ -40,7 +40,7 @@
 #include "q4_act_l1d.h"
 #include "q4_lmhead_w2.h"
 #ifdef __hexagon__
-#include "../../hw_quant/v4/fitq_ref.h"
+#include "fitq_ref.h"
 #endif
 
 #ifndef Q4_DF_FLAG_GATE_UP_INTERLEAVED_64

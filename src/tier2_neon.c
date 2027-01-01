@@ -28,7 +28,7 @@
 #include "q4_runtime.h"
 #include "q4_prewake.h"
 #include "thermal_guard.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 
 #include <errno.h>
 #include <math.h>

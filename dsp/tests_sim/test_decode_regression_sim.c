@@ -23,7 +23,7 @@
 #include "q4_act_l1d.h"
 #include "q4_lmhead_w2.h"
 #include "q4_dcvs.h"
-#include "../../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 
 extern void *memalign(size_t alignment, size_t size);
 

@@ -32,8 +32,8 @@
 #include "vk_spirv_blobs.h"
 #include "vk_pb_coop_spv.h"
 #include "vk_qsa_tile_spv.h"
-#include "../hw_quant/v4/fitq_ref.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq_ref.h"
+#include "fitq2_ref.h"
 
 #include <dlfcn.h>
 #include <errno.h>

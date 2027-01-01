@@ -33,8 +33,10 @@ import numpy as np
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
-if str(THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(THIS_DIR))
+COMPAT_DIR = THIS_DIR / "_compat"
+for _p in (str(THIS_DIR), str(COMPAT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import accuracy_quant_allocator as aqa  # noqa: E402
 import delta_kl_allocator as dka  # noqa: E402

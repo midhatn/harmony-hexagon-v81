@@ -48,7 +48,7 @@ static inline uint64_t read_pcycles(void) {
 #include "../../include/q4_ipc.h"
 #include "../q4_fitq_v81.h"
 #include "../hvx_fitq2_v81.h"
-#include "../../hw_quant/v4/fitq2_ref.h"
+#include "fitq2_ref.h"
 
 /* Minimal session stub matching q4_fitq_ops.c extern declarations. */
 struct q4_dsp_session {

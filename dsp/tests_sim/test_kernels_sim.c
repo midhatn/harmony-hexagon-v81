@@ -16,7 +16,7 @@
 #include "qsa_moonshot_hvx.h"
 #include "q4_act_l1d.h"
 #include "q4_fitq_v81.h"
-#include "../../hw_quant/v4/fitq_ref.h"
+#include "fitq_ref.h"
 
 static void w2a_quant_q8_g64_8h(const float *q_8x256, float scale, int8_t *qq, float *qd_sc) {
     for (uint32_t h = 0u; h < 8u; ++h) {

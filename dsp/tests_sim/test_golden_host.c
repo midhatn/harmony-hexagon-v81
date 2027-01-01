@@ -24,8 +24,8 @@
 #include "q4_smmu_quarantine.h"
 #include "q4_vtcm_layout.h"
 #include "qsa_moonshot_hvx.h"
-#include "../../hw_quant/v4/fitq_ref.h"
-#include "../../hw_quant/v4/fitq2_ref.h"
+#include "fitq_ref.h"
+#include "fitq2_ref.h"
 
 #include <stdio.h>
 #include <stdlib.h>

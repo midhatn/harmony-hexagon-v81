@@ -199,7 +199,7 @@ CODE_EXTENSIONS: Set[str] = {
 V20_SPDX_PREFIXES: Tuple[str, ...] = (
     "dsp_img/",
     "src_img/",
-    "hw_quant/v6/",
+    "hw_quant/v7/",
     "hw_quant/image/",
     "src/shaders/vk_pb_",
     "tests/run_v20_release_gate.py",
@@ -960,7 +960,7 @@ def parse_sim_output(name: str, arch: str, rc: int, output: str) -> CheckResult:
 def run_hw_quant_tests(repo_root: Path) -> List[CheckResult]:
     """Discover and execute hw_quant/{image,v6,ocr}/test_*.py with zero bytecode writes."""
     test_files: List[Path] = []
-    for sub in ("hw_quant/image", "hw_quant/v6", "hw_quant/ocr"):
+    for sub in ("hw_quant/image", "hw_quant/v7", "hw_quant/ocr"):
         d = repo_root / sub
         if d.is_dir():
             test_files.extend(sorted(d.glob("test_*.py")))

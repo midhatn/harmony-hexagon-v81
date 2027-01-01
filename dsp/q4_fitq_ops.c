@@ -15,8 +15,8 @@
 #include "hvx_math_v81.h"
 #include "q4_format.h"
 #include "q4_ipc.h"
-#include "../hw_quant/v4/fitq_ref.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq_ref.h"
+#include "fitq2_ref.h"
 
 #include <math.h>
 #include <stdatomic.h>

@@ -10,8 +10,8 @@
 #endif
 
 #include "q4_dsp_internal.h"
-#include "../hw_quant/v4/fitq_ref.h"
-#include "../hw_quant/v4/fitq2_ref.h"
+#include "fitq_ref.h"
+#include "fitq2_ref.h"
 #include <string.h>
 #include <math.h>
 
