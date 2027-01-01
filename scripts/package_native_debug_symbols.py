@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Harmony Contributors
 """Verify & deterministically package ARM64 Play Console native debug symbols.
 
-Inspects all 5 Play Store ARM64 JNI `.so` libraries alongside their companion
+Inspects all 6 Play Store ARM64 JNI `.so` libraries alongside their companion
 `llvm-objcopy --only-keep-debug` `.so.dbg` files, enforces:
   1. Shipped `.so` is ELF64 AArch64 ET_DYN, stripped of `.symtab` and all
      `.debug_*` sections, and carries a non-empty `.note.gnu.build-id`.
@@ -49,6 +49,11 @@ JNI_SYMBOL_TARGETS: Tuple[Tuple[str, str, str], ...] = (
         "libharmony_audio_engine.so",
         "src_audio/build/libharmony_audio_engine.so",
         "src_audio/build/symbols/arm64-v8a/libharmony_audio_engine.so.dbg",
+    ),
+    (
+        "libharmony_av_video_engine.so",
+        "src_audio/build/libharmony_av_video_engine.so",
+        "src_audio/build/symbols/arm64-v8a/libharmony_av_video_engine.so.dbg",
     ),
     (
         "libharmony_engine.so",

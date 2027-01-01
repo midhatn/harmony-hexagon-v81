@@ -81,6 +81,7 @@ jobs:
             HEXAGON_ARCH=v85 bash /work/dsp/build_dsp.sh all
             HEXAGON_ARCH=v81 bash /work/dsp_img/build_img_dsp.sh all
             HEXAGON_ARCH=v79 bash /work/dsp_img/build_img_dsp.sh all
+            HEXAGON_ARCH=v85 bash /work/dsp_img/build_img_dsp.sh all
 
             bash /work/src/build_host.sh android-jni
             bash /work/src/build_host.sh android
@@ -89,6 +90,7 @@ jobs:
             bash /work/src_ocr/build_ocr_host.sh android-jni
             bash /work/src_ocr/build_ocr_host.sh android
             bash /work/src_audio/build_audio.sh android-jni
+            bash /work/src_audio/build_audio.sh av-video-jni
             bash /work/src_audio/build_audio.sh android
             bash /work/src_reflex/build_reflex_host.sh android-jni
             bash /work/src_reflex/build_reflex_host.sh android
@@ -119,6 +121,7 @@ jobs:
             "dsp/build/libq4_dsp_skel_v85.so"
             "dsp_img/build/libq4_img_skel.so"
             "dsp_img/build/libq4_img_skel_v79.so"
+            "dsp_img/build/libq4_img_skel_v85.so"
             "src/build/libharmony_engine.so"
             "src/build/q4-npu"
             "src_img/build/libharmony_image_engine.so"
@@ -126,7 +129,9 @@ jobs:
             "src_ocr/build/libharmony_ocr_engine.so"
             "src_ocr/build/q4-ocr"
             "src_audio/build/libharmony_audio_engine.so"
+            "src_audio/build/libharmony_av_video_engine.so"
             "src_audio/build/q4-audio"
+            "src_audio/build/q4-av-video"
             "src_reflex/build/libharmony_reflex_engine.so"
             "src_reflex/build/q4-reflex"
           )

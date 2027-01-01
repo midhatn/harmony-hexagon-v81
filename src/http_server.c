@@ -594,6 +594,8 @@ typedef struct chat_req {
     bool                  has_reflex_override;
     bool                  reflex_override_val;
     bool                  preserve_thinking;
+    bool                  has_think_open_newline;
+    bool                  think_open_newline;
     q4_tool_def_t        *tools;
     size_t                n_tools;
     q4_tool_choice_kind_t tool_choice;
@@ -1535,6 +1537,12 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                     bool b = true;
                     if (j_parse_bool(&c, &b)) r->gp.think_eos_ban = b;
                     else j_skip_value(&c, 2);
+                } else if (strcmp(ck, "think_open_newline") == 0) {
+                    bool b = false;
+                    if (j_parse_bool(&c, &b)) {
+                        r->has_think_open_newline = true;
+                        r->think_open_newline     = b;
+                    } else j_skip_value(&c, 2);
                 } else {
                     j_skip_value(&c, 2);
                 }
@@ -1814,6 +1822,14 @@ static bool parse_chat_req_ex(const char *body, size_t len,
             bool b = true;
             if (j_parse_bool(&c, &b)) r->gp.think_eos_ban = b;
             else j_skip_value(&c, 1);
+        } else if (strcmp(key, "think_open_newline") == 0) {
+            bool b = false;
+            if (j_parse_bool(&c, &b)) {
+                if (!r->has_think_open_newline) {
+                    r->has_think_open_newline = true;
+                    r->think_open_newline     = b;
+                }
+            } else j_skip_value(&c, 1);
         } else if (strcmp(key, "loop_guard") == 0) {
             double d = 0.0;
             if (j_parse_number(&c, &d)) {
@@ -4052,10 +4068,12 @@ static int32_t encode_http_chat_ex(q4_tokenizer_t *tok, const chat_req_t *req,
 
     q4_chat_encode_opts_t eopts;
     q4_chat_encode_opts_default(&eopts);
-    eopts.has_reasoning_effort  = true;
-    eopts.reasoning_effort      = req->gp.think_effort;
-    eopts.preserve_thinking     = req->preserve_thinking;
-    eopts.add_generation_prompt = true;
+    eopts.has_reasoning_effort   = true;
+    eopts.reasoning_effort       = req->gp.think_effort;
+    eopts.preserve_thinking      = req->preserve_thinking;
+    eopts.has_think_open_newline = req->has_think_open_newline;
+    eopts.think_open_newline     = req->think_open_newline;
+    eopts.add_generation_prompt  = true;
     eopts.reorder_tool_results  = false; /* Already stably reordered before media harvest */
     eopts.tools                 = req->tools;
     eopts.n_tools               = req->n_tools;
@@ -7991,6 +8009,8 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     out->draft_tree            = req.gp.draft_tree;
     out->preserve_thinking     = req.preserve_thinking;
     out->think_eos_ban         = req.gp.think_eos_ban;
+    out->has_think_open_newline = req.has_think_open_newline;
+    out->think_open_newline     = req.think_open_newline;
     out->parse_error           = (!ok || req.img_error || req.parse_oom);
     chat_req_free(&req);
     return ok ? 0 : -1;

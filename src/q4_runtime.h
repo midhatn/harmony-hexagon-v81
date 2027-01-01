@@ -1092,8 +1092,10 @@ typedef struct q4_chat_encode_opts {
     size_t                      n_videos;
     /* vllm-ascend#29435: append tokenizer-encoded "\n" after trailing open <think>
      * when add_generation_prompt && effort != Q4_THINK_OFF. Appended at END of struct
-     * to preserve ABI offsets; defaults to false (also controlled by Q4_THINK_OPEN_NEWLINE). */
+     * to preserve ABI offsets; defaults to false (also controlled by Q4_THINK_OPEN_NEWLINE).
+     * When has_think_open_newline is true, think_open_newline overrides env/default in both directions. */
     bool                        think_open_newline;
+    bool                        has_think_open_newline;
 } q4_chat_encode_opts_t;
 
 void    q4_chat_encode_opts_default(q4_chat_encode_opts_t *opts);
@@ -6555,6 +6557,8 @@ typedef struct q4_http_chat_controls {
     uint64_t          vid_max_pixels;    /* #1476: resolved video pixel budget (0 = engine/mobile default) */
     bool              preserve_thinking; /* #1693 (Strata#4932): preserve_thinking JSON flag (def true) */
     bool              think_eos_ban;     /* #1693 (Strata#10013): mask EOS inside <think> (def true) */
+    bool              has_think_open_newline; /* vllm-ascend#29435: explicit think_open_newline override */
+    bool              think_open_newline;     /* vllm-ascend#29435: parsed value when has_think_open_newline */
 } q4_http_chat_controls_t;
 
 uint64_t q4_http_resolve_vid_max_pixels(bool has_video_max_px, uint64_t video_max_px,

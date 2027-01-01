@@ -40604,6 +40604,43 @@ static void test_v422_think_open_newline(void) {
                   "vllm-ascend#29435 q4_tok_apply_chat_template honors Q4_THINK_OPEN_NEWLINE=high_only with dynamic id=198");
             free(t_lo); free(t_hi);
             unsetenv("Q4_THINK_OPEN_NEWLINE");
+
+            /* Verify explicit has_think_open_newline overrides Q4_THINK_OPEN_NEWLINE in both directions */
+            q4_chat_encode_opts_t eo_force_off, eo_force_on;
+            q4_chat_encode_opts_default(&eo_force_off);
+            q4_chat_encode_opts_default(&eo_force_on);
+            eo_force_off.has_reasoning_effort   = true; eo_force_off.reasoning_effort = Q4_THINK_HIGH;
+            eo_force_off.has_think_open_newline = true; eo_force_off.think_open_newline = false;
+            eo_force_on.has_reasoning_effort    = true; eo_force_on.reasoning_effort = Q4_THINK_HIGH;
+            eo_force_on.has_think_open_newline  = true; eo_force_on.think_open_newline = true;
+            int32_t *fo_ids = NULL, *fn_ids = NULL;
+            setenv("Q4_THINK_OPEN_NEWLINE", "1", 1);
+            int32_t n_fo = q4_tok_encode_chat_ex(tok_198, mex, 1u, &eo_force_off, &fo_ids);
+            setenv("Q4_THINK_OPEN_NEWLINE", "0", 1);
+            int32_t n_fn = q4_tok_encode_chat_ex(tok_198, mex, 1u, &eo_force_on,  &fn_ids);
+            unsetenv("Q4_THINK_OPEN_NEWLINE");
+            CHECK(n_fo > 0 && fo_ids[n_fo - 1] == 262 &&
+                  n_fn == n_fo + 1 && fn_ids[n_fn - 2] == 262 && fn_ids[n_fn - 1] == 198,
+                  "vllm-ascend#29435 explicit has_think_open_newline overrides env in both directions");
+            free(fo_ids); free(fn_ids);
+
+            /* Verify HTTP /v1/chat/completions parses chat_template_kwargs.think_open_newline */
+            const char *j_nl_true =
+                "{\"model\":\"qwen4\",\"chat_template_kwargs\":{\"think_open_newline\":true},"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            const char *j_nl_false =
+                "{\"model\":\"qwen4\",\"chat_template_kwargs\":{\"think_open_newline\":false},"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            const char *j_nl_omit =
+                "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            q4_http_chat_controls_t c_t, c_f, c_o;
+            CHECK(q4_http_parse_chat_controls(j_nl_true,  strlen(j_nl_true),  NULL, &c_t) == 0 &&
+                  !c_t.parse_error && c_t.has_think_open_newline && c_t.think_open_newline &&
+                  q4_http_parse_chat_controls(j_nl_false, strlen(j_nl_false), NULL, &c_f) == 0 &&
+                  !c_f.parse_error && c_f.has_think_open_newline && !c_f.think_open_newline &&
+                  q4_http_parse_chat_controls(j_nl_omit,  strlen(j_nl_omit),  NULL, &c_o) == 0 &&
+                  !c_o.parse_error && !c_o.has_think_open_newline && !c_o.think_open_newline,
+                  "vllm-ascend#29435 HTTP /v1/chat/completions parses chat_template_kwargs.think_open_newline");
         }
 
         /* 2. Q4_THINK_OFF preserves exact <think></think> (zero trailing \n even when enabled) */
