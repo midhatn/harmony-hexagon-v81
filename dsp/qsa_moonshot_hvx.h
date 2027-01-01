@@ -3774,7 +3774,7 @@ static inline int qsa_m_topk_cand_worse(uint32_t uk_a, uint32_t blk_a,
     return (uk_a < uk_b) || (uk_a == uk_b && blk_a > blk_b);
 }
 
-static __attribute__((noinline, unused)) uint32_t qsa_m_topk_emit_exact_bounded_heap(
+static __attribute__((noinline, cold, unused)) uint32_t qsa_m_topk_emit_exact_bounded_heap(
     const float *in_scores, const uint32_t *in_blks, uint32_t n, uint32_t k_cap,
     float *out_scores, uint32_t *out_blks) {
     uint32_t h_uk[516];
@@ -3818,33 +3818,12 @@ static __attribute__((noinline, unused)) uint32_t qsa_m_topk_emit_exact_bounded_
     return hsz;
 }
 
-/* K6 (MobiInfer#391/#601/#806): Exact 2-Bit HVX Top-K (k16/k32, BR_MAX=32) + Pairwise vdeal
- * Dual-Threshold Mask Emitter! Selects EXACT top k_cap (<= 516) items from (in_scores, in_blks)
- * with 100% BIT-EXACT tie-breaking (score DESC, blk ASC, -0.0f==+0.0f, NaN rejected).
- * qsa-hisparse #6: Enforces n <= Q4_QSA_FAST_TOPK_MAX_N (4096) and scratch_cap_u32 bounds,
- * falling back seamlessly to qsa_m_topk_emit_exact_bounded_heap with 0 buffer overflow! */
-static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact_ex(
+static __attribute__((noinline, unused)) uint32_t qsa_m_topk_emit_exact_hvx_core(
     const float *in_scores, const uint32_t *in_blks, uint32_t n, uint32_t k_cap,
     uint32_t *scratch_u32, size_t scratch_cap_u32,
     float *out_scores, uint32_t *out_blks) {
-    if (!in_scores || !in_blks || !out_scores || !out_blks || n == 0u || k_cap == 0u) {
-        return 0u;
-    }
-    if (k_cap > 516u) k_cap = 516u;
-    if (n <= k_cap) {
-        memcpy(out_scores, in_scores, (size_t)n * sizeof(float));
-        memcpy(out_blks,   in_blks,   (size_t)n * sizeof(uint32_t));
-        return n;
-    }
-
-    const size_t n_pad64  = ((size_t)n + 63u) & ~(size_t)63u;
-    const size_t min_need = n_pad64 + 1548u;
-    if (!scratch_u32 || n > Q4_QSA_FAST_TOPK_MAX_N || scratch_cap_u32 < min_need) {
-        return qsa_m_topk_emit_exact_bounded_heap(in_scores, in_blks, n, k_cap,
-                                                  out_scores, out_blks);
-    }
-
 #if defined(__hexagon__) && defined(__HVX__) && (__HVX_LENGTH__ == 128)
+    const size_t n_pad64    = ((size_t)n + 63u) & ~(size_t)63u;
     const size_t k16_u32    = n_pad64 >> 1;
     uint32_t    *ukey_scr   = scratch_u32;
     /* k16 is only live when stop_bit >= 16 (bracket <= 32 lives on stack); if stop_bit < 0
@@ -3937,6 +3916,38 @@ static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact_ex(
     }
     return n_out;
 #endif
+}
+
+/* K6 (MobiInfer#391/#601/#806): Exact 2-Bit HVX Top-K (k16/k32, BR_MAX=32) + Pairwise vdeal
+ * Dual-Threshold Mask Emitter! Selects EXACT top k_cap (<= 516) items from (in_scores, in_blks)
+ * with 100% BIT-EXACT tie-breaking (score DESC, blk ASC, -0.0f==+0.0f, NaN rejected).
+ * qsa-hisparse #6: Enforces n <= Q4_QSA_FAST_TOPK_MAX_N (4096) and scratch_cap_u32 bounds,
+ * falling back seamlessly to qsa_m_topk_emit_exact_bounded_heap with 0 buffer overflow!
+ * Dispatches through out-of-line helpers so Hexagon LLVM keeps a single forward epilogue
+ * with zero backward jump edges across v79/v81/v85. */
+static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact_ex(
+    const float *in_scores, const uint32_t *in_blks, uint32_t n, uint32_t k_cap,
+    uint32_t *scratch_u32, size_t scratch_cap_u32,
+    float *out_scores, uint32_t *out_blks) {
+    if (__builtin_expect(!in_scores || !in_blks || !out_scores || !out_blks || n == 0u || k_cap == 0u, 0)) {
+        return 0u;
+    }
+    if (k_cap > 516u) k_cap = 516u;
+    if (__builtin_expect(n <= k_cap, 0)) {
+        memcpy(out_scores, in_scores, (size_t)n * sizeof(float));
+        memcpy(out_blks,   in_blks,   (size_t)n * sizeof(uint32_t));
+        return n;
+    }
+
+    const size_t n_pad64  = ((size_t)n + 63u) & ~(size_t)63u;
+    const size_t min_need = n_pad64 + 1548u;
+    if (__builtin_expect(!scratch_u32 || n > Q4_QSA_FAST_TOPK_MAX_N || scratch_cap_u32 < min_need, 0)) {
+        return qsa_m_topk_emit_exact_bounded_heap(in_scores, in_blks, n, k_cap,
+                                                  out_scores, out_blks);
+    }
+    return qsa_m_topk_emit_exact_hvx_core(in_scores, in_blks, n, k_cap,
+                                          scratch_u32, scratch_cap_u32,
+                                          out_scores, out_blks);
 }
 
 static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact(
