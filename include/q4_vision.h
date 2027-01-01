@@ -377,26 +377,35 @@ static inline uint64_t q4_vis_align_up_u64(uint64_t v, uint64_t align) {
     return (v + (align - 1ULL)) & ~(align - 1ULL);
 }
 
-/* Bytes required for one outer row of `row_elems` elements in `dtype`. */
-static inline uint32_t q4_vis_row_bytes(uint32_t dtype, uint32_t row_elems) {
+/* Overflow-safe 64-bit byte size for one outer row of `row_elems` elements in `dtype`. */
+static inline uint64_t q4_vis_row_bytes_u64(uint32_t dtype, uint32_t row_elems) {
+    if (row_elems == 0u) return 0ULL;
+    const uint64_t n = (uint64_t)row_elems;
     switch (dtype) {
         case Q4_VDT_F32:
-            return row_elems * 4u;
+            return n * 4ULL;
         case Q4_VDT_F16:
         case Q4_VDT_BF16:
-            return row_elems * 2u;
+            return n * 2ULL;
         case Q4_VDT_Q8_0: {
-            uint32_t nblk = (row_elems + (Q4_VIS_Q8_0_BLOCK_ELEMS - 1u))
-                          / Q4_VIS_Q8_0_BLOCK_ELEMS;
-            return nblk * Q4_VIS_Q8_0_BLOCK_BYTES;
+            uint64_t nblk = (n + ((uint64_t)Q4_VIS_Q8_0_BLOCK_ELEMS - 1ULL))
+                          / (uint64_t)Q4_VIS_Q8_0_BLOCK_ELEMS;
+            return nblk * (uint64_t)Q4_VIS_Q8_0_BLOCK_BYTES;
         }
         case Q4_VDT_Q8_ROW: {
-            uint32_t raw = 4u + row_elems;
-            return (raw + (Q4_VIS_Q8_ROW_ALIGN - 1u)) & ~(Q4_VIS_Q8_ROW_ALIGN - 1u);
+            uint64_t raw = 4ULL + n;
+            return (raw + ((uint64_t)Q4_VIS_Q8_ROW_ALIGN - 1ULL))
+                 & ~((uint64_t)Q4_VIS_Q8_ROW_ALIGN - 1ULL);
         }
         default:
-            return 0u;
+            return 0ULL;
     }
+}
+
+/* Bytes required for one outer row of `row_elems` elements in `dtype` (0 on overflow/invalid). */
+static inline uint32_t q4_vis_row_bytes(uint32_t dtype, uint32_t row_elems) {
+    uint64_t b = q4_vis_row_bytes_u64(dtype, row_elems);
+    return (b > (uint64_t)UINT32_MAX) ? 0u : (uint32_t)b;
 }
 
 /*

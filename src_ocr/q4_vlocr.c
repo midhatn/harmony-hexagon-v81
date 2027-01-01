@@ -4873,12 +4873,16 @@ int q4_vlocr_open(const char *q4vo_path,
         if (eng->tok_count > 0u && eng->tok_offsets && eng->tok_blob) {
             static const char k_im_end[] = "<|im_end|>";
             const size_t k_len = sizeof(k_im_end) - 1u;
+            const bool tok_table_pruned = (eng->pruned_to_canon != NULL &&
+                                           eng->canon_to_pruned != NULL &&
+                                           eng->hdr.pruned_vocab_size < eng->hdr.vocab_size &&
+                                           eng->tok_count == eng->hdr.pruned_vocab_size);
             for (uint32_t ti = 0u; ti < eng->tok_count; ti++) {
                 const uint32_t o0 = eng->tok_offsets[ti];
                 const uint32_t o1 = eng->tok_offsets[ti + 1u];
                 if ((size_t)(o1 - o0) == k_len &&
                     memcmp(eng->tok_blob + o0, k_im_end, k_len) == 0) {
-                    const int32_t cid = (eng->pruned_to_canon && ti < eng->hdr.pruned_vocab_size)
+                    const int32_t cid = tok_table_pruned
                                       ? (int32_t)eng->pruned_to_canon[ti]
                                       : (int32_t)ti;
                     eng->resolved_im_end_token_id = cid;
@@ -5301,7 +5305,17 @@ const char *q4_vlocr_token_piece(const q4_vlocr_engine_t *eng,
                                  size_t *out_len) {
     if (out_len) *out_len = 0u;
     if (!eng || !eng->tok_blob || !eng->tok_offsets || token_id < 0) return NULL;
-    const uint32_t tid = (uint32_t)token_id;
+    uint32_t tid = (uint32_t)token_id;
+    const bool tok_table_pruned = (eng->pruned_to_canon != NULL &&
+                                   eng->canon_to_pruned != NULL &&
+                                   eng->hdr.pruned_vocab_size < eng->hdr.vocab_size &&
+                                   eng->tok_count == eng->hdr.pruned_vocab_size);
+    if (tok_table_pruned) {
+        if (tid >= eng->hdr.vocab_size) return NULL;
+        const int32_t pid = eng->canon_to_pruned[tid];
+        if (pid < 0) return NULL;
+        tid = (uint32_t)pid;
+    }
     if (tid >= eng->tok_count) return NULL;
     const uint32_t s = eng->tok_offsets[tid];
     const uint32_t e = eng->tok_offsets[tid + 1u];
@@ -5837,6 +5851,7 @@ typedef struct vl_vit_attn_job {
     uint32_t     q_groups;
     uint32_t     x86_caps;
     float        scale;
+    _Atomic int  oom_err;
 } vl_vit_attn_job_t;
 
 #if defined(__aarch64__)
@@ -6384,7 +6399,7 @@ static void vl_vit_attn_4q_tile_scalar(const float *q0, const float *q1,
 #endif
 
 static void vl_vit_flash_attn_dyn_worker(void *arg, uint32_t task_idx) {
-    const vl_vit_attn_job_t *j = (const vl_vit_attn_job_t *)arg;
+    vl_vit_attn_job_t *j = (vl_vit_attn_job_t *)arg;
     const uint32_t h  = task_idx / j->q_groups;
     const uint32_t qg = task_idx % j->q_groups;
     const uint32_t i0 = qg * j->q_blk;
@@ -6403,7 +6418,10 @@ static void vl_vit_flash_attn_dyn_worker(void *arg, uint32_t task_idx) {
 
     float o_stack[4u * 128u];
     float *o_buf = (HD <= 128u) ? o_stack : (float *)malloc((size_t)4u * HD * sizeof(float));
-    if (!o_buf) return;
+    if (!o_buf) {
+        atomic_store_explicit(&j->oom_err, 1, memory_order_release);
+        return;
+    }
 
     /* 4-query register-tiled main loop */
     uint32_t i = i0;
@@ -7044,11 +7062,16 @@ static int vl_encode_rgba_ex(q4_vlocr_engine_t *eng,
             const uint32_t q_blk    = (N >= 64u) ? 32u : N;
             const uint32_t q_groups = (N + q_blk - 1u) / q_blk;
             const uint32_t n_tasks  = H * q_groups;
-            vl_vit_attn_job_t aj = { Q_h, K_h, V_h, hbuf, N, D, H, HD, q_blk, q_groups, vit_x86_caps, 1.0f / sqrtf((float)HD) };
+            vl_vit_attn_job_t aj = { Q_h, K_h, V_h, hbuf, N, D, H, HD, q_blk, q_groups, vit_x86_caps, 1.0f / sqrtf((float)HD), 0 };
+            atomic_init(&aj.oom_err, 0);
             if (eng->pool && n_tasks >= 2u && N >= 8u) {
                 q4_ocr_tpool_run_dyn(eng->pool, n_tasks, vl_vit_flash_attn_dyn_worker, &aj);
             } else {
                 for (uint32_t t = 0u; t < n_tasks; t++) vl_vit_flash_attn_dyn_worker(&aj, t);
+            }
+            if (atomic_load_explicit(&aj.oom_err, memory_order_acquire) != 0) {
+                rc = Q4_VLOCR_ERR_OOM;
+                goto done;
             }
         }
 
@@ -7894,17 +7917,21 @@ typedef struct vl_gqa_prefill_job {
     uint32_t     NQ, NKV, GQA_G, HD, q_stride, q_rows;
     float        attn_scale;
     bool         kv_fp16, gqa_g;
+    _Atomic int  oom_err;
 } vl_gqa_prefill_job_t;
 
 static void vl_gqa_prefill_worker(void *arg, uint32_t task_idx) {
-    const vl_gqa_prefill_job_t *j = (const vl_gqa_prefill_job_t *)arg;
+    vl_gqa_prefill_job_t *j = (vl_gqa_prefill_job_t *)arg;
     const uint32_t t    = task_idx / j->NQ;
     const uint32_t qh   = task_idx % j->NQ;
     const uint32_t n_kv = j->base_pos + t + 1u;
 
     float scores_stack[1024];
     float *scores = (n_kv <= 1024u) ? scores_stack : (float *)malloc((size_t)n_kv * sizeof(float));
-    if (!scores) return;
+    if (!scores) {
+        atomic_store_explicit(&j->oom_err, 1, memory_order_release);
+        return;
+    }
     vl_gqa_attend_head(j->ls, j->kv_fp16, j->gqa_g, j->NKV, j->HD,
                        qh / j->GQA_G, n_kv, j->attn_scale,
                        j->gqa_q + (size_t)t * j->q_rows + (size_t)qh * j->q_stride,
@@ -8143,13 +8170,19 @@ static int vl_llm_prefill_chunk(q4_vlocr_engine_t *eng,
             vl_gqa_prefill_job_t pj = {
                 ls, ws->gqa_q, ws->gqa_o, base_pos,
                 NQ, NKV, GQA_G, HD, q_stride, q_rows, attn_scale,
-                eng->opts.kv_fp16, gqa_g
+                eng->opts.kv_fp16, gqa_g, 0
             };
+            atomic_init(&pj.oom_err, 0);
             const uint32_t n_tasks = B * NQ;
             if (eng->pool && n_tasks >= 2u) {
                 q4_ocr_tpool_run_dyn(eng->pool, n_tasks, vl_gqa_prefill_worker, &pj);
             } else {
                 for (uint32_t ti = 0u; ti < n_tasks; ti++) vl_gqa_prefill_worker(&pj, ti);
+            }
+            if (atomic_load_explicit(&pj.oom_err, memory_order_acquire) != 0) {
+                free(chunk_cos);
+                free(chunk_sin);
+                return Q4_VLOCR_ERR_OOM;
             }
 
             vl_linear_mt(eng->pool, ws->gqa_o, lw->gqa_o.qtype, lw->gqa_o.data, NULL, ws->x, B, H, NQ * HD, true, VL_ACT_NONE);

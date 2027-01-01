@@ -2070,7 +2070,7 @@ int q4_tier2_gpu_vk_qsa_plan_tile(uint32_t m_tokens,
         uint32_t target_sp = (m_tokens == 1u)
                            ? ((n_kv >= 2048u) ? 32u : ((n_kv >= 512u) ? 16u : 8u))
                            : ((m_tokens <= 4u) ? 16u : 8u);
-        uint32_t max_by_nkv = (n_kv + 63u) / 64u;
+        uint32_t max_by_nkv = ((n_kv - 1u) / 64u) + 1u;
         if (max_by_nkv < 1u) max_by_nkv = 1u;
         if (target_sp > max_by_nkv) target_sp = max_by_nkv;
         if (target_sp > Q4_VK_QSA_MAX_SPLITS) target_sp = Q4_VK_QSA_MAX_SPLITS;
@@ -2100,7 +2100,10 @@ int q4_tier2_gpu_vk_qsa_plan_tile(uint32_t m_tokens,
 
     /* Prefill (M > 8): Stage packed FP16 K+V chunk ONCE into on-chip GMEM (2048 B/KV-tok),
      * plus running (m, l) state when multi-chunk (N_kv > tile_kv). */
-    const uint32_t ml_bytes = qvk_align64(m_tokens * Q4_QSA_HEADS_Q * 2u * (uint32_t)sizeof(float));
+    const uint64_t ml_raw64   = (uint64_t)m_tokens * (uint64_t)Q4_QSA_HEADS_Q * 2ULL * (uint64_t)sizeof(float);
+    const uint64_t ml_bytes64 = (ml_raw64 <= (uint64_t)UINT32_MAX - 63ULL)
+                              ? ((ml_raw64 + 63ULL) & ~63ULL)
+                              : ((uint64_t)UINT32_MAX + 1ULL);
     static const uint32_t kCands[6] = { 4096u, 2048u, 1024u, 512u, 256u, 128u };
     uint32_t chosen_tkv = 0u;
     for (uint32_t ci = 0u; ci < 6u; ci++) {
@@ -2108,8 +2111,8 @@ int q4_tier2_gpu_vk_qsa_plan_tile(uint32_t m_tokens,
         if (tkv > n_kv) tkv = n_kv;
         if (tkv == 0u) continue;
         const uint32_t kv_b = qvk_align64(tkv * Q4_QSA_HEADS_KV * Q4_QSA_HEAD_DIM * 2u * 2u);
-        const uint32_t nc   = (n_kv + tkv - 1u) / tkv;
-        const uint64_t need = (uint64_t)kv_b + ((nc > 1u) ? (uint64_t)ml_bytes : 0ULL);
+        const uint32_t nc   = ((n_kv - 1u) / tkv) + 1u;
+        const uint64_t need = (uint64_t)kv_b + ((nc > 1u) ? ml_bytes64 : 0ULL);
         if (need <= (uint64_t)eff_slab) {
             chosen_tkv = tkv;
             break;
@@ -2118,14 +2121,14 @@ int q4_tier2_gpu_vk_qsa_plan_tile(uint32_t m_tokens,
     if (chosen_tkv == 0u) return -3;
 
     const uint32_t kv_b = qvk_align64(chosen_tkv * Q4_QSA_HEADS_KV * Q4_QSA_HEAD_DIM * 2u * 2u);
-    const uint32_t nc   = (n_kv + chosen_tkv - 1u) / chosen_tkv;
+    const uint32_t nc   = ((n_kv - 1u) / chosen_tkv) + 1u;
     out->use_splitkv      = false;
     out->n_splits         = 1u;
     out->tile_kv          = chosen_tkv;
     out->n_chunks         = nc;
     out->kv_tile_bytes    = kv_b;
     out->aux_off_bytes    = kv_b;
-    out->aux_bytes        = (nc > 1u) ? ml_bytes : 0u;
+    out->aux_bytes        = (nc > 1u) ? (uint32_t)ml_bytes64 : 0u;
     out->total_tile_bytes = kv_b + out->aux_bytes;
     return 0;
 }
@@ -3307,6 +3310,29 @@ static void qvk_save_pipe_cache_if_dirty(q4_tier2_gpu_vk_t *vk,
     vk->pipe_cache_dirty = false;
 }
 
+static void qvk_destroy_dp4a_pipelines(q4_tier2_gpu_vk_t *vk) {
+    if (!vk || !vk->dev) return;
+    if (vk->DestroyPipeline) {
+        if (vk->p_quant_x)      vk->DestroyPipeline(vk->dev, vk->p_quant_x, NULL);
+        if (vk->p_swiglu_quant) vk->DestroyPipeline(vk->dev, vk->p_swiglu_quant, NULL);
+        if (vk->p_down_epi)     vk->DestroyPipeline(vk->dev, vk->p_down_epi, NULL);
+        if (vk->p_reduce_y)     vk->DestroyPipeline(vk->dev, vk->p_reduce_y, NULL);
+        for (int c = 0; c < 4; c++) {
+            for (int n = 0; n < 4; n++) {
+                if (vk->p_gu[c][n])   vk->DestroyPipeline(vk->dev, vk->p_gu[c][n], NULL);
+                if (vk->p_down[c][n]) vk->DestroyPipeline(vk->dev, vk->p_down[c][n], NULL);
+                vk->p_gu[c][n]   = VK_NULL_HANDLE;
+                vk->p_down[c][n] = VK_NULL_HANDLE;
+            }
+        }
+    }
+    vk->p_quant_x        = VK_NULL_HANDLE;
+    vk->p_swiglu_quant   = VK_NULL_HANDLE;
+    vk->p_down_epi       = VK_NULL_HANDLE;
+    vk->p_reduce_y       = VK_NULL_HANDLE;
+    vk->dp4a_pipes_ready = false;
+}
+
 static bool qvk_ensure_dp4a_pipelines(q4_tier2_gpu_vk_t *vk) {
     if (!vk || !vk->dev || !vk->pipe_layout) return false;
     if (vk->dp4a_pipes_ready) return true;
@@ -3328,6 +3354,8 @@ static bool qvk_ensure_dp4a_pipelines(q4_tier2_gpu_vk_t *vk) {
         qvk_build_module_pipelines(vk, spv_vk_fitq_down_t4,   sizeof(spv_vk_fitq_down_t4),   true, vk->p_down[3]) != 0 ||
         qvk_build_module_pipelines(vk, ep_spv, ep_sz, false, &vk->p_down_epi) != 0 ||
         qvk_build_module_pipelines(vk, spv_vk_fitq_reduce_y, sizeof(spv_vk_fitq_reduce_y), false, &vk->p_reduce_y) != 0) {
+        /* Destroy any partially created pipelines so retry never leaks handles (VUID-05137). */
+        qvk_destroy_dp4a_pipelines(vk);
         return false;
     }
     vk->dp4a_pipes_ready = true;
@@ -3709,18 +3737,7 @@ static void qvk_destroy_impl(void *impl) {
         if (vk->io_mem && vk->FreeMemory)         vk->FreeMemory(vk->dev, vk->io_mem, NULL);
         if (vk->io_buf && vk->DestroyBuffer)      vk->DestroyBuffer(vk->dev, vk->io_buf, NULL);
 
-        if (vk->DestroyPipeline) {
-            if (vk->p_quant_x)      vk->DestroyPipeline(vk->dev, vk->p_quant_x, NULL);
-            if (vk->p_swiglu_quant) vk->DestroyPipeline(vk->dev, vk->p_swiglu_quant, NULL);
-            if (vk->p_down_epi)     vk->DestroyPipeline(vk->dev, vk->p_down_epi, NULL);
-            if (vk->p_reduce_y)     vk->DestroyPipeline(vk->dev, vk->p_reduce_y, NULL);
-            for (int c = 0; c < 4; c++) {
-                for (int n = 0; n < 4; n++) {
-                    if (vk->p_gu[c][n])   vk->DestroyPipeline(vk->dev, vk->p_gu[c][n], NULL);
-                    if (vk->p_down[c][n]) vk->DestroyPipeline(vk->dev, vk->p_down[c][n], NULL);
-                }
-            }
-        }
+        qvk_destroy_dp4a_pipelines(vk);
         if (vk->pipe_layout && vk->DestroyPipelineLayout) vk->DestroyPipelineLayout(vk->dev, vk->pipe_layout, NULL);
         qvk_save_pipe_cache_if_dirty(vk, false, false);
         if (vk->pipe_cache  && vk->DestroyPipelineCache)  vk->DestroyPipelineCache(vk->dev, vk->pipe_cache, NULL);
@@ -4758,8 +4775,9 @@ static int qvk_wait_and_accum_impl(void *impl, float *y_out, uint32_t batch_k) {
     if (!vk || !vk->has_inflight) return -1;
     vk->has_inflight = false;
     if (vk->inflight_pairs == 0u) return 0;
-    if (!y_out) return -1;
 
+    /* Always wait on timeline semaphore / fence before returning (even if y_out == NULL)
+     * so subsequent submits/cleanup never reuse an in-flight cmdbuf or fence. */
     VkResult wr = VK_SUCCESS;
     if (vk->has_timeline_sem && vk->tl_sem != VK_NULL_HANDLE) {
         uint64_t cur = 0ULL;
@@ -4786,8 +4804,14 @@ static int qvk_wait_and_accum_impl(void *impl, float *y_out, uint32_t batch_k) {
     }
 
     if (wr != VK_SUCCESS) {
-        /* Guardrail G6 (llama.cpp#30649): NEVER call vkGetDeviceFaultInfoEXT! */
-        if (wr == VK_ERROR_DEVICE_LOST) vk->device_lost = true;
+        /* Guardrail G6 (llama.cpp#30649): NEVER call vkGetDeviceFaultInfoEXT!
+         * Fail closed on ANY wait failure (including VK_TIMEOUT / VK_ERROR_DEVICE_LOST). */
+        vk->device_lost = true;
+        atomic_fetch_add_explicit(&vk->stat_fallbacks, 1ULL, memory_order_relaxed);
+        return -1;
+    }
+
+    if (!y_out) {
         atomic_fetch_add_explicit(&vk->stat_fallbacks, 1ULL, memory_order_relaxed);
         return -1;
     }
@@ -6204,8 +6228,9 @@ static int qvk_wait_pass_b_impl(void *impl) {
     }
 
     if (wr != VK_SUCCESS) {
-        /* Guardrail G6: NEVER call vkGetDeviceFaultInfoEXT! */
-        if (wr == VK_ERROR_DEVICE_LOST) vk->device_lost = true;
+        /* Guardrail G6: NEVER call vkGetDeviceFaultInfoEXT!
+         * Fail closed on ANY wait failure (including VK_TIMEOUT / VK_ERROR_DEVICE_LOST). */
+        vk->device_lost = true;
         atomic_fetch_add_explicit(&vk->stat_fallbacks, 1ULL, memory_order_relaxed);
         return -1;
     }
@@ -6920,6 +6945,8 @@ static bool qvk_run_pb_v2_int8_selftest(q4_tier2_gpu_vk_t *vk,
     memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
 
     bool ok = false;
+    bool submitted = false;
+    VkResult sr = VK_ERROR_UNKNOWN;
     if (!vk->io_coherent && vk->FlushMappedMemoryRanges) {
         VkMappedMemoryRange rng;
         memset(&rng, 0, sizeof(rng));
@@ -6983,7 +7010,6 @@ static bool qvk_run_pb_v2_int8_selftest(q4_tier2_gpu_vk_t *vk,
                 si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 si.commandBufferCount = 1u;
                 si.pCommandBuffers    = &vk->cmd;
-                VkResult sr = VK_ERROR_UNKNOWN;
                 if (vk->has_timeline_sem && vk->tl_sem != VK_NULL_HANDLE) {
                     uint64_t next_val = vk->tl_val + 1ULL;
                     VkTimelineSemaphoreSubmitInfo tsi;
@@ -6996,6 +7022,7 @@ static bool qvk_run_pb_v2_int8_selftest(q4_tier2_gpu_vk_t *vk,
                     si.pSignalSemaphores          = &vk->tl_sem;
                     sr = vk->QueueSubmit(vk->queue, 1u, &si, VK_NULL_HANDLE);
                     if (sr == VK_SUCCESS) {
+                        submitted  = true;
                         vk->tl_val = next_val;
                         VkSemaphoreWaitInfo swi;
                         memset(&swi, 0, sizeof(swi));
@@ -7009,8 +7036,12 @@ static bool qvk_run_pb_v2_int8_selftest(q4_tier2_gpu_vk_t *vk,
                     (void)vk->ResetFences(vk->dev, 1u, &vk->fence);
                     sr = vk->QueueSubmit(vk->queue, 1u, &si, vk->fence);
                     if (sr == VK_SUCCESS) {
+                        submitted = true;
                         sr = vk->WaitForFences(vk->dev, 1u, &vk->fence, VK_TRUE, 10000000000ULL);
                     }
+                }
+                if (sr == VK_ERROR_DEVICE_LOST || (submitted && sr != VK_SUCCESS)) {
+                    vk->device_lost = true;
                 }
                 if (sr == VK_SUCCESS) {
                     if (!vk->io_coherent && vk->InvalidateMappedMemoryRanges) {
@@ -7029,12 +7060,19 @@ static bool qvk_run_pb_v2_int8_selftest(q4_tier2_gpu_vk_t *vk,
         }
     }
 
-    memset(vk->io_map + vk->io_off_fxin,  0, need_fxin);
-    memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
-    memset(vk->io_map + vk->io_off_fmeta, 0, need_fmeta);
+    if (!submitted || sr == VK_SUCCESS) {
+        memset(vk->io_map + vk->io_off_fxin,  0, need_fxin);
+        memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
+        memset(vk->io_map + vk->io_off_fmeta, 0, need_fmeta);
+    }
     free(c_ref);
-    if (owned_copy_pipe && vk->DestroyPipeline) {
-        vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+    if (owned_copy_pipe) {
+        if (!submitted || sr == VK_SUCCESS) {
+            if (vk->DestroyPipeline) vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+        } else if (vk->pb_p_audit_copy == VK_NULL_HANDLE) {
+            /* Retain bound pipeline until device teardown (VUID-vkDestroyPipeline-pipeline-00765). */
+            vk->pb_p_audit_copy = copy_pipe;
+        }
     }
     return ok;
 }
@@ -7114,6 +7152,8 @@ static bool qvk_run_pb_v2_int8_fq2_selftest(q4_tier2_gpu_vk_t *vk,
     memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
 
     bool ok = false;
+    bool submitted = false;
+    VkResult sr = VK_ERROR_UNKNOWN;
     if (!vk->io_coherent && vk->FlushMappedMemoryRanges) {
         VkMappedMemoryRange rng;
         memset(&rng, 0, sizeof(rng));
@@ -7178,7 +7218,6 @@ static bool qvk_run_pb_v2_int8_fq2_selftest(q4_tier2_gpu_vk_t *vk,
                 si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 si.commandBufferCount = 1u;
                 si.pCommandBuffers    = &vk->cmd;
-                VkResult sr = VK_ERROR_UNKNOWN;
                 if (vk->has_timeline_sem && vk->tl_sem != VK_NULL_HANDLE) {
                     uint64_t next_val = vk->tl_val + 1ULL;
                     VkTimelineSemaphoreSubmitInfo tsi;
@@ -7191,6 +7230,7 @@ static bool qvk_run_pb_v2_int8_fq2_selftest(q4_tier2_gpu_vk_t *vk,
                     si.pSignalSemaphores          = &vk->tl_sem;
                     sr = vk->QueueSubmit(vk->queue, 1u, &si, VK_NULL_HANDLE);
                     if (sr == VK_SUCCESS) {
+                        submitted  = true;
                         vk->tl_val = next_val;
                         VkSemaphoreWaitInfo swi;
                         memset(&swi, 0, sizeof(swi));
@@ -7204,8 +7244,12 @@ static bool qvk_run_pb_v2_int8_fq2_selftest(q4_tier2_gpu_vk_t *vk,
                     (void)vk->ResetFences(vk->dev, 1u, &vk->fence);
                     sr = vk->QueueSubmit(vk->queue, 1u, &si, vk->fence);
                     if (sr == VK_SUCCESS) {
+                        submitted = true;
                         sr = vk->WaitForFences(vk->dev, 1u, &vk->fence, VK_TRUE, 10000000000ULL);
                     }
+                }
+                if (sr == VK_ERROR_DEVICE_LOST || (submitted && sr != VK_SUCCESS)) {
+                    vk->device_lost = true;
                 }
                 if (sr == VK_SUCCESS) {
                     if (!vk->io_coherent && vk->InvalidateMappedMemoryRanges) {
@@ -7224,12 +7268,19 @@ static bool qvk_run_pb_v2_int8_fq2_selftest(q4_tier2_gpu_vk_t *vk,
         }
     }
 
-    memset(vk->io_map + vk->io_off_fxin,  0, need_fxin);
-    memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
-    memset(vk->io_map + vk->io_off_fmeta, 0, need_fmeta);
+    if (!submitted || sr == VK_SUCCESS) {
+        memset(vk->io_map + vk->io_off_fxin,  0, need_fxin);
+        memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
+        memset(vk->io_map + vk->io_off_fmeta, 0, need_fmeta);
+    }
     free(c_ref);
-    if (owned_copy_pipe && vk->DestroyPipeline) {
-        vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+    if (owned_copy_pipe) {
+        if (!submitted || sr == VK_SUCCESS) {
+            if (vk->DestroyPipeline) vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+        } else if (vk->pb_p_audit_copy == VK_NULL_HANDLE) {
+            /* Retain bound pipeline until device teardown (VUID-vkDestroyPipeline-pipeline-00765). */
+            vk->pb_p_audit_copy = copy_pipe;
+        }
     }
     return ok;
 }
@@ -7897,7 +7948,8 @@ static int qvk_qsa_exec_on_slab(q4_tier2_gpu_vk_t *vk,
     VkResult wr = vk->WaitForFences(vk->dev, 1u, &vk->fence, VK_TRUE, 15000000000ULL);
     const uint64_t tw1 = q4_now_ns();
     if (wr != VK_SUCCESS) {
-        if (wr == VK_ERROR_DEVICE_LOST) vk->device_lost = true;
+        /* Fail closed on ANY wait failure (including VK_TIMEOUT / VK_ERROR_DEVICE_LOST). */
+        vk->device_lost = true;
         return -8;
     }
 
@@ -7947,20 +7999,40 @@ static int qvk_run_qsa_attn_impl(void *impl,
     if (kv_fmt != Q4_KV_FMT_FP16 && kv_fmt != Q4_KV_FMT_K8V4_G64) return -2;
     if (kv_fmt == Q4_KV_FMT_K8V4_G64 && !scales_f16) return -3;
 
-    const size_t q_sz  = (size_t)m_tokens * Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM * sizeof(float);
-    const size_t o_sz  = q_sz;
-    const size_t k_sz  = (size_t)n_kv * ((kv_fmt == Q4_KV_FMT_FP16) ? 1024u : 512u);
-    const size_t v_sz  = (size_t)n_kv * ((kv_fmt == Q4_KV_FMT_FP16) ? 1024u : 256u);
-    const size_t s_sz  = (kv_fmt == Q4_KV_FMT_K8V4_G64) ? ((size_t)n_kv * 32u) : 0u;
-    const size_t vc_sz = v_center ? (512u * sizeof(float)) : 0u;
+    const uint64_t max_io  = ((uint64_t)SIZE_MAX < (1ULL << 30)) ? (uint64_t)SIZE_MAX : (1ULL << 30);
+    const uint64_t q_sz64  = (uint64_t)m_tokens * (uint64_t)Q4_QSA_HEADS_Q * (uint64_t)Q4_QSA_HEAD_DIM * (uint64_t)sizeof(float);
+    const uint64_t o_sz64  = q_sz64;
+    const uint64_t k_sz64  = (uint64_t)n_kv * ((kv_fmt == Q4_KV_FMT_FP16) ? 1024ULL : 512ULL);
+    const uint64_t v_sz64  = (uint64_t)n_kv * ((kv_fmt == Q4_KV_FMT_FP16) ? 1024ULL : 256ULL);
+    const uint64_t s_sz64  = (kv_fmt == Q4_KV_FMT_K8V4_G64) ? ((uint64_t)n_kv * 32ULL) : 0ULL;
+    const uint64_t vc_sz64 = v_center ? (512ULL * (uint64_t)sizeof(float)) : 0ULL;
+    if (q_sz64 > max_io || o_sz64 > max_io || k_sz64 > max_io ||
+        v_sz64 > max_io || s_sz64 > max_io || vc_sz64 > max_io) {
+        return -4;
+    }
 
-    const size_t off_q  = 0u;
-    const size_t off_o  = (off_q + q_sz + 255u) & ~(size_t)255u;
-    const size_t off_k  = (off_o + o_sz + 255u) & ~(size_t)255u;
-    const size_t off_v  = (off_k + k_sz + 255u) & ~(size_t)255u;
-    const size_t off_s  = (off_v + v_sz + 255u) & ~(size_t)255u;
-    const size_t off_vc = (off_s + s_sz + 255u) & ~(size_t)255u;
-    const size_t total  = (off_vc + vc_sz + 4095u) & ~(size_t)4095u;
+    const uint64_t off_q64  = 0ULL;
+    const uint64_t off_o64  = (off_q64  + q_sz64  + 255ULL) & ~255ULL;
+    const uint64_t off_k64  = (off_o64  + o_sz64  + 255ULL) & ~255ULL;
+    const uint64_t off_v64  = (off_k64  + k_sz64  + 255ULL) & ~255ULL;
+    const uint64_t off_s64  = (off_v64  + v_sz64  + 255ULL) & ~255ULL;
+    const uint64_t off_vc64 = (off_s64  + s_sz64  + 255ULL) & ~255ULL;
+    const uint64_t total64  = (off_vc64 + vc_sz64 + 4095ULL) & ~4095ULL;
+    if (total64 == 0ULL || total64 > max_io) return -4;
+
+    const size_t q_sz   = (size_t)q_sz64;
+    const size_t o_sz   = (size_t)o_sz64;
+    const size_t k_sz   = (size_t)k_sz64;
+    const size_t v_sz   = (size_t)v_sz64;
+    const size_t s_sz   = (size_t)s_sz64;
+    const size_t vc_sz  = (size_t)vc_sz64;
+    const size_t off_q  = (size_t)off_q64;
+    const size_t off_o  = (size_t)off_o64;
+    const size_t off_k  = (size_t)off_k64;
+    const size_t off_v  = (size_t)off_v64;
+    const size_t off_s  = (size_t)off_s64;
+    const size_t off_vc = (size_t)off_vc64;
+    const size_t total  = (size_t)total64;
 
     if (qvk_qsa_ensure_io_buf(vk, (VkDeviceSize)total) != 0) return -4;
 
@@ -8770,14 +8842,15 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
         }
         /* FP16 CoopMat pipelines compile lazily on first FP16 dispatch (0 startup cost when INT8 is active!) */
         fp16_ok = (pb_ok && coop_fp16_ok);
-        if (pb_ok && want_coop_i8 && allow_pb_int8) {
-            /* Compile ONLY the 2 V4 SINT8 self-test pipelines (prep_x_i8 + m16_t2) at init */
+        if (pb_ok && want_coop_i8) {
+            /* Compile ONLY the 2 V4 SINT8 self-test pipelines (prep_x_i8 + m16_t2) at init;
+             * preserves Q4_GPU_PB_INT8=0 Q4_GPU_PB_AUDIT=1 SINT8-vs-FP16 audit capability! */
             i8_ok = (qvk_ensure_pb_i8_stage_pipes(vk, true) &&
                      qvk_get_pb_coop_i8_pipe(vk, 0u, 0u) != VK_NULL_HANDLE);
             if (!i8_ok) {
                 qvk_destroy_pass_b_i8_pipelines(vk);
                 if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: CoopMat SINT8 Pass B pipelines unavailable (v2-FP16 active)\n");
-            } else {
+            } else if (allow_pb_int8) {
                 /* V7 FITQ2 plan + 2 self-test pipelines (prep_x_i8_fq2 + b128_m64_fq1p5); all other
                  * stage/M-tier/code shaders compile lazily on first dispatch! */
                 vk->has_coop_pass_b_i8_fq2 =
@@ -8810,6 +8883,10 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
                             st_cos, st_diff);
                 }
             } else {
+                if (vk->device_lost) {
+                    qvk_destroy_impl(vk);
+                    return NULL;
+                }
                 fprintf(stderr,
                         "[q4-npu] vk_pb_v2_int8_selftest: FAIL (cos=%.6f, max_diff=%d) — "
                         "failing closed to spec-exact %s!\n",
@@ -8830,6 +8907,10 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
                                 f2_cos, f2_err);
                     }
                 } else {
+                    if (vk->device_lost) {
+                        qvk_destroy_impl(vk);
+                        return NULL;
+                    }
                     fprintf(stderr,
                             "[q4-npu] vk_pb_v2_int8_fq2_selftest: FAIL (M64 b128 fq1p5, cos=%.6f, max_err=%.5f) — "
                             "disabling FITQ2 GPU Pass-B (Solo-NPU fail-closed)!\n",

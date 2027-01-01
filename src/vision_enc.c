@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -228,6 +229,18 @@ static bool vis_dims_valid(uint32_t w, uint32_t h) {
     return (uint64_t)w * (uint64_t)h <= (uint64_t)Q4_VIS_MAX_DECODED_PIXELS;
 }
 
+static inline bool vis_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a == 0u || b == 0u || b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool vis_mul3_size_ok(size_t a, size_t b, size_t c, size_t *out) {
+    size_t ab = 0u;
+    if (!vis_mul_size_ok(a, b, &ab)) return false;
+    return vis_mul_size_ok(ab, c, out);
+}
+
 /* ============================================================================
  * 2. Base64 & Strict data:image/...;base64,... Decoder
  * ========================================================================== */
@@ -247,16 +260,26 @@ int q4_vis_base64_decode(const char *b64, size_t b64_len,
     *out_buf = NULL;
     *out_len = 0u;
     if (max_out == 0u) max_out = Q4_VIS_MAX_FILE_BYTES;
-    size_t est = (b64_len / 4u) * 3u + 4u;
-    if (est > max_out + 4u) {
-        /* Count non-whitespace chars before rejecting */
+    if (max_out > SIZE_MAX - 4u) max_out = SIZE_MAX - 4u;
+    const size_t max_est = max_out + 4u;
+    size_t est = 0u;
+    const size_t q4 = b64_len / 4u;
+    if (q4 <= (SIZE_MAX - 4u) / 3u) {
+        est = q4 * 3u + 4u;
+    } else {
+        est = max_est + 1u; /* force exact non-whitespace scan */
+    }
+    if (est > max_est) {
+        /* Count non-whitespace chars before rejecting (overflow-safe) */
         size_t non_ws = 0u;
         for (size_t i = 0; i < b64_len; i++) {
             unsigned char ch = (unsigned char)b64[i];
             if (!isspace(ch) && ch != '=') non_ws++;
         }
-        if ((non_ws * 3u) / 4u > max_out) return -1;
-        est = max_out + 4u;
+        const size_t dec_est = (non_ws / 4u) * 3u + ((non_ws % 4u) * 3u) / 4u;
+        if (dec_est > max_out) return -1;
+        est = (dec_est <= SIZE_MAX - 4u) ? (dec_est + 4u) : max_est;
+        if (est > max_est) est = max_est;
     }
     uint8_t *dst = (uint8_t *)malloc(est);
     if (!dst) return -1;
@@ -275,7 +298,7 @@ int q4_vis_base64_decode(const char *b64, size_t b64_len,
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
-            if (n >= max_out) { free(dst); return -1; }
+            if (n >= est || n >= max_out) { free(dst); return -1; }
             dst[n++] = (uint8_t)((acc >> bits) & 0xFFu);
         }
     }
@@ -1942,33 +1965,70 @@ int q4_vis_decode_file(const char *path, q4_vis_image_t *out) {
 int q4_vis_smart_resize(uint32_t w, uint32_t h, uint32_t align,
                         uint32_t min_pixels, uint32_t max_pixels,
                         uint32_t *out_w, uint32_t *out_h) {
-    if (w == 0u || h == 0u || align == 0u || !out_w || !out_h) return -1;
+    if (w == 0u || h == 0u || align == 0u || align > Q4_VIS_MAX_IMG_DIM || !out_w || !out_h) return -1;
     const double aspect = (w >= h) ? ((double)w / (double)h) : ((double)h / (double)w);
     if (aspect > 200.0) return -1;
-    int a = (int)align;
-    int wb = (int)roundf((float)w / (float)a) * a;
-    int hb = (int)roundf((float)h / (float)a) * a;
-    if (wb < a) wb = a;
-    if (hb < a) hb = a;
-    int64_t area = (int64_t)hb * (int64_t)wb;
-    if (max_pixels > 0u && area > (int64_t)max_pixels) {
-        /* Compute beta from clamped area (guaranteed >= 1.0f) so extreme-aspect inputs
-         * whose small side clamped up to `align` never get upscaled with beta < 1.0f. */
-        float beta = sqrtf((float)area / (float)max_pixels);
-        if (beta < 1.0f) beta = 1.0f;
-        hb = (int)floorf((float)hb / beta / (float)a) * a;
-        wb = (int)floorf((float)wb / beta / (float)a) * a;
-        if (hb < a) hb = a;
-        if (wb < a) wb = a;
-        while ((int64_t)hb * (int64_t)wb > (int64_t)max_pixels) {
-            if (wb >= hb && wb > a) wb -= a;
-            else if (hb > a) hb -= a;
-            else break;
+
+    const uint64_t max_dim = (uint64_t)Q4_VIS_MAX_IMG_DIM;
+    const uint64_t max_aligned_dim = (max_dim / (uint64_t)align) * (uint64_t)align;
+    if (max_aligned_dim == 0ULL) return -1;
+    const uint64_t dim_area_cap = max_aligned_dim * max_aligned_dim;
+    const uint64_t hard_area_cap = (dim_area_cap < (uint64_t)Q4_VIS_MAX_DECODED_PIXELS)
+                                 ? dim_area_cap : (uint64_t)Q4_VIS_MAX_DECODED_PIXELS;
+    const uint64_t eff_max_px = (max_pixels > 0u && (uint64_t)max_pixels < hard_area_cap)
+                              ? (uint64_t)max_pixels : hard_area_cap;
+    uint64_t eff_min_px = (uint64_t)min_pixels;
+    if (eff_min_px > eff_max_px) eff_min_px = eff_max_px;
+
+    const double da = (double)align;
+    double raw_wb_d = round((double)w / da) * da;
+    double raw_hb_d = round((double)h / da) * da;
+    if (!isfinite(raw_wb_d) || !isfinite(raw_hb_d)) return -1;
+    if (raw_wb_d < da) raw_wb_d = da;
+    if (raw_hb_d < da) raw_hb_d = da;
+    const double raw_area = raw_wb_d * raw_hb_d;
+
+    uint64_t wb = (raw_wb_d > (double)max_aligned_dim) ? max_aligned_dim : (uint64_t)raw_wb_d;
+    uint64_t hb = (raw_hb_d > (double)max_aligned_dim) ? max_aligned_dim : (uint64_t)raw_hb_d;
+
+    if (raw_area > (double)eff_max_px || raw_wb_d > (double)max_aligned_dim || raw_hb_d > (double)max_aligned_dim) {
+        /* Compute beta from clamped area (guaranteed >= 1.0) so extreme-aspect inputs
+         * whose small side clamped up to `align` never get upscaled with beta < 1.0. */
+        double beta = sqrt(raw_area / (double)eff_max_px);
+        if (!isfinite(beta) || beta < 1.0) beta = 1.0;
+        double h_dn = floor(raw_hb_d / beta / da) * da;
+        double w_dn = floor(raw_wb_d / beta / da) * da;
+        if (!isfinite(h_dn) || !isfinite(w_dn)) return -1;
+        hb = (h_dn < da) ? (uint64_t)align : ((h_dn > (double)max_aligned_dim) ? max_aligned_dim : (uint64_t)h_dn);
+        wb = (w_dn < da) ? (uint64_t)align : ((w_dn > (double)max_aligned_dim) ? max_aligned_dim : (uint64_t)w_dn);
+    } else if (eff_min_px > 0ULL && wb * hb < eff_min_px) {
+        double beta = sqrt((double)eff_min_px / ((double)h * (double)w));
+        if (!isfinite(beta) || beta < 1.0) beta = 1.0;
+        double h_up = ceil((double)h * beta / da) * da;
+        double w_up = ceil((double)w * beta / da) * da;
+        if (!isfinite(h_up) || !isfinite(w_up)) return -1;
+        hb = (h_up < da) ? (uint64_t)align : ((h_up > (double)max_aligned_dim) ? max_aligned_dim : (uint64_t)h_up);
+        wb = (w_up < da) ? (uint64_t)align : ((w_up > (double)max_aligned_dim) ? max_aligned_dim : (uint64_t)w_up);
+    }
+
+    if (wb > max_aligned_dim) wb = max_aligned_dim;
+    if (hb > max_aligned_dim) hb = max_aligned_dim;
+    while (wb * hb > eff_max_px) {
+        if (wb >= hb && wb > (uint64_t)align) {
+            uint64_t cand = (eff_max_px / hb / (uint64_t)align) * (uint64_t)align;
+            if (cand < (uint64_t)align) cand = (uint64_t)align;
+            wb = (cand < wb) ? cand : (wb - (uint64_t)align);
+        } else if (hb > (uint64_t)align) {
+            uint64_t cand = (eff_max_px / wb / (uint64_t)align) * (uint64_t)align;
+            if (cand < (uint64_t)align) cand = (uint64_t)align;
+            hb = (cand < hb) ? cand : (hb - (uint64_t)align);
+        } else {
+            break;
         }
-    } else if (min_pixels > 0u && area < (int64_t)min_pixels) {
-        float beta = sqrtf((float)min_pixels / ((float)h * (float)w));
-        hb = (int)ceilf((float)h * beta / (float)a) * a;
-        wb = (int)ceilf((float)w * beta / (float)a) * a;
+    }
+    if (wb == 0ULL || hb == 0ULL || wb > max_dim || hb > max_dim ||
+        wb * hb > hard_area_cap || (max_pixels > 0u && wb * hb > (uint64_t)max_pixels)) {
+        return -1;
     }
     *out_w = (uint32_t)wb;
     *out_h = (uint32_t)hb;
@@ -1990,13 +2050,27 @@ typedef struct {
 } bic_plan_t;
 
 static bool bic_plan_init(bic_plan_t *p, uint32_t in_sz, uint32_t out_sz) {
+    if (!p || in_sz == 0u || out_sz == 0u ||
+        in_sz > Q4_VIS_MAX_IMG_DIM || out_sz > Q4_VIS_MAX_IMG_DIM) {
+        return false;
+    }
     double scale = (double)in_sz / (double)out_sz;
     double fscale = (scale > 1.0) ? scale : 1.0;
     double support = 2.0 * fscale;
-    int ksize = (int)ceil(support) * 2 + 1;
-    p->xmin  = (int *)malloc(out_sz * sizeof(int));
-    p->klen  = (int *)malloc(out_sz * sizeof(int));
-    p->coeff = (int32_t *)calloc((size_t)out_sz * (size_t)ksize, sizeof(int32_t));
+    double ksize_d = ceil(support) * 2.0 + 1.0;
+    if (!isfinite(ksize_d) || ksize_d < 1.0 || ksize_d > (double)INT_MAX) return false;
+    int ksize = (int)ksize_d;
+    if (ksize <= 0) return false;
+    size_t idx_bytes = 0u, coeff_elems = 0u, coeff_bytes = 0u, wk_bytes = 0u;
+    if (!vis_mul_size_ok((size_t)out_sz, sizeof(int), &idx_bytes) ||
+        !vis_mul_size_ok((size_t)out_sz, (size_t)ksize, &coeff_elems) ||
+        !vis_mul_size_ok(coeff_elems, sizeof(int32_t), &coeff_bytes) ||
+        !vis_mul_size_ok((size_t)ksize, sizeof(double), &wk_bytes)) {
+        return false;
+    }
+    p->xmin  = (int *)malloc(idx_bytes);
+    p->klen  = (int *)malloc(idx_bytes);
+    p->coeff = (int32_t *)calloc(coeff_elems, sizeof(int32_t));
     p->ksize = ksize;
     if (!p->xmin || !p->klen || !p->coeff) {
         free(p->xmin); p->xmin = NULL;
@@ -2006,7 +2080,7 @@ static bool bic_plan_init(bic_plan_t *p, uint32_t in_sz, uint32_t out_sz) {
         return false;
     }
     double inv_f = 1.0 / fscale;
-    double *wk = (double *)malloc((size_t)ksize * sizeof(double));
+    double *wk = (double *)malloc(wk_bytes);
     if (!wk) {
         free(p->xmin); p->xmin = NULL;
         free(p->klen); p->klen = NULL;
@@ -2021,6 +2095,7 @@ static bool bic_plan_init(bic_plan_t *p, uint32_t in_sz, uint32_t out_sz) {
         int xmax = (int)(center + support + 0.5);
         if (xmax > (int)in_sz) xmax = (int)in_sz;
         int cnt = xmax - xmin;
+        if (cnt < 0) cnt = 0;
         if (cnt > ksize) cnt = ksize;
         double sum = 0.0;
         for (int k = 0; k < cnt; k++) {
@@ -2276,9 +2351,11 @@ static void bic_run_vert(const uint8_t *src, uint8_t *dst, uint32_t dw, uint32_t
 
 int q4_vis_resize_bicubic_rgb(const uint8_t *src, uint32_t sw, uint32_t sh,
                               uint8_t *dst, uint32_t dw, uint32_t dh) {
-    if (!src || !dst || sw == 0u || sh == 0u || dw == 0u || dh == 0u) return -1;
+    if (!src || !dst || !vis_dims_valid(sw, sh) || !vis_dims_valid(dw, dh)) return -1;
     if (sw == dw && sh == dh) {
-        memcpy(dst, src, (size_t)sw * (size_t)sh * 3u);
+        size_t copy_b = 0u;
+        if (!vis_mul3_size_ok((size_t)sw, (size_t)sh, 3u, &copy_b)) return -1;
+        memcpy(dst, src, copy_b);
         return 0;
     }
     /* Keys bicubic at scale==1.0 is bit-exact identity (w=[1<<22] at center, 0 elsewhere):
@@ -2297,8 +2374,10 @@ int q4_vis_resize_bicubic_rgb(const uint8_t *src, uint32_t sw, uint32_t sh,
         bic_plan_free(&px);
         return 0;
     }
+    size_t tmp_b = 0u;
+    if (!vis_mul3_size_ok((size_t)sh, (size_t)dw, 3u, &tmp_b)) return -1;
     bic_plan_t px = {0}, py = {0};
-    uint8_t *tmp = (uint8_t *)malloc((size_t)sh * (size_t)dw * 3u);
+    uint8_t *tmp = (uint8_t *)malloc(tmp_b);
     if (!tmp || !bic_plan_init(&px, sw, dw) || !bic_plan_init(&py, sh, dh)) {
         free(tmp); bic_plan_free(&px); bic_plan_free(&py);
         return -1;
@@ -2332,9 +2411,11 @@ static void bic_cache_free(bic_cache_t *c) {
 
 static int bic_resize_cached_rgb(bic_cache_t *c, const uint8_t *src, uint32_t sw, uint32_t sh,
                                  uint8_t *dst, uint32_t dw, uint32_t dh) {
-    if (!src || !dst || sw == 0u || sh == 0u || dw == 0u || dh == 0u) return -1;
+    if (!src || !dst || !vis_dims_valid(sw, sh) || !vis_dims_valid(dw, dh)) return -1;
     if (sw == dw && sh == dh) {
-        memcpy(dst, src, (size_t)sw * (size_t)sh * 3u);
+        size_t copy_b = 0u;
+        if (!vis_mul3_size_ok((size_t)sw, (size_t)sh, 3u, &copy_b)) return -1;
+        memcpy(dst, src, copy_b);
         return 0;
     }
     if (!c) return q4_vis_resize_bicubic_rgb(src, sw, sh, dst, dw, dh);
@@ -2358,7 +2439,8 @@ static int bic_resize_cached_rgb(bic_cache_t *c, const uint8_t *src, uint32_t sw
         bic_run_horiz(src, dst, sw, sh, dw, &c->px);
         return 0;
     }
-    const size_t need = (size_t)sh * (size_t)dw * 3u;
+    size_t need = 0u;
+    if (!vis_mul3_size_ok((size_t)sh, (size_t)dw, 3u, &need)) return -1;
     if (c->tmp_cap < need) {
         uint8_t *nt = (uint8_t *)malloc(need);
         if (!nt) return -1;
@@ -3239,6 +3321,7 @@ static inline float vis_gelu_erf(float z) {
 /* Fast degree-5 minimax expf(x) (measured max_rel_err <= 3.2e-5 across [-87, 20]):
  *   2^t = 2^n * poly5(f), where t = x * log2(e), n = round(t), f = t - n in [-0.5, 0.5]. */
 static inline float vis_fast_expf(float x) {
+    if (isnan(x)) return x;
     if (x < -88.0f) return 0.0f;
     if (x >  88.0f) x = 88.0f;
     const float log2e = 1.4426950408889634f;
@@ -3251,7 +3334,10 @@ static inline float vis_fast_expf(float x) {
     p = p * f + 0.2402265070f;
     p = p * f + 0.6931471806f;
     p = p * f + 1.0f;
-    int32_t ni = ((int32_t)n + 127) << 23;
+    int32_t n_i = (int32_t)n;
+    if (n_i < -126) return 0.0f;
+    if (n_i > 127) n_i = 127;
+    uint32_t ni = ((uint32_t)(n_i + 127)) << 23u;
     float pow2n;
     memcpy(&pow2n, &ni, sizeof(pow2n));
     return p * pow2n;
@@ -4488,6 +4574,7 @@ typedef struct {
     float scale;
     _Atomic uint32_t next_h;
     vis_pool_t *pool;
+    _Atomic int oom_err;
 } attn_task_t;
 
 static void attn_run_worker(void *varg, uint32_t tid, uint32_t nw) {
@@ -4499,9 +4586,15 @@ static void attn_run_worker(void *varg, uint32_t tid, uint32_t nw) {
     /* Pack contiguous head-local K_h[N x HD] & V_h[N x HD] once per head (eliminates
      * 13.8 KiB strided TLB thrashing across all N queries) + 4x query-tiled scores[4 x N].
      * Reuses per-worker buffer on vis_pool_t (0 per-layer malloc/free churn!). */
-    const size_t kv_floats = (size_t)N * HD;
-    const size_t need_floats = 2u * kv_floats + (size_t)4u * N;
-    const size_t need_bytes = need_floats * sizeof(float);
+    size_t kv_floats = 0u, two_kv = 0u, four_n = 0u, need_floats = 0u, need_bytes = 0u;
+    if (!vis_mul_size_ok((size_t)N, (size_t)HD, &kv_floats) ||
+        !vis_mul_size_ok(2u, kv_floats, &two_kv) ||
+        !vis_mul_size_ok(4u, (size_t)N, &four_n) ||
+        two_kv > SIZE_MAX - four_n ||
+        ((need_floats = two_kv + four_n), !vis_mul_size_ok(need_floats, sizeof(float), &need_bytes))) {
+        atomic_store_explicit(&at->oom_err, 1, memory_order_release);
+        return;
+    }
     float *scratch = NULL;
     bool own_scratch = false;
     if (at->pool && tid < 8u) {
@@ -4520,7 +4613,10 @@ static void attn_run_worker(void *varg, uint32_t tid, uint32_t nw) {
         scratch = (float *)malloc(need_bytes);
         own_scratch = true;
     }
-    if (!scratch) return;
+    if (!scratch) {
+        atomic_store_explicit(&at->oom_err, 1, memory_order_release);
+        return;
+    }
     float *k_pack = scratch;
     float *v_pack = scratch + kv_floats;
     float *scores = scratch + 2u * kv_floats;
@@ -4713,13 +4809,32 @@ static int q4v_validate_mem(const uint8_t *base, size_t fsize,
         h.tensor_dir_off > h.data_off ||
         h.tensor_dir_bytes > h.data_off - h.tensor_dir_off ||
         (h.tensor_dir_off % _Alignof(q4_vis_tensor_desc_t)) != 0u) return -1;
-    if (h.depth == 0u || h.hidden_size == 0u || h.num_heads == 0u ||
+    if (h.depth == 0u || h.depth > 128u ||
+        h.hidden_size == 0u || h.hidden_size > 16384u ||
+        h.num_heads == 0u || h.num_heads > 256u ||
+        h.head_dim == 0u || h.head_dim > 512u ||
         (uint64_t)h.head_dim * (uint64_t)h.num_heads != (uint64_t)h.hidden_size ||
         (h.head_dim % 4u) != 0u) return -1;
+    if (h.intermediate_size == 0u || h.intermediate_size > 65536u ||
+        h.merger_hidden_size == 0u || h.merger_hidden_size > 65536u ||
+        h.out_hidden_size == 0u || h.out_hidden_size > 32768u) return -1;
     if (h.patch_size == 0u || h.patch_size > 64u || h.spatial_merge_size != 2u || h.in_channels != 3u) return -1;
-    if (h.pos_grid_size == 0u ||
+    if (h.pos_grid_size == 0u || h.pos_grid_size > 256u ||
         (uint64_t)h.pos_grid_size * (uint64_t)h.pos_grid_size != (uint64_t)h.num_pos_embed) return -1;
-    if ((uint64_t)h.merger_in_size != (uint64_t)h.hidden_size * 4ULL || h.out_hidden_size == 0u) return -1;
+    if ((uint64_t)h.merger_in_size != (uint64_t)h.hidden_size * 4ULL) return -1;
+    if (!isfinite(h.norm_eps) || h.norm_eps <= 0.0f ||
+        !isfinite(h.rope_theta) || h.rope_theta < 0.0f) return -1;
+    for (int c = 0; c < 3; c++) {
+        if (!isfinite(h.image_mean[c]) || !isfinite(h.image_std[c]) || h.image_std[c] <= 0.0f) {
+            return -1;
+        }
+    }
+    if ((uint64_t)h.img_min_pixels > (uint64_t)Q4_VIS_MAX_DECODED_PIXELS ||
+        (uint64_t)h.img_max_pixels > (uint64_t)Q4_VIS_MAX_DECODED_PIXELS ||
+        (h.img_max_pixels > 0u && h.img_min_pixels > h.img_max_pixels)) {
+        return -1;
+    }
+    if (h.vid_max_pixels > 0u && h.vid_min_pixels > h.vid_max_pixels) return -1;
 
     if (verify_crc && (h.flags & Q4_VFLAG_HAS_HEADER_CRC32)) {
         uint8_t htmp[Q4_VIS_HEADER_BYTES];
@@ -4788,18 +4903,27 @@ int q4_vis_prepare_still_patches(const char *q4v_path, const uint8_t *rgb, uint3
 
     uint32_t rw = 0u, rh = 0u;
     if (q4_vis_smart_resize(w, h, align, min_px, max_px, &rw, &rh) != 0) return -1;
+    if (!vis_dims_valid(rw, rh) || (rw % align) != 0u || (rh % align) != 0u) return -1;
 
     const uint32_t pw      = rw / P;
     const uint32_t ph      = rh / P;
     const uint32_t nx      = pw / 2u;
     const uint32_t ny      = ph / 2u;
-    const uint32_t N       = pw * ph;
-    const uint32_t M       = nx * ny;
+    const uint64_t n64     = (uint64_t)pw * (uint64_t)ph;
+    const uint64_t m64     = (uint64_t)nx * (uint64_t)ny;
+    if (n64 == 0ULL || n64 > (uint64_t)UINT32_MAX || m64 == 0ULL || 4ULL * m64 != n64) return -1;
+    const uint32_t N       = (uint32_t)n64;
+    const uint32_t M       = (uint32_t)m64;
     const uint32_t K_still = 3u * P * P;
 
     const bool need_resize = (w != rw || h != rh);
-    uint8_t *res_rgb = need_resize ? (uint8_t *)malloc((size_t)rw * rh * 3u) : NULL;
-    float   *p_col   = (float *)malloc((size_t)N * K_still * sizeof(float));
+    size_t res_bytes = 0u, pcol_bytes = 0u;
+    if ((need_resize && !vis_mul3_size_ok((size_t)rw, (size_t)rh, 3u, &res_bytes)) ||
+        !vis_mul3_size_ok((size_t)N, (size_t)K_still, sizeof(float), &pcol_bytes)) {
+        return -1;
+    }
+    uint8_t *res_rgb = need_resize ? (uint8_t *)malloc(res_bytes) : NULL;
+    float   *p_col   = (float *)malloc(pcol_bytes);
     if ((need_resize && !res_rgb) || !p_col) {
         free(res_rgb); free(p_col);
         return -1;
@@ -4836,19 +4960,23 @@ int q4_vis_prepare_still_patches(const char *q4v_path, const uint8_t *rgb, uint3
 }
 
 static bool check_mat2d(const q4_vis_tensor_desc_t *d, uint32_t rows, uint32_t cols, uint32_t *rstride_out) {
-    if (!d || d->ndims != 2u || d->dims[0] != rows || d->dims[1] != cols) return false;
+    if (!d || d->ndims != 2u || d->dims[0] != rows || d->dims[1] != cols || rows == 0u || cols == 0u) return false;
     if (d->flags & Q4_VTFLAG_TRANSPOSED_KN) return false;
-    uint32_t min_rs = q4_vis_row_bytes(d->dtype, cols);
+    uint64_t min_rs64 = q4_vis_row_bytes_u64(d->dtype, cols);
+    if (min_rs64 == 0ULL || min_rs64 > (uint64_t)UINT32_MAX) return false;
+    uint32_t min_rs = (uint32_t)min_rs64;
     uint32_t rs = d->row_stride_bytes ? d->row_stride_bytes : min_rs;
-    if (min_rs == 0u || rs < min_rs) return false;
+    if (rs < min_rs) return false;
+    if ((uint64_t)rows > UINT64_MAX / (uint64_t)rs) return false;
     if ((uint64_t)rows * (uint64_t)rs > d->byte_size) return false;
     *rstride_out = rs;
     return true;
 }
 
 static bool load_vec1d(const uint8_t *base, const q4_vis_tensor_desc_t *d, uint32_t len, float *dst) {
-    if (!d || d->ndims != 1u || d->dims[0] != len) return false;
-    if (d->byte_size < q4_vis_row_bytes(d->dtype, len)) return false;
+    if (!d || d->ndims != 1u || d->dims[0] != len || len == 0u) return false;
+    uint64_t need = q4_vis_row_bytes_u64(d->dtype, len);
+    if (need == 0ULL || d->byte_size < need) return false;
     vis_unpack_vec_f32(d->dtype, base + d->file_offset, len, dst);
     return true;
 }
@@ -4898,14 +5026,46 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
     uint32_t max_px = o.max_pixels ? o.max_pixels : Q4_VIS_MOBILE_MAX_PIXELS;
     if (hdr.img_max_pixels > 0u && max_px > hdr.img_max_pixels) max_px = hdr.img_max_pixels;
     uint32_t rw = 0u, rh = 0u;
-    if (q4_vis_smart_resize(w, h, align, min_px, max_px, &rw, &rh) != 0) {
+    if (q4_vis_smart_resize(w, h, align, min_px, max_px, &rw, &rh) != 0 ||
+        !vis_dims_valid(rw, rh) || (rw % align) != 0u || (rh % align) != 0u) {
         munmap(base, fsz); vis_fadvise_dontneed(fd); close(fd); return -1;
     }
     const uint32_t pw = rw / P, ph = rh / P;
     const uint32_t nx = pw / 2u, ny = ph / 2u;
-    const uint32_t N  = pw * ph;
-    const uint32_t M  = nx * ny;
+    const uint64_t n64 = (uint64_t)pw * (uint64_t)ph;
+    const uint64_t m64 = (uint64_t)nx * (uint64_t)ny;
+    if (pw < 2u || ph < 2u || nx == 0u || ny == 0u ||
+        n64 == 0ULL || n64 > (uint64_t)UINT32_MAX || m64 == 0ULL ||
+        m64 > n64 || 4ULL * m64 != n64) {
+        munmap(base, fsz); vis_fadvise_dontneed(fd); close(fd); return -1;
+    }
+    const uint32_t N  = (uint32_t)n64;
+    const uint32_t M  = (uint32_t)m64;
     const uint32_t K_still = 3u * P * P;
+
+    const bool need_resize = (w != rw || h != rh);
+    uint32_t vmax_len = 3u * D;
+    if (FFN > vmax_len) vmax_len = FFN;
+    if (MH  > vmax_len) vmax_len = MH;
+    if (DO  > vmax_len) vmax_len = DO;
+    const size_t norm_cap = (MI > D) ? (size_t)MI : (size_t)D;
+
+    size_t res_bytes = 0u, pcol_bytes = 0u, nd_bytes = 0u, sb_qkv = 0u, sb_ffn = 0u, sb_m1 = 0u, sb_ws = 0u;
+    size_t vmax_bytes = 0u, norm_bytes = 0u, yout_bytes = 0u, txy_bytes = 0u, rope_bytes = 0u;
+    if ((need_resize && !vis_mul3_size_ok((size_t)rw, (size_t)rh, 3u, &res_bytes)) ||
+        !vis_mul3_size_ok((size_t)N, (size_t)K_still, sizeof(float), &pcol_bytes) ||
+        !vis_mul3_size_ok((size_t)N, (size_t)D, sizeof(float), &nd_bytes) ||
+        !vis_mul_size_ok(nd_bytes, 3u, &sb_qkv) ||
+        !vis_mul3_size_ok((size_t)N, (size_t)FFN, sizeof(float), &sb_ffn) ||
+        !vis_mul3_size_ok((size_t)M, (size_t)MH, sizeof(float), &sb_m1) ||
+        !vis_mul3_size_ok((size_t)D, (size_t)K_still, sizeof(float), &sb_ws) ||
+        !vis_mul_size_ok((size_t)vmax_len, sizeof(float), &vmax_bytes) ||
+        !vis_mul_size_ok(norm_cap, sizeof(float), &norm_bytes) ||
+        !vis_mul3_size_ok((size_t)M, (size_t)DO, sizeof(float), &yout_bytes) ||
+        !vis_mul_size_ok((size_t)N, sizeof(uint32_t), &txy_bytes) ||
+        !vis_mul3_size_ok((size_t)N, (size_t)(HD / 2u), sizeof(float), &rope_bytes)) {
+        munmap(base, fsz); vis_fadvise_dontneed(fd); close(fd); return -1;
+    }
 
     uint32_t n_threads = o.n_threads;
     if (n_threads == 0u) {
@@ -4934,38 +5094,27 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
      *   - Skip res_rgb allocation + full-image memcpy when w==rw && h==rh!
      *   - Alias 100% disjoint-lifetime w_still / qkv / ffn_buf / m1 into one scratch_big
      *     allocation (-45..50% peak host ViT working RAM, fewer mmap page faults!). */
-    const bool need_resize = (w != rw || h != rh);
-    uint8_t *res_rgb = need_resize ? (uint8_t *)malloc((size_t)rw * rh * 3u) : NULL;
-    float   *p_col   = (float *)malloc((size_t)N * K_still * sizeof(float));
-    float   *x       = (float *)malloc((size_t)N * D * sizeof(float));
-    float   *hbuf    = (float *)malloc((size_t)N * D * sizeof(float));
-    size_t sb_bytes  = (size_t)N * 3u * D * sizeof(float);
-    {
-        const size_t sz_ffn = (size_t)N * FFN * sizeof(float);
-        const size_t sz_m1  = (size_t)M * MH  * sizeof(float);
-        const size_t sz_ws  = (size_t)D * K_still * sizeof(float);
-        if (sz_ffn > sb_bytes) sb_bytes = sz_ffn;
-        if (sz_m1  > sb_bytes) sb_bytes = sz_m1;
-        if (sz_ws  > sb_bytes) sb_bytes = sz_ws;
-    }
+    uint8_t *res_rgb = need_resize ? (uint8_t *)malloc(res_bytes) : NULL;
+    float   *p_col   = (float *)malloc(pcol_bytes);
+    float   *x       = (float *)malloc(nd_bytes);
+    float   *hbuf    = (float *)malloc(nd_bytes);
+    size_t sb_bytes  = sb_qkv;
+    if (sb_ffn > sb_bytes) sb_bytes = sb_ffn;
+    if (sb_m1  > sb_bytes) sb_bytes = sb_m1;
+    if (sb_ws  > sb_bytes) sb_bytes = sb_ws;
     float   *scratch_big = (float *)malloc(sb_bytes);
     float   *w_still = scratch_big;
     float   *qkv     = scratch_big;
     float   *ffn_buf = scratch_big;
     float   *m1      = scratch_big;
-    uint32_t vmax_len = 3u * D;
-    if (FFN > vmax_len) vmax_len = FFN;
-    if (MH  > vmax_len) vmax_len = MH;
-    if (DO  > vmax_len) vmax_len = DO;
-    float   *vec_max = (float *)malloc((size_t)vmax_len * sizeof(float));
-    const size_t norm_cap = (MI > D) ? (size_t)MI : (size_t)D;
-    float   *nw_buf  = (float *)malloc(norm_cap * sizeof(float));
-    float   *nb_buf  = (float *)malloc(norm_cap * sizeof(float));
-    float   *y_out   = (float *)malloc((size_t)M * DO * sizeof(float));
-    uint32_t *tx_arr = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
-    uint32_t *ty_arr = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
-    float   *rope_c  = (float *)malloc((size_t)N * (HD / 2u) * sizeof(float));
-    float   *rope_s  = (float *)malloc((size_t)N * (HD / 2u) * sizeof(float));
+    float   *vec_max = (float *)malloc(vmax_bytes);
+    float   *nw_buf  = (float *)malloc(norm_bytes);
+    float   *nb_buf  = (float *)malloc(norm_bytes);
+    float   *y_out   = (float *)malloc(yout_bytes);
+    uint32_t *tx_arr = (uint32_t *)calloc((size_t)N, sizeof(uint32_t));
+    uint32_t *ty_arr = (uint32_t *)calloc((size_t)N, sizeof(uint32_t));
+    float   *rope_c  = (float *)malloc(rope_bytes);
+    float   *rope_s  = (float *)malloc(rope_bytes);
 
     int rc = -1;
     if ((need_resize && !res_rgb) || !p_col || !x || !hbuf || !scratch_big ||
@@ -4993,9 +5142,11 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
     {
         uint32_t pt = d_pw->dims[2];
         uint32_t row_elems = 3u * pt * P * P;
-        uint32_t min_rs = q4_vis_row_bytes(d_pw->dtype, row_elems);
+        uint64_t min_rs64 = q4_vis_row_bytes_u64(d_pw->dtype, row_elems);
+        if (min_rs64 == 0ULL || min_rs64 > (uint64_t)UINT32_MAX) goto done;
+        uint32_t min_rs = (uint32_t)min_rs64;
         uint32_t rs = d_pw->row_stride_bytes ? d_pw->row_stride_bytes : min_rs;
-        if (rs < min_rs || (uint64_t)D * rs > d_pw->byte_size) goto done;
+        if (rs < min_rs || (uint64_t)D > UINT64_MAX / (uint64_t)rs || (uint64_t)D * rs > d_pw->byte_size) goto done;
         float *rtmp = (float *)malloc((size_t)row_elems * sizeof(float));
         if (!rtmp) goto done;
         const uint32_t pp = P * P;
@@ -5113,11 +5264,13 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
         vis_apply_rope_mt(&pool, n_threads, qkv, rope_c, rope_s, N, N, D, H, HD);
 
         /* Global bidirectional multi-head attention (reuse hbuf as ctx [N, D]) */
-        attn_task_t at = { qkv, hbuf, N, D, H, HD, 1.0f / sqrtf((float)HD), 0, &pool };
+        attn_task_t at = { qkv, hbuf, N, D, H, HD, 1.0f / sqrtf((float)HD), 0, &pool, 0 };
         atomic_init(&at.next_h, 0u);
+        atomic_init(&at.oom_err, 0);
         uint32_t anw = (n_threads > 1u && H >= 2u && N >= 16u) ? ((n_threads < H) ? n_threads : H) : 1u;
         if (anw > 8u) anw = 8u;
         vis_pool_run(&pool, anw, attn_run_worker, &at);
+        if (atomic_load_explicit(&at.oom_err, memory_order_acquire) != 0) goto done;
 
         if (!load_vec1d(base, prjb, D, vec_max)) goto done;
         vis_linear(&ocl, &pool, n_threads, prjw->dtype, hbuf, base + prjw->file_offset,
@@ -5162,6 +5315,9 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
         uint32_t rs_m1 = 0u, rs_m2 = 0u;
         const bool post_norm = (mnw != NULL && mnw->ndims == 1u && mnw->dims[0] == MI);
         const uint32_t mn_dim = post_norm ? MI : D;
+        size_t mn_bytes = 0u;
+        if (post_norm && (!vis_mul3_size_ok((size_t)M, (size_t)MI, sizeof(float), &mn_bytes) ||
+                          mn_bytes > nd_bytes)) goto done;
         if (!load_vec1d(base, mnw, mn_dim, nw_buf) || !load_vec1d(base, mnb, mn_dim, nb_buf) ||
             !check_mat2d(m1w, MH, MI, &rs_m1) || !load_vec1d(base, m1b, MH, vec_max) ||
             !check_mat2d(m2w, DO, MH, &rs_m2)) goto done;
@@ -6375,6 +6531,13 @@ int q4_vis_encode_video_patches(const char *q4v_path,
     const uint32_t M_sp  = (uint32_t)m_sp64;
     const uint32_t M     = vp->n_tokens;
     const uint32_t K_vid = 3u * 2u * P * P; /* 1536 for P=16 */
+    if (4ULL * m_sp64 != n_sp64 || 4ULL * (uint64_t)M != (uint64_t)vp->n_patches) {
+#if defined(MADV_DONTNEED)
+        (void)madvise(base, fsz, MADV_DONTNEED);
+#endif
+        munmap(base, fsz); vis_fadvise_dontneed(fd); close(fd);
+        return -1;
+    }
 
     /* Temporal chunk ceiling matching DSP <=4096 patches/call (0-ULP invariant!) */
     uint32_t nt_chunk = (N_sp > 0u) ? (4096u / N_sp) : 1u;
@@ -6383,8 +6546,42 @@ int q4_vis_encode_video_patches(const char *q4v_path,
         nt_chunk = o.video_max_chunk_nt;
     }
     if (nt_chunk > nt) nt_chunk = nt;
-    const uint32_t N_max = nt_chunk * N_sp;
-    const uint32_t M_max = nt_chunk * M_sp;
+    const uint64_t nmax64 = (uint64_t)nt_chunk * (uint64_t)N_sp;
+    const uint64_t mmax64 = (uint64_t)nt_chunk * (uint64_t)M_sp;
+    if (nmax64 == 0ULL || nmax64 > (uint64_t)UINT32_MAX || mmax64 == 0ULL || 4ULL * mmax64 != nmax64) {
+#if defined(MADV_DONTNEED)
+        (void)madvise(base, fsz, MADV_DONTNEED);
+#endif
+        munmap(base, fsz); vis_fadvise_dontneed(fd); close(fd);
+        return -1;
+    }
+    const uint32_t N_max = (uint32_t)nmax64;
+    const uint32_t M_max = (uint32_t)mmax64;
+
+    uint32_t vmax_len = 3u * D;
+    if (FFN > vmax_len) vmax_len = FFN;
+    if (MH  > vmax_len) vmax_len = MH;
+    if (DO  > vmax_len) vmax_len = DO;
+    const size_t norm_cap = (MI > D) ? (size_t)MI : (size_t)D;
+
+    size_t x_bytes = 0u, sb_qkv = 0u, sb_ffn = 0u, sb_m1 = 0u;
+    size_t vmax_bytes = 0u, norm_bytes = 0u, yout_bytes = 0u, pos_bytes = 0u, txy_bytes = 0u, rope_bytes = 0u;
+    if (!vis_mul3_size_ok((size_t)N_max, (size_t)D, sizeof(float), &x_bytes) ||
+        !vis_mul_size_ok(x_bytes, 3u, &sb_qkv) ||
+        !vis_mul3_size_ok((size_t)N_max, (size_t)FFN, sizeof(float), &sb_ffn) ||
+        !vis_mul3_size_ok((size_t)M_max, (size_t)MH, sizeof(float), &sb_m1) ||
+        !vis_mul_size_ok((size_t)vmax_len, sizeof(float), &vmax_bytes) ||
+        !vis_mul_size_ok(norm_cap, sizeof(float), &norm_bytes) ||
+        !vis_mul3_size_ok((size_t)M, (size_t)DO, sizeof(float), &yout_bytes) ||
+        !vis_mul3_size_ok((size_t)N_sp, (size_t)D, sizeof(float), &pos_bytes) ||
+        !vis_mul_size_ok((size_t)N_sp, sizeof(uint32_t), &txy_bytes) ||
+        !vis_mul3_size_ok((size_t)N_sp, (size_t)(HD / 2u), sizeof(float), &rope_bytes)) {
+#if defined(MADV_DONTNEED)
+        (void)madvise(base, fsz, MADV_DONTNEED);
+#endif
+        munmap(base, fsz); vis_fadvise_dontneed(fd); close(fd);
+        return -1;
+    }
 
     uint32_t n_threads = o.n_threads;
     if (n_threads == 0u) {
@@ -6399,34 +6596,25 @@ int q4_vis_encode_video_patches(const char *q4v_path,
     vis_pool_t pool;
     vis_pool_init(&pool, ocl.ok ? 1u : n_threads, ocl.ok);
 
-    float    *x       = (float *)malloc((size_t)N_max * D * sizeof(float));
-    float    *hbuf    = (float *)malloc((size_t)N_max * D * sizeof(float));
+    float    *x       = (float *)malloc(x_bytes);
+    float    *hbuf    = (float *)malloc(x_bytes);
     /* Single aliased scratch_big for 100% disjoint-lifetime qkv / ffn_buf / m1 */
-    size_t sb_bytes   = (size_t)N_max * 3u * D * sizeof(float);
-    {
-        const size_t sz_ffn = (size_t)N_max * FFN * sizeof(float);
-        const size_t sz_m1  = (size_t)M_max * MH  * sizeof(float);
-        if (sz_ffn > sb_bytes) sb_bytes = sz_ffn;
-        if (sz_m1  > sb_bytes) sb_bytes = sz_m1;
-    }
+    size_t sb_bytes   = sb_qkv;
+    if (sb_ffn > sb_bytes) sb_bytes = sb_ffn;
+    if (sb_m1  > sb_bytes) sb_bytes = sb_m1;
     float    *scratch_big = (float *)malloc(sb_bytes);
     float    *qkv     = scratch_big;
     float    *ffn_buf = scratch_big;
     float    *m1      = scratch_big;
-    uint32_t vmax_len = 3u * D;
-    if (FFN > vmax_len) vmax_len = FFN;
-    if (MH  > vmax_len) vmax_len = MH;
-    if (DO  > vmax_len) vmax_len = DO;
-    float    *vec_max = (float *)malloc((size_t)vmax_len * sizeof(float));
-    const size_t norm_cap = (MI > D) ? (size_t)MI : (size_t)D;
-    float    *nw_buf  = (float *)malloc(norm_cap * sizeof(float));
-    float    *nb_buf  = (float *)malloc(norm_cap * sizeof(float));
-    float    *y_out   = (float *)malloc((size_t)M * DO * sizeof(float));
-    float    *pos_sp  = (float *)malloc((size_t)N_sp * D * sizeof(float));
-    uint32_t *tx_arr  = (uint32_t *)malloc((size_t)N_sp * sizeof(uint32_t));
-    uint32_t *ty_arr  = (uint32_t *)malloc((size_t)N_sp * sizeof(uint32_t));
-    float    *rope_c  = (float *)malloc((size_t)N_sp * (HD / 2u) * sizeof(float));
-    float    *rope_s  = (float *)malloc((size_t)N_sp * (HD / 2u) * sizeof(float));
+    float    *vec_max = (float *)malloc(vmax_bytes);
+    float   *nw_buf   = (float *)malloc(norm_bytes);
+    float   *nb_buf   = (float *)malloc(norm_bytes);
+    float    *y_out   = (float *)malloc(yout_bytes);
+    float    *pos_sp  = (float *)malloc(pos_bytes);
+    uint32_t *tx_arr  = (uint32_t *)calloc((size_t)N_sp, sizeof(uint32_t));
+    uint32_t *ty_arr  = (uint32_t *)calloc((size_t)N_sp, sizeof(uint32_t));
+    float    *rope_c  = (float *)malloc(rope_bytes);
+    float    *rope_s  = (float *)malloc(rope_bytes);
 
     int rc = -1;
     if (!x || !hbuf || !scratch_big || !vec_max || !nw_buf || !nb_buf ||
@@ -6446,9 +6634,11 @@ int q4_vis_encode_video_patches(const char *q4v_path,
     if ((d_pw->flags & Q4_VTFLAG_TEMPORAL_SUMMED) != 0u ||
         d_pw->ndims != 5u || d_pw->dims[0] != D || d_pw->dims[1] != 3u ||
         d_pw->dims[2] != 2u || d_pw->dims[3] != P || d_pw->dims[4] != P) goto done;
-    uint32_t min_rs_pw = q4_vis_row_bytes(d_pw->dtype, K_vid);
+    uint64_t min_rs_pw64 = q4_vis_row_bytes_u64(d_pw->dtype, K_vid);
+    if (min_rs_pw64 == 0ULL || min_rs_pw64 > (uint64_t)UINT32_MAX) goto done;
+    uint32_t min_rs_pw = (uint32_t)min_rs_pw64;
     uint32_t rs_pw = d_pw->row_stride_bytes ? d_pw->row_stride_bytes : min_rs_pw;
-    if (min_rs_pw == 0u || rs_pw < min_rs_pw || (uint64_t)D * rs_pw > d_pw->byte_size) goto done;
+    if (rs_pw < min_rs_pw || (uint64_t)D > UINT64_MAX / (uint64_t)rs_pw || (uint64_t)D * rs_pw > d_pw->byte_size) goto done;
 
     for (uint32_t s = 0; s < N_sp; s++) {
         q4_vis_patch_xy(s, nx, &tx_arr[s], &ty_arr[s]);
@@ -6579,12 +6769,14 @@ int q4_vis_encode_video_patches(const char *q4v_path,
             for (uint32_t ti = 0; ti < tc; ti++) {
                 float *qkv_ti  = qkv  + (size_t)ti * N_sp * 3u * D;
                 float *hbuf_ti = hbuf + (size_t)ti * N_sp * D;
-                attn_task_t at = { qkv_ti, hbuf_ti, N_sp, D, H, HD, 1.0f / sqrtf((float)HD), 0, &pool };
+                attn_task_t at = { qkv_ti, hbuf_ti, N_sp, D, H, HD, 1.0f / sqrtf((float)HD), 0, &pool, 0 };
                 atomic_init(&at.next_h, 0u);
+                atomic_init(&at.oom_err, 0);
                 uint32_t anw = (n_threads > 1u && H >= 2u && N_sp >= 16u)
                              ? ((n_threads < H) ? n_threads : H) : 1u;
                 if (anw > 8u) anw = 8u;
                 vis_pool_run(&pool, anw, attn_run_worker, &at);
+                if (atomic_load_explicit(&at.oom_err, memory_order_acquire) != 0) goto done;
             }
 
             if (!load_vec1d(base, prjb, D, vec_max)) goto done;
@@ -6606,6 +6798,9 @@ int q4_vis_encode_video_patches(const char *q4v_path,
 #endif
         }
 
+        size_t mn_bytes = 0u;
+        if (post_norm && (!vis_mul3_size_ok((size_t)mc, (size_t)MI, sizeof(float), &mn_bytes) ||
+                          mn_bytes > x_bytes)) goto done;
         if (!load_vec1d(base, mnw, mn_dim, nw_buf) || !load_vec1d(base, mnb, mn_dim, nb_buf) ||
             !load_vec1d(base, m1b, MH, vec_max)) goto done;
         vis_layernorm_mt(&pool, n_threads, x, nw_buf, nb_buf, hbuf, post_norm ? mc : nc, mn_dim, hdr.norm_eps);

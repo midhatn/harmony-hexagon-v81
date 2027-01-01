@@ -946,6 +946,7 @@ static void test_v150_ming_math_tokenizer_and_guards(void) {
         memset(&td, 0, sizeof(td));
         td.qtype = (uint16_t)Q4_IMG_QT_FP8_E4M3;
         td.dims[0] = N; td.dims[1] = K;
+        td.byte_size = (uint64_t)(fp8_soff + (size_t)N * ng * sizeof(float));
         td.plane_off[1] = (uint32_t)fp8_soff;
         td.plane_off[2] = 64u;
 
@@ -974,6 +975,7 @@ static void test_v150_ming_math_tokenizer_and_guards(void) {
         memset(&td, 0, sizeof(td));
         td.qtype = (uint16_t)Q4_QT_HVX_W4_G64;
         td.dims[0] = N; td.dims[1] = K;
+        td.byte_size = (uint64_t)w4_bytes;
         int rc_w4 = q4_img_linear_q(NULL, &td, w_w4, 0ULL, false, NULL, X, Y, M, N, false, NULL);
         float max_e_w4 = 0.0f;
         for (uint32_t n = 0u; n < N; n++) {
@@ -998,6 +1000,7 @@ static void test_v150_ming_math_tokenizer_and_guards(void) {
         memset(&td, 0, sizeof(td));
         td.qtype = (uint16_t)Q4_QT_HVX_Q8_G64;
         td.dims[0] = N; td.dims[1] = K;
+        td.byte_size = (uint64_t)q8_bytes;
         int rc_q8 = q4_img_linear_q(NULL, &td, w_q8, 0ULL, false, bias, X, Y, M, N, false, NULL);
         float max_e_q8 = 0.0f;
         for (uint32_t n = 0u; n < N; n++) {
@@ -1513,6 +1516,7 @@ static void test_v153_flux2_klein_4b_all_gates(void) {
         memset(&td, 0, sizeof(td));
         td.qtype = (uint16_t)Q4_QT_F32;
         td.dims[0] = N; td.dims[1] = K;
+        td.byte_size = (uint64_t)((size_t)N * K * sizeof(float));
         td.flags = Q4_IMG_TFLAG_FWHT64;
         td.fwht_seed = Q4_FWHT_SEED_CANONICAL;
         int rc = q4_img_linear_q(NULL, &td, (const uint8_t *)W_rot, 0ULL, false, NULL, X, Y_got, M, N, false, NULL);
@@ -1580,6 +1584,7 @@ static void test_v153_flux2_klein_4b_all_gates(void) {
         td.layout_mode  = (uint8_t)Q4_LAYOUT_ROW_MAJOR;
         td.dims[0]      = N;
         td.dims[1]      = K;
+        td.byte_size    = (uint64_t)tot_b;
         td.plane_off[0] = 0u;
         td.plane_off[1] = (uint32_t)sc_off;
         td.plane_off[2] = 0u; /* scale_group == 0 -> per-row float32[N] */
@@ -1622,9 +1627,10 @@ static void test_v153_flux2_klein_4b_all_gates(void) {
         }
         q4_img_tensor_desc_t td;
         memset(&td, 0, sizeof(td));
-        td.qtype   = (uint16_t)Q4_QT_BF16;
-        td.dims[0] = N;
-        td.dims[1] = K;
+        td.qtype     = (uint16_t)Q4_QT_BF16;
+        td.dims[0]   = N;
+        td.dims[1]   = K;
+        td.byte_size = (uint64_t)((size_t)N * K * sizeof(uint16_t));
         int rc = q4_img_linear_q(NULL, &td, (const uint8_t *)W_bf16, 0ULL, false,
                                  B, X, Y_got, 1u, N, false, NULL);
         float max_e = 0.0f;
@@ -1657,9 +1663,10 @@ static void test_v153_flux2_klein_4b_all_gates(void) {
         }
         q4_img_tensor_desc_t tdo;
         memset(&tdo, 0, sizeof(tdo));
-        tdo.qtype   = (uint16_t)Q4_QT_BF16;
-        tdo.dims[0] = No;
-        tdo.dims[1] = Ko;
+        tdo.qtype     = (uint16_t)Q4_QT_BF16;
+        tdo.dims[0]   = No;
+        tdo.dims[1]   = Ko;
+        tdo.byte_size = (uint64_t)((size_t)No * Ko * sizeof(uint16_t));
         int rco = q4_img_linear_q(NULL, &tdo, (const uint8_t *)Wo, 0ULL, false,
                                   NULL, Xo, Yo, Mo, Ys, true, NULL);
         float max_eo = 0.0f;
@@ -7486,6 +7493,93 @@ static void test_v421_d1b_host_dma_and_ocl_vae(void) {
     }
 }
 
+/* =========================================================================
+ * 20. v4.2.2 E-5 Hardening Regressions (#369 #3/#9, #365)
+ * ========================================================================= */
+static void test_v422_e5_math_and_stream_hardening(void) {
+    printf("[test] 20. v4.2.2 E-5 math bounds (byte_size==0/trunc) & stream align_up_sz overflow guards...\n");
+
+    /* 20a. #369 #3: q4_img_dequant_weight_row & q4_img_linear_q reject byte_size==0 & truncated weights */
+    {
+        uint8_t tiny[16];
+        memset(tiny, 0x38, sizeof(tiny));
+        float out[64];
+        float X[64];
+        float Y[4];
+        for (uint32_t i = 0u; i < 64u; i++) X[i] = 1.0f;
+
+        const uint16_t qtypes[5] = {
+            (uint16_t)Q4_QT_F32,
+            (uint16_t)Q4_QT_BF16,
+            (uint16_t)Q4_IMG_QT_FP8_E4M3,
+            (uint16_t)Q4_QT_HVX_Q8_G64,
+            (uint16_t)Q4_QT_HVX_W4_G64
+        };
+        bool all_rejected = true;
+        for (int qi = 0; qi < 5; qi++) {
+            q4_img_tensor_desc_t td;
+            memset(&td, 0, sizeof(td));
+            td.qtype       = qtypes[qi];
+            td.layout_mode = (qtypes[qi] == (uint16_t)Q4_QT_HVX_Q8_G64)
+                           ? (uint8_t)Q4_LAYOUT_ROW_MAJOR : (uint8_t)Q4_LAYOUT_HVX_TILE32;
+            td.dims[0]     = 4u;
+            td.dims[1]     = 64u;
+
+            /* Case 1: byte_size == 0 must zero out_row & fail linear_q with Q4_IMG_ERR_FORMAT */
+            td.byte_size = 0ULL;
+            for (uint32_t k = 0u; k < 64u; k++) out[k] = 7.0f;
+            q4_img_dequant_weight_row(&td, tiny, 0u, out);
+            for (uint32_t k = 0u; k < 64u; k++) {
+                if (out[k] != 0.0f) all_rejected = false;
+            }
+            if (q4_img_linear_q(NULL, &td, tiny, 0ULL, false, NULL, X, Y, 1u, 4u, false, NULL) != Q4_IMG_ERR_FORMAT) {
+                all_rejected = false;
+            }
+
+            /* Case 2: truncated byte_size = 16 B (far smaller than 4x64 row) must fail closed */
+            td.byte_size = sizeof(tiny);
+            for (uint32_t k = 0u; k < 64u; k++) out[k] = 7.0f;
+            q4_img_dequant_weight_row(&td, tiny, 0u, out);
+            for (uint32_t k = 0u; k < 64u; k++) {
+                if (out[k] != 0.0f) all_rejected = false;
+            }
+            if (q4_img_linear_q(NULL, &td, tiny, 0ULL, false, NULL, X, Y, 1u, 4u, false, NULL) != Q4_IMG_ERR_FORMAT) {
+                all_rejected = false;
+            }
+        }
+
+        /* Also verify HVX_Q8_G64 TILE32 truncated byte_size fails closed */
+        {
+            q4_img_tensor_desc_t td;
+            memset(&td, 0, sizeof(td));
+            td.qtype       = (uint16_t)Q4_QT_HVX_Q8_G64;
+            td.layout_mode = (uint8_t)Q4_LAYOUT_HVX_TILE32;
+            td.dims[0]     = 32u;
+            td.dims[1]     = 64u;
+            td.byte_size   = sizeof(tiny);
+            if (q4_img_linear_q(NULL, &td, tiny, 0ULL, false, NULL, X, Y, 1u, 32u, false, NULL) != Q4_IMG_ERR_FORMAT) {
+                all_rejected = false;
+            }
+        }
+
+        CHECK(all_rejected,
+              "[v422-20a] #369 #3 byte_size==0 and truncated weights fail closed across F32/BF16/FP8/Q8_ROW/Q8_T32/W4");
+    }
+
+    /* 20b. #369 #9: q4_img_stream_create rejects SIZE_MAX align_up_sz wraparound */
+    {
+        q4_img_stream_t *s1 = q4_img_stream_create(NULL, SIZE_MAX, 4096u);
+        q4_img_stream_t *s2 = q4_img_stream_create(NULL, SIZE_MAX - 100u, 4096u);
+        q4_img_stream_t *s3 = q4_img_stream_create(NULL, 4096u, SIZE_MAX);
+        bool ok = (s1 == NULL && s2 == NULL && s3 == NULL);
+        if (s1) q4_img_stream_destroy(s1);
+        if (s2) q4_img_stream_destroy(s2);
+        if (s3) q4_img_stream_destroy(s3);
+        CHECK(ok,
+              "[v422-20b] #369 #9 q4_img_stream_create rejects SIZE_MAX align_up_sz wraparound");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -7508,6 +7602,7 @@ int main(void) {
     test_v41_flux2_speedup_parity_cv2_and_ocl_cache();
     test_v42_issue_302_regressions();
     test_v421_d1b_host_dma_and_ocl_vae();
+    test_v422_e5_math_and_stream_hardening();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

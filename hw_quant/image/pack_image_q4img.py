@@ -155,6 +155,10 @@ Q4_IMG_FLAG_IS_DISTILLED = 1 << 1
 Q4_IMG_FLAG_HAS_PREVIEW_PROJ = 1 << 2
 Q4_IMG_FLAG_HAS_VAE_BN = 1 << 3
 Q4_IMG_FLAG_FP32_ADALN = 1 << 4
+Q4_IMG_FLAG_HDR_AUTH_SHA256 = 1 << 5
+
+_HDR_PAYLOAD_SHA256_OFF = 336
+_HDR_PAYLOAD_SHA256_LEN = 32
 
 # Per-tensor flags (q4_img_tensor_desc_t.flags, uint8_t)
 Q4_IMG_TFLAG_BF16_PINNED = 1 << 0
@@ -3224,9 +3228,22 @@ def _write_page_aligned(f, blob: bytes) -> Tuple[int, int]:
     return off, len(blob)
 
 
-def _stream_sha256_range(path: Path, start_off: int, end_off: int) -> bytes:
-    """Compute FIPS 180-4 SHA-256 over `[start_off .. end_off)` in 4 MiB streaming chunks."""
+def _zero_hdr_payload_sha256(hdr_raw: bytes) -> bytes:
+    """Return a 4096 B copy of `hdr_raw` with the 32-byte payload_sha256 field zeroed."""
+    if len(hdr_raw) != Q4_IMG_HEADER_BYTES:
+        raise ValueError(f"Expected {Q4_IMG_HEADER_BYTES} B header, got {len(hdr_raw)}")
+    return (
+        hdr_raw[:_HDR_PAYLOAD_SHA256_OFF]
+        + (b"\x00" * _HDR_PAYLOAD_SHA256_LEN)
+        + hdr_raw[_HDR_PAYLOAD_SHA256_OFF + _HDR_PAYLOAD_SHA256_LEN :]
+    )
+
+
+def _stream_sha256_range(path: Path, start_off: int, end_off: int, *, prefix: bytes = b"") -> bytes:
+    """Compute FIPS 180-4 SHA-256 over `prefix || [start_off .. end_off)` in 4 MiB streaming chunks."""
     h = hashlib.sha256()
+    if prefix:
+        h.update(prefix)
     remaining = max(0, end_off - start_off)
     with open(path, "rb") as f:
         f.seek(start_off)
@@ -3622,11 +3639,8 @@ def pack_q4img(
                 f.write(db)
             f.flush()
 
-        # Stream FIPS 180-4 payload_sha256 over [tensor_table_off .. total_file_bytes)
-        payload_sha256 = _stream_sha256_range(tmp_path, tensor_table_off, total_file_bytes)
-
-        # Build header flags
-        hdr_flags = 0
+        # Build header flags (v3.0.1+ #126: authenticate 4096 B header + payload)
+        hdr_flags = Q4_IMG_FLAG_HDR_AUTH_SHA256
         if commercial_ok:
             hdr_flags |= Q4_IMG_FLAG_COMMERCIAL_OK
         if arch.is_distilled:
@@ -3721,7 +3735,7 @@ def pack_q4img(
             _cfg_float(src.config, "norm_eps", _cfg_float(src.config, "eps", arch.norm_eps)),
         )
 
-        hdr_bytes = pack_img_header(
+        hdr_zeroed = pack_img_header(
             arch_id=arch.arch_id,
             component_kind=arch.component_kind,
             flags=hdr_flags,
@@ -3755,7 +3769,16 @@ def pack_q4img(
             license_spdx=license_spdx,
             quant_profile=qprof_str,
             source_sha256=src_sha256,
-            payload_sha256=payload_sha256,
+            payload_sha256=b"\x00" * 32,
+        )
+        # Stream FIPS 180-4 payload_sha256 over hdr_zeroed[0..4096) || [tensor_table_off .. total_file_bytes)
+        payload_sha256 = _stream_sha256_range(
+            tmp_path, tensor_table_off, total_file_bytes, prefix=hdr_zeroed
+        )
+        hdr_bytes = (
+            hdr_zeroed[:_HDR_PAYLOAD_SHA256_OFF]
+            + payload_sha256
+            + hdr_zeroed[_HDR_PAYLOAD_SHA256_OFF + _HDR_PAYLOAD_SHA256_LEN :]
         )
 
         # Write final 4096 B header at offset 0 and atomically rename into place
@@ -3978,13 +4001,14 @@ def merge_vision_into_te_q4img(
             fout.write(db)
         fout.flush()
 
-    payload_sha256 = _stream_sha256_range(tmp_p, tensor_table_off, total_file_bytes)
     src_sha256 = hashlib.sha256(hdr_b["source_sha256"] + b"+vit:" + hdr_v["source_sha256"]).digest()
     base_qprof = str(hdr_b["quant_profile"])
     qprof_str = base_qprof if "-vit" in base_qprof else f"{base_qprof}-vit"
 
-    hdr_flags_merged = int(hdr_b["flags"]) & ~(Q4_IMG_FLAG_HAS_PREVIEW_PROJ | Q4_IMG_FLAG_HAS_VAE_BN)
-    hdr_bytes = pack_img_header(
+    hdr_flags_merged = (
+        int(hdr_b["flags"]) & ~(Q4_IMG_FLAG_HAS_PREVIEW_PROJ | Q4_IMG_FLAG_HAS_VAE_BN)
+    ) | Q4_IMG_FLAG_HDR_AUTH_SHA256
+    hdr_zeroed = pack_img_header(
         arch_id=int(hdr_b["arch_id"]),
         component_kind=int(hdr_b["component_kind"]),
         flags=hdr_flags_merged,
@@ -4018,7 +4042,15 @@ def merge_vision_into_te_q4img(
         license_spdx=str(hdr_b["license_spdx"]),
         quant_profile=qprof_str,
         source_sha256=src_sha256,
-        payload_sha256=payload_sha256,
+        payload_sha256=b"\x00" * 32,
+    )
+    payload_sha256 = _stream_sha256_range(
+        tmp_p, tensor_table_off, total_file_bytes, prefix=hdr_zeroed
+    )
+    hdr_bytes = (
+        hdr_zeroed[:_HDR_PAYLOAD_SHA256_OFF]
+        + payload_sha256
+        + hdr_zeroed[_HDR_PAYLOAD_SHA256_OFF + _HDR_PAYLOAD_SHA256_LEN :]
     )
     with open(tmp_p, "r+b") as f:
         f.seek(0)
@@ -4111,8 +4143,13 @@ def verify_q4img(
     # Commercial License Guard check (rejects forged COMMERCIAL_OK flags!)
     _check_license_guard_header(hdr)
 
-    # FIPS 180-4 payload SHA-256 verification
-    calc_sha = _stream_sha256_range(p, int(hdr["tensor_table_off"]), actual_size)
+    # FIPS 180-4 payload SHA-256 verification (matches src_img/q4_img_loader.c:791-795)
+    sha_prefix = (
+        _zero_hdr_payload_sha256(hdr_raw)
+        if (int(hdr["flags"]) & Q4_IMG_FLAG_HDR_AUTH_SHA256)
+        else b""
+    )
+    calc_sha = _stream_sha256_range(p, int(hdr["tensor_table_off"]), actual_size, prefix=sha_prefix)
     if calc_sha != hdr["payload_sha256"]:
         raise VerifyError(
             f"payload_sha256 MISMATCH (corrupt container!): "

@@ -89,6 +89,8 @@ struct q4_img_engine {
     q4_img_dsp_caps_t          caps;
     pthread_mutex_t            cancel_mu;
     bool                       cancel_mu_inited;
+    pthread_mutex_t            vtcm_mu;
+    bool                       vtcm_mu_inited;
     bool                       dsp_active_init;
     _Atomic bool               cancel_flag;
     _Atomic bool               cancel_armed_preempt;
@@ -418,6 +420,13 @@ int q4_img_engine_open(const q4_img_open_cfg_t *cfg,
         return Q4_IMG_ERR_OOM;
     }
     eng->cancel_mu_inited = true;
+    if (pthread_mutex_init(&eng->vtcm_mu, NULL) != 0) {
+        (void)pthread_mutex_destroy(&eng->cancel_mu);
+        free(eng);
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_img_engine_open: vtcm mutex init failed");
+        return Q4_IMG_ERR_OOM;
+    }
+    eng->vtcm_mu_inited = true;
     atomic_init(&eng->cancel_flag, false);
     atomic_init(&eng->cancel_armed_preempt, false);
     atomic_init(&eng->local_yielded, false);
@@ -529,10 +538,12 @@ int q4_img_engine_yield_vtcm(q4_img_engine_t *eng,
                              uint32_t *out_released_bytes) {
     if (out_released_bytes) *out_released_bytes = 0u;
     if (!eng) return Q4_IMG_ERR_ARG;
+    pthread_mutex_lock(&eng->vtcm_mu);
     atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
     if (eng->rpc) {
         int rc = q4_img_fastrpc_yield_vtcm(eng->rpc, flags, out_released_bytes);
         q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
+        pthread_mutex_unlock(&eng->vtcm_mu);
         return rc;
     }
     if ((flags & Q4_IMG_YIELD_FLAG_FORCE_CANCEL) != 0u) {
@@ -543,6 +554,7 @@ int q4_img_engine_yield_vtcm(q4_img_engine_t *eng,
     atomic_store_explicit(&eng->local_yielded, true, memory_order_release);
     eng->caps.vtcm_yielded      = true;
     eng->caps.vtcm_locked_bytes = 0u;
+    pthread_mutex_unlock(&eng->vtcm_mu);
     return Q4_IMG_OK;
 }
 
@@ -553,18 +565,24 @@ int q4_img_engine_resume_vtcm(q4_img_engine_t *eng,
     if (out_locked_bytes) *out_locked_bytes = 0u;
     if (out_hmx_lock_rc)  *out_hmx_lock_rc  = 0;
     if (!eng) return Q4_IMG_ERR_ARG;
-    atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
+    pthread_mutex_lock(&eng->vtcm_mu);
     if (eng->rpc) {
         int rc = q4_img_fastrpc_resume_vtcm(eng->rpc, flags, out_locked_bytes, out_hmx_lock_rc);
         q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
+        if (rc == Q4_IMG_OK || !q4_img_fastrpc_is_yielded(eng->rpc)) {
+            atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
+        }
+        pthread_mutex_unlock(&eng->vtcm_mu);
         return rc;
     }
     (void)flags;
+    atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
     uint32_t f = atomic_load_explicit(&eng->local_preempt_flags, memory_order_acquire);
     f &= ~(Q4_IMG_PREEMPT_CANCEL | Q4_IMG_PREEMPT_AUTO_YIELD);
     atomic_store_explicit(&eng->local_preempt_flags, f, memory_order_release);
     atomic_store_explicit(&eng->local_yielded, false, memory_order_release);
     eng->caps.vtcm_yielded = false;
+    pthread_mutex_unlock(&eng->vtcm_mu);
     return Q4_IMG_OK;
 }
 
@@ -573,21 +591,62 @@ int q4_img_engine_resume_vtcm(q4_img_engine_t *eng,
  * while keeping all persistent dma40 ext_maps[] intact (#3802). */
 static void eng_park_cdsp_for_gpu_vae(q4_img_engine_t *eng) {
     if (!eng || !eng->rpc || !eng->dsp_active_init) return;
-    if (atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire)) return;
-    if (q4_img_fastrpc_is_yielded(eng->rpc)) return;
-    if (q4_img_fastrpc_yield_vtcm(eng->rpc, Q4_IMG_YIELD_FLAG_POWER_DOWN_COPR, NULL) == Q4_IMG_OK) {
-        atomic_store_explicit(&eng->cdsp_stage3_parked, true, memory_order_release);
+    pthread_mutex_lock(&eng->vtcm_mu);
+    if (!atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire) &&
+        !q4_img_fastrpc_is_yielded(eng->rpc)) {
+        if (q4_img_fastrpc_yield_vtcm(eng->rpc, Q4_IMG_YIELD_FLAG_POWER_DOWN_COPR, NULL) == Q4_IMG_OK) {
+            atomic_store_explicit(&eng->cdsp_stage3_parked, true, memory_order_release);
+            q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
+        }
     }
+    pthread_mutex_unlock(&eng->vtcm_mu);
 }
 
 static int eng_unpark_cdsp_from_gpu_vae(q4_img_engine_t *eng) {
     if (!eng) return Q4_IMG_OK;
-    if (!atomic_exchange_explicit(&eng->cdsp_stage3_parked, false, memory_order_acq_rel)) {
+    pthread_mutex_lock(&eng->vtcm_mu);
+    if (!atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire)) {
+        pthread_mutex_unlock(&eng->vtcm_mu);
         return Q4_IMG_OK;
     }
-    if (!eng->rpc) return Q4_IMG_OK;
+    if (!eng->rpc) {
+        atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
+        pthread_mutex_unlock(&eng->vtcm_mu);
+        return Q4_IMG_OK;
+    }
     int rc = q4_img_fastrpc_resume_vtcm(eng->rpc, 0u, NULL, NULL);
     q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
+    /* Keep cdsp_stage3_parked set if resume failed while rpc remains yielded so
+     * subsequent calls can retry unparking instead of locking out in Q4_IMG_ERR_YIELDED. */
+    if (rc == Q4_IMG_OK || !q4_img_fastrpc_is_yielded(eng->rpc)) {
+        atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
+    }
+    pthread_mutex_unlock(&eng->vtcm_mu);
+    return rc;
+}
+
+static int eng_prepare_vtcm_for_generate(q4_img_engine_t *eng) {
+    if (!eng) return Q4_IMG_ERR_ARG;
+    pthread_mutex_lock(&eng->vtcm_mu);
+    const bool parked = atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire);
+    if (!parked) {
+        const bool yielded = eng->rpc
+                           ? q4_img_fastrpc_is_yielded(eng->rpc)
+                           : atomic_load_explicit(&eng->local_yielded, memory_order_acquire);
+        pthread_mutex_unlock(&eng->vtcm_mu);
+        return yielded ? Q4_IMG_ERR_YIELDED : Q4_IMG_OK;
+    }
+    if (!eng->rpc) {
+        atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
+        pthread_mutex_unlock(&eng->vtcm_mu);
+        return Q4_IMG_OK;
+    }
+    int rc = q4_img_fastrpc_resume_vtcm(eng->rpc, 0u, NULL, NULL);
+    q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
+    if (rc == Q4_IMG_OK || !q4_img_fastrpc_is_yielded(eng->rpc)) {
+        atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
+    }
+    pthread_mutex_unlock(&eng->vtcm_mu);
     return rc;
 }
 
@@ -634,9 +693,16 @@ int q4_img_engine_clear_preempt(q4_img_engine_t *eng) {
 
 bool q4_img_engine_is_yielded(const q4_img_engine_t *eng) {
     if (!eng) return false;
-    if (atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire)) return false;
-    if (eng->rpc) return q4_img_fastrpc_is_yielded(eng->rpc);
-    return atomic_load_explicit(&eng->local_yielded, memory_order_acquire);
+    q4_img_engine_t *m = (q4_img_engine_t *)eng;
+    pthread_mutex_lock(&m->vtcm_mu);
+    bool res = false;
+    if (!atomic_load_explicit(&m->cdsp_stage3_parked, memory_order_acquire)) {
+        res = m->rpc
+            ? q4_img_fastrpc_is_yielded(m->rpc)
+            : atomic_load_explicit(&m->local_yielded, memory_order_acquire);
+    }
+    pthread_mutex_unlock(&m->vtcm_mu);
+    return res;
 }
 
 static void eng_maybe_yield_on_preempt(q4_img_engine_t *eng,
@@ -748,6 +814,10 @@ void q4_img_engine_close(q4_img_engine_t *eng) {
     q4_img_file_close(eng->vae);
     q4_img_file_close(eng->te);
     q4_img_file_close(eng->dit);
+    if (eng->vtcm_mu_inited) {
+        (void)pthread_mutex_destroy(&eng->vtcm_mu);
+        eng->vtcm_mu_inited = false;
+    }
     if (eng->cancel_mu_inited) {
         (void)pthread_mutex_destroy(&eng->cancel_mu);
         eng->cancel_mu_inited = false;
@@ -767,18 +837,22 @@ void q4_img_engine_get_caps(const q4_img_engine_t *eng, q4_img_dsp_caps_t *out_c
         snprintf(out_caps->backend_name, sizeof(out_caps->backend_name), "cpu-ref");
         return;
     }
-    if (eng->rpc) {
-        q4_img_fastrpc_get_caps(eng->rpc, out_caps);
-        if (atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire)) {
+    q4_img_engine_t *m = (q4_img_engine_t *)eng;
+    pthread_mutex_lock(&m->vtcm_mu);
+    if (m->rpc) {
+        q4_img_fastrpc_get_caps(m->rpc, out_caps);
+        if (atomic_load_explicit(&m->cdsp_stage3_parked, memory_order_acquire)) {
             out_caps->vtcm_yielded = false;
         }
+        pthread_mutex_unlock(&m->vtcm_mu);
         return;
     }
-    *out_caps = eng->caps;
-    out_caps->vtcm_yielded = atomic_load_explicit(&eng->local_yielded, memory_order_acquire);
+    *out_caps = m->caps;
+    out_caps->vtcm_yielded = atomic_load_explicit(&m->local_yielded, memory_order_acquire);
     if (out_caps->vtcm_yielded) {
         out_caps->vtcm_locked_bytes = 0u;
     }
+    pthread_mutex_unlock(&m->vtcm_mu);
 }
 
 /* =========================================================================
@@ -2606,14 +2680,13 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
         return Q4_IMG_ERR_ARG;
     }
 
-    if (q4_img_engine_is_yielded(eng)) {
-        eng_set_err(eng, "compute rejected while VTCM is yielded (call resume_vtcm first)");
-        return Q4_IMG_ERR_YIELDED;
-    }
-
-    /* Wake CDSP back up if the previous generation parked it in POWER_SAVER_MODE for GPU VAE. */
+    /* Atomically reject externally yielded VTCM or wake CDSP if Stage-3 GPU VAE parked it. */
     {
-        int urc = eng_unpark_cdsp_from_gpu_vae(eng);
+        int urc = eng_prepare_vtcm_for_generate(eng);
+        if (urc == Q4_IMG_ERR_YIELDED) {
+            eng_set_err(eng, "compute rejected while VTCM is yielded (call resume_vtcm first)");
+            return Q4_IMG_ERR_YIELDED;
+        }
         if (urc != Q4_IMG_OK) {
             eng_set_err(eng, "q4_img_engine_generate: failed to resume CDSP after Stage-3 GPU VAE park");
             return urc;

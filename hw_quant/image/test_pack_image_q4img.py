@@ -164,6 +164,7 @@ class TestPackImageQ4Img(unittest.TestCase):
         _check_macro("Q4_IMG_FLAG_HAS_PREVIEW_PROJ", pk.Q4_IMG_FLAG_HAS_PREVIEW_PROJ)
         _check_macro("Q4_IMG_FLAG_HAS_VAE_BN", pk.Q4_IMG_FLAG_HAS_VAE_BN)
         _check_macro("Q4_IMG_FLAG_FP32_ADALN", pk.Q4_IMG_FLAG_FP32_ADALN)
+        _check_macro("Q4_IMG_FLAG_HDR_AUTH_SHA256", pk.Q4_IMG_FLAG_HDR_AUTH_SHA256)
         _check_macro("Q4_IMG_TFLAG_BF16_PINNED", pk.Q4_IMG_TFLAG_BF16_PINNED)
         _check_macro("Q4_IMG_TFLAG_FP32_ACCUM_REQ", pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ)
         _check_macro("Q4_IMG_TFLAG_FWHT64", pk.Q4_IMG_TFLAG_FWHT64)
@@ -2295,6 +2296,143 @@ class TestPackImageQ4Img(unittest.TestCase):
             self.assertEqual(mrep["tensor_count"], len(s_base) + 30)
             ver_m = pk.verify_q4img(merged_out, check_dequant=True, verbose=False)
             self.assertEqual(ver_m["status"], "PASS")
+
+    def test_22_hdr_auth_sha256_pack_merge_verify_and_legacy_compat(self) -> None:
+        """Verify #369 #8 Q4_IMG_FLAG_HDR_AUTH_SHA256 matches q4_img_loader.c:791-795."""
+        import hashlib
+
+        rng = np.random.default_rng(20270101)
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Pack a minimal Qwen3-4B TE and confirm HDR_AUTH_SHA256 is set & verified
+            h = 512
+            src_file = Path(td) / "te_hdr_auth.safetensors"
+            sd = {
+                "model.embed_tokens.weight": _seeded_bf16(rng, (32, h)),
+                "model.norm.weight": _seeded_bf16(rng, (h,), std=0.2),
+            }
+            save_file(sd, str(src_file))
+
+            out_p = Path(td) / "te_hdr_auth.q4img"
+            man = pk.pack_q4img(
+                arch_name="qwen3_4b_te",
+                profile_name="q_max_w8",
+                src_path=src_file,
+                out_path=out_p,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertTrue(bool(man["flags"] & pk.Q4_IMG_FLAG_HDR_AUTH_SHA256))
+            raw = bytearray(out_p.read_bytes())
+            hdr = pk.unpack_img_header(bytes(raw[: pk.Q4_IMG_HEADER_BYTES]))
+            self.assertTrue(bool(hdr["flags"] & pk.Q4_IMG_FLAG_HDR_AUTH_SHA256))
+
+            # Independent FIPS 180-4 cross-check matching src_img/q4_img_loader.c:791-795
+            hdr_zeroed = bytearray(raw[: pk.Q4_IMG_HEADER_BYTES])
+            hdr_zeroed[336:368] = b"\x00" * 32
+            exp_sha = hashlib.sha256(
+                bytes(hdr_zeroed) + bytes(raw[hdr["tensor_table_off"] :])
+            ).digest()
+            self.assertEqual(hdr["payload_sha256"], exp_sha)
+            self.assertEqual(pk.verify_q4img(out_p, verbose=False)["status"], "PASS")
+
+            # Tampering a header field (default_steps @ offset 88) MUST fail SHA-256!
+            tampered_hdr = Path(td) / "tampered_hdr.q4img"
+            bad = bytearray(raw)
+            bad[88] ^= 0x01
+            tampered_hdr.write_bytes(bytes(bad))
+            with self.assertRaisesRegex(pk.VerifyError, "payload_sha256 MISMATCH"):
+                pk.verify_q4img(tampered_hdr, verbose=False)
+
+            # Stripping Q4_IMG_FLAG_HDR_AUTH_SHA256 (downgrade attack) MUST fail SHA-256!
+            downgraded = Path(td) / "downgraded.q4img"
+            dg = bytearray(raw)
+            old_flags = struct.unpack_from("<I", dg, 20)[0]
+            struct.pack_into("<I", dg, 20, old_flags & ~pk.Q4_IMG_FLAG_HDR_AUTH_SHA256)
+            downgraded.write_bytes(bytes(dg))
+            with self.assertRaisesRegex(pk.VerifyError, "payload_sha256 MISMATCH"):
+                pk.verify_q4img(downgraded, verbose=False)
+
+            # Legacy v3.0.0 pack (bit 5 unset + payload-only SHA-256) MUST still pass verify_q4img!
+            legacy_p = Path(td) / "legacy_payload_only.q4img"
+            leg = bytearray(dg)
+            leg_sha = hashlib.sha256(bytes(leg[hdr["tensor_table_off"] :])).digest()
+            leg[336:368] = leg_sha
+            legacy_p.write_bytes(bytes(leg))
+            self.assertEqual(pk.verify_q4img(legacy_p, verbose=False)["status"], "PASS")
+
+            # 2. Verify merge_vision_into_te_q4img authenticates header + payload consistently
+            dllm, dv, dmlp, patch_sz = 512, 256, 512, 14
+            dout = dv * 4
+            root = Path(td) / "ming_merge_src"
+            mllm = root / "mllm"
+            mllm.mkdir(parents=True, exist_ok=True)
+            s_vis = {
+                "vision.embeddings.patch_embedding.weight": _seeded_bf16(rng, (dv, 3, 2, patch_sz, patch_sz)),
+                "vision.embeddings.patch_embedding.bias": _seeded_bf16(rng, (dv,)),
+                "vision.embeddings.position_embedding.weight": _seeded_bf16(rng, (16, dv)),
+                "vision.post_layernorm.weight": _seeded_bf16(rng, (dv,), std=0.2),
+                "vision.post_layernorm.bias": _seeded_bf16(rng, (dv,)),
+                "vision.patch_merger.weight": _seeded_bf16(rng, (dout, dout)),
+                "linear_proj.0.bias": _seeded_bf16(rng, (dllm,)),
+                "linear_proj.0.weight": _seeded_bf16(rng, (dllm, dout)),
+                "linear_proj.2.bias": _seeded_bf16(rng, (dllm,)),
+                "linear_proj.2.weight": _seeded_bf16(rng, (dllm, dllm)),
+            }
+            save_file(s_vis, str(mllm / "model.safetensors"))
+            (mllm / "config.json").write_text(json.dumps({"hidden_size": dllm}), encoding="utf-8")
+            vit_out = Path(td) / "vit_only.q4img"
+            pk.pack_q4img(
+                arch_name="ming_bailing_te",
+                profile_name="q_max_w8",
+                src_path=root,
+                out_path=vit_out,
+                vision_only=True,
+                device_str="cpu",
+                verbose=False,
+            )
+            base_dir = Path(td) / "base_only"
+            base_dir.mkdir(parents=True, exist_ok=True)
+            save_file(
+                {
+                    "model.word_embeddings.weight": _seeded_bf16(rng, (32, dllm)),
+                    "model.norm.weight": _seeded_bf16(rng, (dllm,)),
+                    "linear_proj.0.bias": s_vis["linear_proj.0.bias"],
+                    "linear_proj.0.weight": s_vis["linear_proj.0.weight"],
+                    "linear_proj.2.bias": s_vis["linear_proj.2.bias"],
+                    "linear_proj.2.weight": s_vis["linear_proj.2.weight"],
+                    "model.layers.0.input_layernorm.weight": _seeded_bf16(rng, (dllm,)),
+                    "model.layers.0.attention.query_key_value.weight": _seeded_bf16(rng, (dllm, dllm)),
+                    "model.layers.0.attention.dense.weight": _seeded_bf16(rng, (dllm, dllm)),
+                },
+                str(base_dir / "model.safetensors"),
+            )
+            base_out = Path(td) / "base_only.q4img"
+            pk.pack_q4img(
+                arch_name="ming_bailing_te",
+                profile_name="q_max_w8",
+                src_path=base_dir,
+                out_path=base_out,
+                keep_vision=False,
+                device_str="cpu",
+                verbose=False,
+            )
+            merged_out = Path(td) / "merged_auth.q4img"
+            pk.merge_vision_into_te_q4img(
+                base_te_path=base_out,
+                vision_path=vit_out,
+                out_path=merged_out,
+                verbose=False,
+            )
+            mraw = bytearray(merged_out.read_bytes())
+            mhdr = pk.unpack_img_header(bytes(mraw[: pk.Q4_IMG_HEADER_BYTES]))
+            self.assertTrue(bool(mhdr["flags"] & pk.Q4_IMG_FLAG_HDR_AUTH_SHA256))
+            self.assertEqual(pk.verify_q4img(merged_out, verbose=False)["status"], "PASS")
+            # Tampering a header byte in merged pack must fail verification
+            mraw[88] ^= 0x01
+            bad_merged = Path(td) / "merged_tampered.q4img"
+            bad_merged.write_bytes(bytes(mraw))
+            with self.assertRaisesRegex(pk.VerifyError, "payload_sha256 MISMATCH"):
+                pk.verify_q4img(bad_merged, verbose=False)
 
 
 if __name__ == "__main__":

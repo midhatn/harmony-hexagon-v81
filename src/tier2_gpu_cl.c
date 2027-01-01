@@ -2420,6 +2420,7 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
     if (g->GetPlatformIDs(4u, plats, &n_plat) != QCL_SUCCESS || n_plat == 0u) {
         qcl_destroy_impl(g); return NULL;
     }
+    if (n_plat > 4u) n_plat = 4u;
     qcl_device_id dev = NULL;
     for (qcl_uint p = 0; p < n_plat && !dev; p++) {
         qcl_uint nd = 0u;
@@ -2916,7 +2917,23 @@ static uint32_t qcl_register_chunks_impl(void *impl,
                                          uint32_t num_chunks,
                                          bool verbose) {
     q4_tier2_gpu_cl_t *g = (q4_tier2_gpu_cl_t *)impl;
-    if (!g || !chunks || num_chunks == 0u) return 0u;
+    if (!g || !chunks || num_chunks == 0u || g->has_inflight) return 0u;
+    /* Synchronize queue, invalidate recordings, and release prior cl_mem slabs cleanly before
+     * binding new chunks so re-registration never leaks cl_mem or matches stale VAs. */
+    if (g->queue && g->Finish) (void)g->Finish(g->queue);
+    release_recordings(g);
+    g->fitq_args_bound = false;
+    if (g->h_fexp_cache) {
+        memset(g->h_fexp_cache, 0,
+               (size_t)Q4_GPU_FITQ_EXP_CACHE_SIZE * sizeof(qcl_fitq_exp_cache_entry_t));
+    }
+    for (uint32_t i = 0u; i < g->n_chunks; i++) {
+        if (g->chunks[i].mem && g->ReleaseMemObject) {
+            (void)g->ReleaseMemObject(g->chunks[i].mem);
+        }
+    }
+    memset(g->chunks, 0, sizeof(g->chunks));
+    g->n_chunks = 0u;
     const char *req_pol = q4_tier2_gpu_parse_slab_policy(getenv("HARMONY_GPU_SLAB_POLICY"));
     qcl_uint ion_pols[3];
     uint8_t  ion_tags[3];
@@ -2959,14 +2976,17 @@ static uint32_t qcl_register_chunks_impl(void *impl,
                     bound_tag = ion_tags[pi];
                     break;
                 }
-                if (mem) { g->ReleaseMemObject(mem); mem = NULL; }
+                if (mem) {
+                    if (g->ReleaseMemObject) g->ReleaseMemObject(mem);
+                    mem = NULL;
+                }
             }
         }
         if (!mem) {
             mem = g->CreateBuffer(g->ctx, QCL_MEM_READ_ONLY | QCL_MEM_USE_HOST_PTR,
                                   cd->size_bytes, (void *)cd->host_ptr, &err);
             if (!mem || err != QCL_SUCCESS) {
-                if (mem) g->ReleaseMemObject(mem);
+                if (mem && g->ReleaseMemObject) g->ReleaseMemObject(mem);
                 continue;
             }
             bound_tag = 0u;
@@ -4315,11 +4335,19 @@ static int qcl_wait_and_accum_impl(void *impl, float *y_out, uint32_t batch_k) {
     if (!g || !g->has_inflight) return -1;
     g->has_inflight = false;
     uint32_t pi = g->inflight_pairs;
-    if (pi == 0u) return 0;
-    if (!y_out) return -1;
+    if (pi == 0u) {
+        gpu_release_inflight_events(g);
+        return 0;
+    }
 
-    /* Single clFinish waits for all GPU kernels + pipelined FITQ32 async d_fyout readback! */
+    /* Single clFinish waits for all GPU kernels + pipelined FITQ32 async d_fyout readback!
+     * Always finish queue and release inflight events even when y_out == NULL. */
     if (g->Finish(g->queue) != QCL_SUCCESS) {
+        gpu_release_inflight_events(g);
+        atomic_fetch_add_explicit(&g->stat_fallbacks, 1ULL, memory_order_relaxed);
+        return -1;
+    }
+    if (!y_out) {
         gpu_release_inflight_events(g);
         atomic_fetch_add_explicit(&g->stat_fallbacks, 1ULL, memory_order_relaxed);
         return -1;
