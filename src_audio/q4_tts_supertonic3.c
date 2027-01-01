@@ -6425,6 +6425,11 @@ static bool st3_is_sent_end_cp(uint32_t cp) {
            cp == 0x3002u || cp == 0xFF01u || cp == 0xFF1Fu || cp == 0x061Fu;
 }
 
+static bool st3_is_punct_clause_sep_cp(uint32_t cp) {
+    return cp == '\n' || cp == ',' || cp == ':' ||
+           cp == 0x3001u || cp == 0x060Cu || cp == 0xFF0Cu;
+}
+
 static bool st3_is_clause_sep_cp(uint32_t cp) {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' ||
            cp == ',' || cp == 0x3001u || cp == 0x060Cu || cp == 0xFF0Cu;
@@ -6491,6 +6496,7 @@ static size_t st3_split_text_chunks_ex(const char *utf8_text,
             size_t scan = cur;
             size_t cps = 0u;
             size_t last_sent_end = 0u;
+            size_t last_punct_clause_end = 0u;
             size_t last_clause_end = 0u;
             size_t last_safe_end = 0u;
             bool in_tag = false;
@@ -6505,39 +6511,52 @@ static size_t st3_split_text_chunks_ex(const char *utf8_text,
                 if (cp == '>') in_tag = false;
                 if (!in_tag) {
                     last_safe_end = scan;
-                    if (st3_is_sent_end_cp(cp)) last_sent_end = scan;
-                    else if (st3_is_clause_sep_cp(cp)) last_clause_end = scan;
+                    if (st3_is_sent_end_cp(cp)) {
+                        last_sent_end = scan;
+                    } else {
+                        if (st3_is_punct_clause_sep_cp(cp)) last_punct_clause_end = scan;
+                        if (st3_is_clause_sep_cp(cp)) last_clause_end = scan;
+                    }
                 }
             }
 
             size_t cut = scan;
             if (scan < para_end) {
-                if (last_sent_end > cur) cut = last_sent_end;
-                else if (last_clause_end > cur) cut = last_clause_end;
-                else if (n_out == 0u && c0_cap < max_cps) {
-                    /* No natural clause boundary inside progressive c0_cap: continue to max_cps
-                     * so we never break a word or single continuous phrase! */
-                    while (scan < para_end && cps < max_cps) {
-                        uint32_t cp = 0u;
-                        size_t adv = st3_utf8_decode(utf8_text + scan, para_end - scan, &cp);
-                        if (adv == 0u) break;
-                        if (cp == '<') in_tag = true;
-                        scan += adv;
-                        cps++;
-                        if (cp == '>') in_tag = false;
-                        if (!in_tag) {
-                            last_safe_end = scan;
-                            if (st3_is_sent_end_cp(cp)) last_sent_end = scan;
-                            else if (st3_is_clause_sep_cp(cp)) last_clause_end = scan;
+                if (n_out == 0u && c0_cap < max_cps) {
+                    if (last_sent_end > cur) {
+                        cut = last_sent_end;
+                    } else if (last_punct_clause_end > cur) {
+                        cut = last_punct_clause_end;
+                    } else {
+                        /* No natural sentence/punctuation clause boundary inside progressive c0_cap:
+                         * continue scanning to max_cps so we never split mid-phrase at ASCII spaces
+                         * and inject 300 ms silence mid-sentence! */
+                        while (scan < para_end && cps < max_cps) {
+                            uint32_t cp = 0u;
+                            size_t adv = st3_utf8_decode(utf8_text + scan, para_end - scan, &cp);
+                            if (adv == 0u) break;
+                            if (cp == '<') in_tag = true;
+                            scan += adv;
+                            cps++;
+                            if (cp == '>') in_tag = false;
+                            if (!in_tag) {
+                                last_safe_end = scan;
+                                if (st3_is_sent_end_cp(cp)) last_sent_end = scan;
+                                else if (st3_is_clause_sep_cp(cp)) last_clause_end = scan;
+                            }
+                        }
+                        cut = scan;
+                        if (scan < para_end) {
+                            if (last_sent_end > cur) cut = last_sent_end;
+                            else if (last_clause_end > cur) cut = last_clause_end;
+                            else if (last_safe_end > cur) cut = last_safe_end;
                         }
                     }
-                    cut = scan;
-                    if (scan < para_end) {
-                        if (last_sent_end > cur) cut = last_sent_end;
-                        else if (last_clause_end > cur) cut = last_clause_end;
-                        else if (last_safe_end > cur) cut = last_safe_end;
-                    }
-                } else if (last_safe_end > cur) cut = last_safe_end;
+                } else {
+                    if (last_sent_end > cur) cut = last_sent_end;
+                    else if (last_clause_end > cur) cut = last_clause_end;
+                    else if (last_safe_end > cur) cut = last_safe_end;
+                }
             }
             size_t end_trim = cut;
             while (end_trim > cur && (utf8_text[end_trim - 1u] == ' ' || utf8_text[end_trim - 1u] == '\t' ||

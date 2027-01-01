@@ -20,6 +20,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -157,11 +167,11 @@ int q4_ocr_charlm6_load_file(const char *path,
     if (out_lm) *out_lm = NULL;
     if (!path || !path[0] || !out_lm) return Q4_OCR_ERR_ARG;
 
-    const int fd = open(path, O_RDONLY);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return Q4_OCR_ERR_IO;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 ||
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)(sizeof(q4_ocr_charlm6_header_t) + Q4_OCR_CHARLM6_SHA256_BYTES)) {
         close(fd);
         return Q4_OCR_ERR_FORMAT;

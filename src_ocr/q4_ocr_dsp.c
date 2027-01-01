@@ -55,8 +55,23 @@ _Static_assert(sizeof(q4_img_ocr_reader_params_t) == 456, "456B q4_img_ocr_reade
  * 1. Exact Scratch Formula & Width-Bucketing Planner (Host + Android)
  * ========================================================================= */
 
-static inline size_t ocr_dsp_align128(size_t v) {
-    return (v + 127u) & ~(size_t)127u;
+static inline bool ocr_dsp_mul_ok(size_t a, size_t b, size_t *out) {
+    if (a == 0u || b == 0u) { *out = 0u; return true; }
+    if (b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool ocr_dsp_add_ok(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
+static inline bool ocr_dsp_align128_ok(size_t v, size_t *out) {
+    if (v > SIZE_MAX - 127u) return false;
+    *out = (v + 127u) & ~(size_t)127u;
+    return true;
 }
 
 static void ocr_dsp_resolve_stem_c(const uint32_t stem_c_opt[8], uint32_t out_c[8]) {
@@ -78,43 +93,93 @@ size_t q4_ocr_dsp_scratch_bytes(uint32_t batch_lines, uint32_t line_height,
     ocr_dsp_resolve_stem_c(stem_c_opt, sc);
 
     const uint32_t T  = w_pad >> 2;
-    const size_t   BT = (size_t)batch_lines * (size_t)T;
+    size_t BT = 0u, fdim = 0u;
     const uint32_t h1 = line_height >> 1, w1 = w_pad >> 1;
     const uint32_t h2 = line_height >> 2, w2 = w_pad >> 2;
     const uint32_t h3 = line_height >> 3, w3 = w_pad >> 2;
-    const size_t   fdim = (size_t)sc[7] * (size_t)h3;
+    if (!ocr_dsp_mul_ok((size_t)batch_lines, (size_t)T, &BT) ||
+        !ocr_dsp_mul_ok((size_t)sc[7], (size_t)h3, &fdim)) {
+        return 0u;
+    }
 
-    size_t persist = ocr_dsp_align128(BT * d_model * sizeof(float))
-                   + ocr_dsp_align128(BT * d_model * sizeof(float))
-                   + ocr_dsp_align128((size_t)9u * d_model * sizeof(float))
-                   + ocr_dsp_align128((size_t)d_model * sizeof(float));
+    size_t bt_d_f = 0u, bt_d_al = 0u, pos_f = 0u, pos_al = 0u, d_f = 0u, d_al = 0u;
+    size_t persist = 0u;
+    if (!ocr_dsp_mul_ok(BT, (size_t)d_model, &bt_d_f) ||
+        !ocr_dsp_mul_ok(bt_d_f, sizeof(float), &bt_d_f) ||
+        !ocr_dsp_align128_ok(bt_d_f, &bt_d_al) ||
+        !ocr_dsp_mul_ok((size_t)9u, (size_t)d_model, &pos_f) ||
+        !ocr_dsp_mul_ok(pos_f, sizeof(float), &pos_f) ||
+        !ocr_dsp_align128_ok(pos_f, &pos_al) ||
+        !ocr_dsp_mul_ok((size_t)d_model, sizeof(float), &d_f) ||
+        !ocr_dsp_align128_ok(d_f, &d_al) ||
+        !ocr_dsp_add_ok(bt_d_al, bt_d_al, &persist) ||
+        !ocr_dsp_add_ok(persist, pos_al, &persist) ||
+        !ocr_dsp_add_ok(persist, d_al, &persist)) {
+        return 0u;
+    }
 
-    size_t max_fm = (size_t)sc[0] * h1 * w1;
-    size_t fm1 = (size_t)sc[1] * h1 * w1; if (fm1 > max_fm) max_fm = fm1;
-    size_t fm2 = (size_t)sc[2] * h2 * w2; if (fm2 > max_fm) max_fm = fm2;
-    size_t fm3 = (size_t)sc[3] * h2 * w2; if (fm3 > max_fm) max_fm = fm3;
-    size_t fm4 = (size_t)sc[4] * h2 * w2; if (fm4 > max_fm) max_fm = fm4;
-    size_t fm5 = (size_t)sc[5] * h3 * w3; if (fm5 > max_fm) max_fm = fm5;
-    size_t fm6 = (size_t)sc[6] * h3 * w3; if (fm6 > max_fm) max_fm = fm6;
-    size_t fm7 = (size_t)sc[7] * h3 * w3; if (fm7 > max_fm) max_fm = fm7;
-    const size_t fm_bytes = ocr_dsp_align128(max_fm * sizeof(float));
+    const uint32_t fm_h[8] = { h1, h1, h2, h2, h2, h3, h3, h3 };
+    const uint32_t fm_w[8] = { w1, w1, w2, w2, w2, w3, w3, w3 };
+    size_t max_fm = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        size_t hw = 0u, fm = 0u;
+        if (!ocr_dsp_mul_ok((size_t)fm_h[i], (size_t)fm_w[i], &hw) ||
+            !ocr_dsp_mul_ok((size_t)sc[i], hw, &fm)) {
+            return 0u;
+        }
+        if (fm > max_fm) max_fm = fm;
+    }
+    size_t fm_f = 0u, fm_bytes = 0u, two_fm = 0u;
+    if (!ocr_dsp_mul_ok(max_fm, sizeof(float), &fm_f) ||
+        !ocr_dsp_align128_ok(fm_f, &fm_bytes) ||
+        !ocr_dsp_mul_ok(2u, fm_bytes, &two_fm)) {
+        return 0u;
+    }
 
-    size_t w_nhwc_bytes = ocr_dsp_align128((size_t)9u * ((sc[0] + 31u) & ~31u) * sizeof(float));
+    if (sc[0] > UINT32_MAX - 31u) return 0u;
+    size_t w0_raw = 0u, w_nhwc_bytes = 0u;
+    if (!ocr_dsp_mul_ok((size_t)9u, (size_t)((sc[0] + 31u) & ~31u), &w0_raw) ||
+        !ocr_dsp_mul_ok(w0_raw, sizeof(float), &w0_raw) ||
+        !ocr_dsp_align128_ok(w0_raw, &w_nhwc_bytes)) {
+        return 0u;
+    }
     for (uint32_t i = 1u; i < 8u; i++) {
-        const uint32_t c_in     = sc[i - 1u];
-        const uint32_t c_out    = sc[i];
+        const uint32_t c_in  = sc[i - 1u];
+        const uint32_t c_out = sc[i];
+        if (c_out > UINT32_MAX - 63u || c_in > (UINT32_MAX - 127u) / 9u) return 0u;
         const uint32_t n_pad64  = (c_out + 63u) & ~63u;
         const uint32_t k_pad128 = (c_in * 9u + 127u) & ~127u;
-        w_nhwc_bytes += ocr_dsp_align128((size_t)n_pad64 * (size_t)k_pad128);
+        size_t wb = 0u, wb_al = 0u;
+        if (!ocr_dsp_mul_ok((size_t)n_pad64, (size_t)k_pad128, &wb) ||
+            !ocr_dsp_align128_ok(wb, &wb_al) ||
+            !ocr_dsp_add_ok(w_nhwc_bytes, wb_al, &w_nhwc_bytes)) {
+            return 0u;
+        }
     }
-    const size_t phase_a = ocr_dsp_align128(BT * fdim * sizeof(float))
-                         + 2u * fm_bytes + w_nhwc_bytes;
+    size_t bt_fd_f = 0u, bt_fd_al = 0u, phase_a = 0u;
+    if (!ocr_dsp_mul_ok(BT, fdim, &bt_fd_f) ||
+        !ocr_dsp_mul_ok(bt_fd_f, sizeof(float), &bt_fd_f) ||
+        !ocr_dsp_align128_ok(bt_fd_f, &bt_fd_al) ||
+        !ocr_dsp_add_ok(bt_fd_al, two_fm, &phase_a) ||
+        !ocr_dsp_add_ok(phase_a, w_nhwc_bytes, &phase_a)) {
+        return 0u;
+    }
 
-    const size_t qkv_bytes = 3u * ocr_dsp_align128(BT * d_model * sizeof(float));
-    const size_t ff_bytes  = ocr_dsp_align128(BT * ffn_dim * sizeof(float));
-    const size_t phase_b   = (qkv_bytes > ff_bytes) ? qkv_bytes : ff_bytes;
-
-    return persist + ((phase_a > phase_b) ? phase_a : phase_b) + 1024u;
+    size_t qkv_bytes = 0u, ff_raw = 0u, ff_bytes = 0u;
+    if (!ocr_dsp_mul_ok(3u, bt_d_al, &qkv_bytes) ||
+        !ocr_dsp_mul_ok(BT, (size_t)ffn_dim, &ff_raw) ||
+        !ocr_dsp_mul_ok(ff_raw, sizeof(float), &ff_raw) ||
+        !ocr_dsp_align128_ok(ff_raw, &ff_bytes)) {
+        return 0u;
+    }
+    const size_t phase_b = (qkv_bytes > ff_bytes) ? qkv_bytes : ff_bytes;
+    const size_t peak_ab = (phase_a > phase_b) ? phase_a : phase_b;
+    size_t total = 0u;
+    if (!ocr_dsp_add_ok(persist, peak_ab, &total) ||
+        !ocr_dsp_add_ok(total, 1024u, &total)) {
+        return 0u;
+    }
+    return total;
 }
 
 bool q4_ocr_dsp_plan_io_layout(uint32_t batch_lines,
@@ -133,17 +198,32 @@ bool q4_ocr_dsp_plan_io_layout(uint32_t batch_lines,
                                                       d_model, ffn_dim, stem_c_opt);
     if (scr_bytes == 0u) return false;
 
-    const uint32_t T        = w_pad >> 2;
-    const size_t   ink_off  = 0u;
-    const size_t   ink_b    = ocr_dsp_align128((size_t)batch_lines * line_height * w_pad * sizeof(float));
-    const size_t   vl_off   = ink_off + ink_b;
-    const size_t   vl_b     = ocr_dsp_align128((size_t)batch_lines * sizeof(uint32_t));
-    const size_t   log_off  = vl_off + vl_b;
-    const size_t   log_b    = ocr_dsp_align128((size_t)batch_lines * T * n_classes * sizeof(float));
-    const size_t   scr_off  = log_off + log_b;
-    const size_t   scr_b    = ocr_dsp_align128(scr_bytes);
+    const uint32_t T = w_pad >> 2;
+    size_t ink_raw = 0u, ink_b = 0u;
+    size_t vl_off = 0u, vl_raw = 0u, vl_b = 0u;
+    size_t log_off = 0u, log_raw = 0u, log_b = 0u;
+    size_t scr_off = 0u, scr_b = 0u, total_need = 0u;
 
-    out_layout->ink_off    = ink_off;
+    if (!ocr_dsp_mul_ok((size_t)batch_lines, (size_t)line_height, &ink_raw) ||
+        !ocr_dsp_mul_ok(ink_raw, (size_t)w_pad, &ink_raw) ||
+        !ocr_dsp_mul_ok(ink_raw, sizeof(float), &ink_raw) ||
+        !ocr_dsp_align128_ok(ink_raw, &ink_b) ||
+        !ocr_dsp_add_ok(0u, ink_b, &vl_off) ||
+        !ocr_dsp_mul_ok((size_t)batch_lines, sizeof(uint32_t), &vl_raw) ||
+        !ocr_dsp_align128_ok(vl_raw, &vl_b) ||
+        !ocr_dsp_add_ok(vl_off, vl_b, &log_off) ||
+        !ocr_dsp_mul_ok((size_t)batch_lines, (size_t)T, &log_raw) ||
+        !ocr_dsp_mul_ok(log_raw, (size_t)n_classes, &log_raw) ||
+        !ocr_dsp_mul_ok(log_raw, sizeof(float), &log_raw) ||
+        !ocr_dsp_align128_ok(log_raw, &log_b) ||
+        !ocr_dsp_add_ok(log_off, log_b, &scr_off) ||
+        !ocr_dsp_align128_ok(scr_bytes, &scr_b) ||
+        !ocr_dsp_add_ok(scr_off, scr_b, &total_need) ||
+        !ocr_dsp_add_ok(total_need, 256u, &total_need)) {
+        return false;
+    }
+
+    out_layout->ink_off    = 0u;
     out_layout->ink_bytes  = ink_b;
     out_layout->vl_off     = vl_off;
     out_layout->vl_bytes   = vl_b;
@@ -151,7 +231,7 @@ bool q4_ocr_dsp_plan_io_layout(uint32_t batch_lines,
     out_layout->log_bytes  = log_b;
     out_layout->scr_off    = scr_off;
     out_layout->scr_bytes  = scr_bytes;
-    out_layout->total_need = scr_off + scr_b + 256u;
+    out_layout->total_need = total_need;
     return true;
 }
 
@@ -815,7 +895,9 @@ static int ocr_rpc_buf_alloc_t1(q4_ocr_dsp_ctx_t *dsp, size_t bytes, ocr_rpc_buf
     if (!dsp || !dsp->handle_open || bytes == 0u || !ocr_fastrpc_dl_available()) {
         return Q4_OCR_ERR_UNSUP;
     }
+    if (bytes > SIZE_MAX - 4095u) return Q4_OCR_ERR_OOM;
     const size_t aligned = (bytes + 4095u) & ~(size_t)4095u;
+    if (aligned == 0u || (uint64_t)aligned > 0x100000000ULL) return Q4_OCR_ERR_OOM;
 #ifdef RPCMEM_FLAG_CACHED
     const uint32 rflags = RPCMEM_FLAG_CACHED;
 #else
@@ -835,8 +917,13 @@ static int ocr_rpc_buf_alloc_t1(q4_ocr_dsp_ctx_t *dsp, size_t bytes, ocr_rpc_buf
     }
     int32  mrc = -1;
     uint64 dva = 0ULL, dpa = 0ULL;
-    if (q4_img_dsp_map_fd_va(dsp->handle, (int32)fd, &mrc, &dva, &dpa) != 0 ||
-        mrc != 0 || dva == 0ULL || (dva >> 32) != 0ULL) {
+    const int map_rc = q4_img_dsp_map_fd_va(dsp->handle, (int32)fd, &mrc, &dva, &dpa);
+    if (map_rc != 0 || mrc != 0 || dva == 0ULL || (dva >> 32) != 0ULL ||
+        dva > 0x100000000ULL - (uint64_t)aligned) {
+        if (map_rc == 0 && mrc == 0) {
+            int32 urc = 0;
+            (void)q4_img_dsp_unmap_fd_va(dsp->handle, (int32)fd, &urc);
+        }
         (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, ptr, aligned);
         rpcmem_free(ptr);
         return Q4_OCR_ERR_UNSUP;
@@ -853,13 +940,23 @@ typedef struct ocr_arena_writer {
     uint64_t va;
     size_t   off;
     size_t   cap;
+    bool     overflow;
 } ocr_arena_writer_t;
 
 static uint64_t arena_put(ocr_arena_writer_t *w, const void *src, size_t bytes) {
     if (!src || bytes == 0u) return 0ULL;
-    const size_t pos = ocr_dsp_align128(w->off);
-    w->off = pos + bytes;
-    if (w->host && pos + bytes <= w->cap) {
+    if (w->overflow) return 0ULL;
+    size_t pos = 0u, next_off = 0u;
+    if (!ocr_dsp_align128_ok(w->off, &pos) || !ocr_dsp_add_ok(pos, bytes, &next_off)) {
+        w->overflow = true;
+        return 0ULL;
+    }
+    w->off = next_off;
+    if (w->host) {
+        if (next_off > w->cap) {
+            w->overflow = true;
+            return 0ULL;
+        }
         memcpy(w->host + pos, src, bytes);
         return w->va + (uint64_t)pos;
     }
@@ -872,8 +969,13 @@ static void arena_put_mat(ocr_arena_writer_t *w,
                           q4_img_weight_ref_t *out_ref,
                           uint64_t *out_sc_va) {
     const size_t elem_b = t->is_q8 ? 1u : sizeof(float);
-    const size_t data_b = (size_t)t->n_rows * (size_t)t->k_cols * elem_b;
-    const size_t row_b  = (size_t)t->n_rows * sizeof(float);
+    size_t data_b = 0u, row_b = 0u;
+    if (!ocr_dsp_mul_ok((size_t)t->n_rows, (size_t)t->k_cols, &data_b) ||
+        !ocr_dsp_mul_ok(data_b, elem_b, &data_b) ||
+        !ocr_dsp_mul_ok((size_t)t->n_rows, sizeof(float), &row_b)) {
+        w->overflow = true;
+        return;
+    }
     const uint64_t dva  = arena_put(w, t->data, data_b);
     const uint64_t sva  = t->is_q8 ? arena_put(w, t->scales, row_b) : 0ULL;
     const uint64_t bva  = bias ? arena_put(w, bias, row_b) : 0ULL;
@@ -893,7 +995,14 @@ static int ocr_dsp_pack_weights(ocr_arena_writer_t *w,
                                 const q4_ocr_dsp_model_view_t *m,
                                 q4_img_ocr_reader_params_t *p) {
     const uint32_t D = m->d_model;
-    const size_t d_bytes = (size_t)D * sizeof(float);
+    size_t d_bytes = 0u, s0w_b = 0u, s0b_b = 0u, pos_w_b = 0u;
+    if (!ocr_dsp_mul_ok((size_t)D, sizeof(float), &d_bytes) ||
+        !ocr_dsp_mul_ok((size_t)m->stem_c[0], 9u * sizeof(float), &s0w_b) ||
+        !ocr_dsp_mul_ok((size_t)m->stem_c[0], sizeof(float), &s0b_b) ||
+        !ocr_dsp_mul_ok((size_t)9u, d_bytes, &pos_w_b)) {
+        w->overflow = true;
+        return Q4_OCR_ERR_OOM;
+    }
 
     if (p) {
         memset(p, 0, sizeof(*p));
@@ -908,16 +1017,21 @@ static int ocr_dsp_pack_weights(ocr_arena_writer_t *w,
     }
 
     /* Stage 1: Stem conv 0 (FP32) + convs 1..7 (Q8_ROW) */
-    uint64_t s0w = arena_put(w, m->stem0_w, (size_t)m->stem_c[0] * 9u * sizeof(float));
-    uint64_t s0b = arena_put(w, m->stem0_b, (size_t)m->stem_c[0] * sizeof(float));
+    uint64_t s0w = arena_put(w, m->stem0_w, s0w_b);
+    uint64_t s0b = arena_put(w, m->stem0_b, s0b_b);
     if (p) {
         p->stem_w_va[0]  = s0w;
         p->stem_sc_va[0] = 0ULL;
         p->stem_b_va[0]  = s0b;
     }
     for (uint32_t i = 1u; i < 8u; i++) {
-        const size_t wb = (size_t)m->stem_c[i] * (size_t)m->stem_c[i - 1u] * 9u;
-        const size_t rb = (size_t)m->stem_c[i] * sizeof(float);
+        size_t wb = 0u, rb = 0u;
+        if (!ocr_dsp_mul_ok((size_t)m->stem_c[i], (size_t)m->stem_c[i - 1u], &wb) ||
+            !ocr_dsp_mul_ok(wb, 9u, &wb) ||
+            !ocr_dsp_mul_ok((size_t)m->stem_c[i], sizeof(float), &rb)) {
+            w->overflow = true;
+            return Q4_OCR_ERR_OOM;
+        }
         uint64_t wva = arena_put(w, m->stem_q_w[i], wb);
         uint64_t sva = arena_put(w, m->stem_q_sc[i], rb);
         uint64_t bva = arena_put(w, m->stem_q_b[i], rb);
@@ -930,7 +1044,7 @@ static int ocr_dsp_pack_weights(ocr_arena_writer_t *w,
 
     /* Stage 2: proj + pos (pre-transposed [9, D] FP32) */
     arena_put_mat(w, &m->proj_w, m->proj_b, p ? &p->w_proj : NULL, p ? &p->proj_sc_va : NULL);
-    uint64_t pw_va = arena_put(w, m->pos_w_9c, (size_t)9u * d_bytes);
+    uint64_t pw_va = arena_put(w, m->pos_w_9c, pos_w_b);
     uint64_t pb_va = arena_put(w, m->pos_b, d_bytes);
     if (p) {
         p->pos_w_va = pw_va;
@@ -938,12 +1052,23 @@ static int ocr_dsp_pack_weights(ocr_arena_writer_t *w,
     }
 
     /* Stage 3: Reserve layers_va[n_layers] table inside arena and fill per-layer weights */
-    const size_t layers_pos = ocr_dsp_align128(w->off);
-    const size_t layers_sz  = (size_t)m->n_layers * sizeof(q4_img_ocr_enc_layer_t);
-    w->off = layers_pos + layers_sz;
-    q4_img_ocr_enc_layer_t *l_dst = (w->host && layers_pos + layers_sz <= w->cap)
-                                  ? (q4_img_ocr_enc_layer_t *)(w->host + layers_pos)
-                                  : NULL;
+    size_t layers_pos = 0u, layers_sz = 0u, layers_end = 0u;
+    if (w->overflow ||
+        !ocr_dsp_align128_ok(w->off, &layers_pos) ||
+        !ocr_dsp_mul_ok((size_t)m->n_layers, sizeof(q4_img_ocr_enc_layer_t), &layers_sz) ||
+        !ocr_dsp_add_ok(layers_pos, layers_sz, &layers_end)) {
+        w->overflow = true;
+        return Q4_OCR_ERR_OOM;
+    }
+    w->off = layers_end;
+    q4_img_ocr_enc_layer_t *l_dst = NULL;
+    if (w->host) {
+        if (layers_end > w->cap) {
+            w->overflow = true;
+            return Q4_OCR_ERR_OOM;
+        }
+        l_dst = (q4_img_ocr_enc_layer_t *)(w->host + layers_pos);
+    }
     if (p && l_dst) {
         memset(l_dst, 0, layers_sz);
         p->layers_va = w->va + (uint64_t)layers_pos;
@@ -975,7 +1100,7 @@ static int ocr_dsp_pack_weights(ocr_arena_writer_t *w,
         p->norm_b_va = nb_va;
     }
     arena_put_mat(w, &m->head_w, m->head_b, p ? &p->w_head : NULL, p ? &p->head_sc_va : NULL);
-    return Q4_OCR_OK;
+    return w->overflow ? Q4_OCR_ERR_OOM : Q4_OCR_OK;
 }
 
 #endif /* __ANDROID__ && Q4_OCR_HAVE_DSP_STUB */
@@ -1113,9 +1238,15 @@ bool q4_ocr_dsp_prepare(q4_ocr_dsp_ctx_t *dsp, const q4_ocr_dsp_model_view_t *mo
     if (!dsp->handle_open) return false;
 
     /* Pass 1: compute exact 128B-aligned weight arena size */
-    ocr_arena_writer_t measure = { NULL, 0ULL, 0u, 0u };
-    (void)ocr_dsp_pack_weights(&measure, model, NULL);
-    const size_t need_bytes = ocr_dsp_align128(measure.off) + 256u;
+    ocr_arena_writer_t measure = { NULL, 0ULL, 0u, 0u, false };
+    size_t need_bytes = 0u;
+    if (ocr_dsp_pack_weights(&measure, model, NULL) != Q4_OCR_OK || measure.overflow ||
+        !ocr_dsp_align128_ok(measure.off, &need_bytes) ||
+        !ocr_dsp_add_ok(need_bytes, 256u, &need_bytes)) {
+        (void)q4_img_dsp_close(dsp->handle);
+        dsp->handle_open = false;
+        return false;
+    }
     if (ocr_rpc_buf_alloc_t1(dsp, need_bytes, &dsp->w_arena) != Q4_OCR_OK) {
         (void)q4_img_dsp_close(dsp->handle);
         dsp->handle_open = false;
@@ -1125,21 +1256,34 @@ bool q4_ocr_dsp_prepare(q4_ocr_dsp_ctx_t *dsp, const q4_ocr_dsp_model_view_t *mo
     /* Pass 2: copy all Reader weights & populate base_params with 32-bit T1 DSP VAs
      * strictly inside a matched DMA_BUF_SYNC_START/END | WRITE bracket. */
     const size_t align_lead = (size_t)((128u - (dsp->w_arena.dsp_va & 127u)) & 127u);
+    if (align_lead > dsp->w_arena.cap_bytes) {
+        ocr_rpc_buf_free(dsp, &dsp->w_arena);
+        (void)q4_img_dsp_close(dsp->handle);
+        dsp->handle_open = false;
+        return false;
+    }
     ocr_arena_writer_t wr = {
         (uint8_t *)dsp->w_arena.host_ptr + align_lead,
         dsp->w_arena.dsp_va + (uint64_t)align_lead,
         0u,
-        dsp->w_arena.cap_bytes - align_lead
+        dsp->w_arena.cap_bytes - align_lead,
+        false
     };
 #if defined(Q4_OCR_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
     ocr_dmabuf_sync(dsp->w_arena.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
 #endif
-    (void)ocr_dsp_pack_weights(&wr, model, &dsp->base_params);
+    const int pack_rc = ocr_dsp_pack_weights(&wr, model, &dsp->base_params);
     dsp->base_params.flags = Q4_IMG_OCR_FLAG_POS_W_9C |
                              (dsp->use_fp16_attn ? 0u : Q4_IMG_OP_FLAG_SAGE_INT8_QK);
 #if defined(Q4_OCR_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
     ocr_dmabuf_sync(dsp->w_arena.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 #endif
+    if (pack_rc != Q4_OCR_OK || wr.overflow) {
+        ocr_rpc_buf_free(dsp, &dsp->w_arena);
+        (void)q4_img_dsp_close(dsp->handle);
+        dsp->handle_open = false;
+        return false;
+    }
     dsp->ready = true;
     return true;
 #else

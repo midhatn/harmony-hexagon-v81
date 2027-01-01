@@ -34,6 +34,13 @@ void q4_ocr_db_settings_default(q4_ocr_db_settings_t *s) {
     s->min_size       = 3.0f;
 }
 
+static inline bool db_mul_sz(size_t a, size_t b, size_t *out) {
+    if (a == 0u || b == 0u) { *out = 0u; return true; }
+    if (b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 typedef struct pt2f { float x, y; } pt2f_t;
 
 static int cmp_pt2f(const void *a, const void *b) {
@@ -280,11 +287,20 @@ int q4_ocr_db_boxes_from_map_ex(const float *prob,
     q4_ocr_db_settings_default(&def);
     const q4_ocr_db_settings_t *s = settings ? settings : &def;
 
-    const size_t n = (size_t)map_w * map_h;
+    size_t n = 0u, q_bytes = 0u, pts_bytes = 0u, hul_bytes = 0u;
+    if (map_w > (uint32_t)INT32_MAX || map_h > (uint32_t)INT32_MAX ||
+        (uint64_t)map_w * (uint64_t)map_h > (uint64_t)UINT32_MAX ||
+        !db_mul_sz((size_t)map_w, (size_t)map_h, &n) ||
+        n > SIZE_MAX - 2u ||
+        !db_mul_sz(n, sizeof(uint32_t), &q_bytes) ||
+        !db_mul_sz(n, sizeof(pt2f_t), &pts_bytes) ||
+        !db_mul_sz(n + 2u, sizeof(pt2f_t), &hul_bytes)) {
+        return Q4_OCR_ERR_OOM;
+    }
     uint8_t  *vis = (uint8_t *)calloc(n, 1u);
-    uint32_t *q   = (uint32_t *)malloc(n * sizeof(uint32_t));
-    pt2f_t   *pts = (pt2f_t *)malloc(n * sizeof(pt2f_t));
-    pt2f_t   *hul = (pt2f_t *)malloc((n + 2u) * sizeof(pt2f_t));
+    uint32_t *q   = (uint32_t *)malloc(q_bytes);
+    pt2f_t   *pts = (pt2f_t *)malloc(pts_bytes);
+    pt2f_t   *hul = (pt2f_t *)malloc(hul_bytes);
     if (!vis || !q || !pts || !hul) {
         free(vis); free(q); free(pts); free(hul);
         return Q4_OCR_ERR_OOM;
@@ -372,15 +388,23 @@ int q4_ocr_db_boxes_from_map_ex(const float *prob,
         if (bx1 - bx0 < 2.0f || by1 - by0 < 2.0f) continue;
 
         if (nb == cap) {
-            cap *= 2u;
-            q4_ocr_box_t *nbuf = (q4_ocr_box_t *)realloc(boxes, (size_t)cap * sizeof(q4_ocr_box_t));
+            size_t b_bytes = 0u, sk_bytes = 0u;
+            if (cap > UINT32_MAX / 2u ||
+                !db_mul_sz((size_t)(cap * 2u), sizeof(q4_ocr_box_t), &b_bytes) ||
+                (skews && !db_mul_sz((size_t)(cap * 2u), sizeof(skew_sample_t), &sk_bytes))) {
+                free(boxes); free(skews); free(vis); free(q); free(pts); free(hul);
+                return Q4_OCR_ERR_OOM;
+            }
+            const uint32_t ncap = cap * 2u;
+            q4_ocr_box_t *nbuf = (q4_ocr_box_t *)realloc(boxes, b_bytes);
             if (!nbuf) { free(boxes); free(skews); free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
             boxes = nbuf;
             if (skews) {
-                skew_sample_t *sbuf = (skew_sample_t *)realloc(skews, (size_t)cap * sizeof(skew_sample_t));
+                skew_sample_t *sbuf = (skew_sample_t *)realloc(skews, sk_bytes);
                 if (!sbuf) { free(boxes); free(skews); free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
                 skews = sbuf;
             }
+            cap = ncap;
         }
         boxes[nb++] = (q4_ocr_box_t){ bx0, by0, bx1, by1 };
 
@@ -482,7 +506,9 @@ int q4_ocr_db_recover_weak_lines(const float *prob,
 
     float med_h = 0.0f;
     if (strong_boxes && n_strong > 0u) {
-        float *hs = (float *)malloc((size_t)n_strong * sizeof(float));
+        size_t hs_bytes = 0u;
+        if (!db_mul_sz((size_t)n_strong, sizeof(float), &hs_bytes)) return Q4_OCR_ERR_OOM;
+        float *hs = (float *)malloc(hs_bytes);
         if (!hs) return Q4_OCR_ERR_OOM;
         for (uint32_t i = 0u; i < n_strong; i++) {
             const float bh = strong_boxes[i].y1 - strong_boxes[i].y0;
@@ -494,11 +520,20 @@ int q4_ocr_db_recover_weak_lines(const float *prob,
         free(hs);
     }
 
-    const size_t n = (size_t)map_w * map_h;
+    size_t n = 0u, q_bytes = 0u, pts_bytes = 0u, hul_bytes = 0u;
+    if (map_w > (uint32_t)INT32_MAX || map_h > (uint32_t)INT32_MAX ||
+        (uint64_t)map_w * (uint64_t)map_h > (uint64_t)UINT32_MAX ||
+        !db_mul_sz((size_t)map_w, (size_t)map_h, &n) ||
+        n > SIZE_MAX - 2u ||
+        !db_mul_sz(n, sizeof(uint32_t), &q_bytes) ||
+        !db_mul_sz(n, sizeof(pt2f_t), &pts_bytes) ||
+        !db_mul_sz(n + 2u, sizeof(pt2f_t), &hul_bytes)) {
+        return Q4_OCR_ERR_OOM;
+    }
     uint8_t  *vis = (uint8_t *)calloc(n, 1u);
-    uint32_t *q   = (uint32_t *)malloc(n * sizeof(uint32_t));
-    pt2f_t   *pts = (pt2f_t *)malloc(n * sizeof(pt2f_t));
-    pt2f_t   *hul = (pt2f_t *)malloc((n + 2u) * sizeof(pt2f_t));
+    uint32_t *q   = (uint32_t *)malloc(q_bytes);
+    pt2f_t   *pts = (pt2f_t *)malloc(pts_bytes);
+    pt2f_t   *hul = (pt2f_t *)malloc(hul_bytes);
     if (!vis || !q || !pts || !hul) {
         free(vis); free(q); free(pts); free(hul);
         return Q4_OCR_ERR_OOM;
@@ -606,10 +641,17 @@ int q4_ocr_db_recover_weak_lines(const float *prob,
         if (overlaps_strong) continue;
 
         if (nb == cap) {
-            cap *= 2u;
-            q4_ocr_box_t *nbuf = (q4_ocr_box_t *)realloc(boxes, (size_t)cap * sizeof(q4_ocr_box_t));
+            size_t b_bytes = 0u;
+            if (cap > UINT32_MAX / 2u ||
+                !db_mul_sz((size_t)(cap * 2u), sizeof(q4_ocr_box_t), &b_bytes)) {
+                free(boxes); free(vis); free(q); free(pts); free(hul);
+                return Q4_OCR_ERR_OOM;
+            }
+            const uint32_t ncap = cap * 2u;
+            q4_ocr_box_t *nbuf = (q4_ocr_box_t *)realloc(boxes, b_bytes);
             if (!nbuf) { free(boxes); free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
             boxes = nbuf;
+            cap = ncap;
         }
         boxes[nb++] = wb;
     }

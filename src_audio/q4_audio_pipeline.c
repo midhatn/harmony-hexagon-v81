@@ -52,6 +52,10 @@ struct q4_audio_pipeline_s {
     bool              cv_ne_init;
     bool              cv_nf_init;
     bool              cv_wd_init;
+    bool              cv_ne_mono;
+    bool              cv_nf_mono;
+    bool              cv_wd_mono;
+    bool              cv_wt_mono;
 
     pipe_job_t       *ring;
     uint32_t          ring_cap;
@@ -147,6 +151,33 @@ static inline bool pipe_is_aborted_const(const q4_audio_pipeline_t *p) {
     return false;
 }
 
+static int pipe_cond_init_monotonic(pthread_cond_t *cv, bool *out_monotonic) {
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        const bool mono = (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+        const int rc = pthread_cond_init(cv, &attr);
+        (void)pthread_condattr_destroy(&attr);
+        if (rc == 0) {
+            if (out_monotonic) *out_monotonic = mono;
+            return 0;
+        }
+    }
+    if (out_monotonic) *out_monotonic = false;
+    return pthread_cond_init(cv, NULL);
+}
+
+static void pipe_cond_timedwait_ns(q4_audio_pipeline_t *p, pthread_cond_t *cv,
+                                   bool use_monotonic, long delta_ns) {
+    struct timespec ts;
+    clock_gettime(use_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+    ts.tv_nsec += delta_ns;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    (void)pthread_cond_timedwait(cv, &p->mu, &ts);
+}
+
 static inline bool pipe_is_aborted(q4_audio_pipeline_t *p) {
     if (atomic_load_explicit(&p->abort_flag, memory_order_acquire)) return true;
     if (p->cfg.external_abort != NULL &&
@@ -155,7 +186,10 @@ static inline bool pipe_is_aborted(q4_audio_pipeline_t *p) {
         const uint64_t now = pipe_now_ns();
         (void)atomic_compare_exchange_strong_explicit(
             &p->abort_req_ns, &zero, now, memory_order_acq_rel, memory_order_acquire);
-        atomic_store_explicit(&p->abort_flag, true, memory_order_release);
+        const bool was = atomic_exchange_explicit(&p->abort_flag, true, memory_order_acq_rel);
+        if (!was && p->cfg.backend == Q4_AUD_PIPE_BACKEND_HEXAGON_HTP) {
+            q4_audio_npu_signal_barge_in();
+        }
         return true;
     }
     return false;
@@ -415,14 +449,7 @@ static void *pipe_abort_watcher_main(void *arg) {
             pthread_cond_wait(&p->cv_watcher, &p->mu);
             continue;
         }
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 1000000L; /* <= 1 ms mirror cadence while decode_fn is active */
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec += 1;
-            ts.tv_nsec -= 1000000000L;
-        }
-        (void)pthread_cond_timedwait(&p->cv_watcher, &p->mu, &ts);
+        pipe_cond_timedwait_ns(p, &p->cv_watcher, p->cv_wt_mono, 1000000L); /* <= 1 ms mirror cadence */
     }
     pthread_mutex_unlock(&p->mu);
     return NULL;
@@ -440,14 +467,7 @@ static void *pipe_consumer_main(void *arg) {
         while (p->ring_count == 0u && !p->producer_eof && p->fatal_err == Q4_AUD_OK && !pipe_is_aborted(p)) {
             if (p->cfg.external_abort != NULL) {
                 /* Poll external atomic flag at <= 2 ms cadence without busy-spinning */
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_nsec += 2000000L;
-                if (ts.tv_nsec >= 1000000000L) {
-                    ts.tv_sec += 1;
-                    ts.tv_nsec -= 1000000000L;
-                }
-                (void)pthread_cond_timedwait(&p->cv_not_empty, &p->mu, &ts);
+                pipe_cond_timedwait_ns(p, &p->cv_not_empty, p->cv_ne_mono, 2000000L);
             } else {
                 pthread_cond_wait(&p->cv_not_empty, &p->mu);
             }
@@ -516,14 +536,7 @@ static int pipe_enqueue_or_run(q4_audio_pipeline_t *p, pipe_job_t *job) {
     pthread_mutex_lock(&p->mu);
     while (p->ring_count == p->ring_cap && p->fatal_err == Q4_AUD_OK && !pipe_is_aborted(p)) {
         if (p->cfg.external_abort != NULL) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 2000000L;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1000000000L;
-            }
-            (void)pthread_cond_timedwait(&p->cv_not_full, &p->mu, &ts);
+            pipe_cond_timedwait_ns(p, &p->cv_not_full, p->cv_nf_mono, 2000000L);
         } else {
             pthread_cond_wait(&p->cv_not_full, &p->mu);
         }
@@ -667,23 +680,23 @@ int q4_aud_pipe_create(const q4_aud_pipe_cfg_t *cfg, q4_audio_pipeline_t **out_p
         return Q4_AUD_ERR_INTERNAL;
     }
     p->mu_init = true;
-    if (pthread_cond_init(&p->cv_not_empty, NULL) != 0) {
+    if (pipe_cond_init_monotonic(&p->cv_not_empty, &p->cv_ne_mono) != 0) {
         q4_aud_pipe_destroy(p);
         return Q4_AUD_ERR_INTERNAL;
     }
     p->cv_ne_init = true;
-    if (pthread_cond_init(&p->cv_not_full, NULL) != 0) {
+    if (pipe_cond_init_monotonic(&p->cv_not_full, &p->cv_nf_mono) != 0) {
         q4_aud_pipe_destroy(p);
         return Q4_AUD_ERR_INTERNAL;
     }
     p->cv_nf_init = true;
-    if (pthread_cond_init(&p->cv_worker_done, NULL) != 0) {
+    if (pipe_cond_init_monotonic(&p->cv_worker_done, &p->cv_wd_mono) != 0) {
         q4_aud_pipe_destroy(p);
         return Q4_AUD_ERR_INTERNAL;
     }
     p->cv_wd_init = true;
     if (cfg->external_abort != NULL) {
-        if (pthread_cond_init(&p->cv_watcher, NULL) != 0) {
+        if (pipe_cond_init_monotonic(&p->cv_watcher, &p->cv_wt_mono) != 0) {
             q4_aud_pipe_destroy(p);
             return Q4_AUD_ERR_INTERNAL;
         }
@@ -831,14 +844,7 @@ int q4_aud_pipe_finish(q4_audio_pipeline_t *pipe) {
                         pthread_cond_broadcast(&pipe->cv_not_empty);
                         pthread_cond_broadcast(&pipe->cv_not_full);
                     }
-                    struct timespec ts;
-                    clock_gettime(CLOCK_REALTIME, &ts);
-                    ts.tv_nsec += 2000000L;
-                    if (ts.tv_nsec >= 1000000000L) {
-                        ts.tv_sec += 1;
-                        ts.tv_nsec -= 1000000000L;
-                    }
-                    (void)pthread_cond_timedwait(&pipe->cv_worker_done, &pipe->mu, &ts);
+                    pipe_cond_timedwait_ns(pipe, &pipe->cv_worker_done, pipe->cv_wd_mono, 2000000L);
                 }
                 pthread_mutex_unlock(&pipe->mu);
             }
@@ -1339,9 +1345,31 @@ bool q4_audio_npu_env_enabled(void) {
     return false;
 }
 
+static bool aud_npu_unregister_if_ctx_matches(void *expected_ctx) {
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    if (!g_aud_npu_reg.active || g_aud_npu_reg.backend.ctx != expected_ctx) {
+        pthread_mutex_unlock(&g_aud_npu_reg.mu);
+        return false;
+    }
+    g_aud_npu_reg.drain_waiters++;
+    while (g_aud_npu_reg.inflight > 0u) {
+        pthread_cond_wait(&g_aud_npu_reg.cv_idle, &g_aud_npu_reg.mu);
+    }
+    bool unregistered = false;
+    if (g_aud_npu_reg.active && g_aud_npu_reg.backend.ctx == expected_ctx) {
+        memset(&g_aud_npu_reg.backend, 0, sizeof(g_aud_npu_reg.backend));
+        g_aud_npu_reg.active = false;
+        unregistered = true;
+    }
+    g_aud_npu_reg.drain_waiters--;
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+    return unregistered;
+}
+
 static pthread_mutex_t g_aud_npu_auto_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t        g_aud_npu_auto_refs = 0u;
 static bool            g_aud_npu_auto_wired = false;
+static void           *g_aud_npu_auto_ctx = NULL;
 
 bool q4_audio_npu_auto_acquire(void) {
     pthread_mutex_lock(&g_aud_npu_auto_mu);
@@ -1350,6 +1378,7 @@ bool q4_audio_npu_auto_acquire(void) {
     }
     if (g_aud_npu_auto_refs == 1u) {
         g_aud_npu_auto_wired = false;
+        g_aud_npu_auto_ctx   = NULL;
     }
     if (!g_aud_npu_auto_wired && q4_audio_npu_env_enabled() && !q4_audio_npu_is_available()) {
         if (q4_hyp_host_audio_runtime_acquire &&
@@ -1369,6 +1398,7 @@ bool q4_audio_npu_auto_acquire(void) {
                 b.clear_barge_in  = aud_pipe_hyp_thunk_clr_barge;
                 if (q4_audio_npu_register_backend(&b) == Q4_AUD_OK) {
                     g_aud_npu_auto_wired = true;
+                    g_aud_npu_auto_ctx   = bridge_ctx;
                 } else {
                     q4_hyp_host_audio_runtime_release();
                 }
@@ -1388,12 +1418,13 @@ void q4_audio_npu_auto_release(void) {
     }
     g_aud_npu_auto_refs--;
     if (g_aud_npu_auto_refs == 0u && g_aud_npu_auto_wired) {
-        /* Drain & unregister backend BEFORE tearing down CDSP coordinator/handle */
-        q4_audio_npu_unregister_backend();
+        /* Drain & unregister ONLY our auto-wired backend BEFORE tearing down CDSP handle */
+        (void)aud_npu_unregister_if_ctx_matches(g_aud_npu_auto_ctx);
         if (q4_hyp_host_audio_runtime_release) {
             q4_hyp_host_audio_runtime_release();
         }
         g_aud_npu_auto_wired = false;
+        g_aud_npu_auto_ctx   = NULL;
     }
     pthread_mutex_unlock(&g_aud_npu_auto_mu);
 }

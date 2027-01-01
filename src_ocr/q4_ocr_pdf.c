@@ -721,10 +721,14 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
                             if (rs == 0x00) break; /* EOB */
                             const int run = (rs >> 4) & 0x0F;
                             const int sz  = rs & 0x0F;
-                            if (rs == 0xF0) { k += 16; continue; }
-                            if (sz > 11) { free(rgba); return Q4_OCR_ERR_FORMAT; }
+                            if (rs == 0xF0) {
+                                k += 16;
+                                if (k > 64) { free(rgba); return Q4_OCR_ERR_FORMAT; }
+                                continue;
+                            }
+                            if (sz == 0 || sz > 11) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                             k += run;
-                            if (k >= 64) break;
+                            if (k >= 64) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                             int32_t ac_bits = jpg_bs_read_bits(&bs, sz);
                             if (bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                             int32_t ac = jpg_extend(ac_bits, sz);
@@ -1513,6 +1517,36 @@ static bool vlocr_is_md_table_sep_line(const char *line, size_t len) {
     return has_dash;
 }
 
+static bool vlocr_is_html_tag_delim(char c) {
+    return c == '>' || c == '/' || vlocr_is_space((unsigned char)c);
+}
+
+static bool vlocr_match_html_tag_at(const char *s, size_t rem, const char *name, size_t nlen) {
+    if (rem < nlen + 2u || s[0] != '<') return false;
+    size_t off = 1u;
+    if (s[off] == '/') {
+        off++;
+        if (rem < off + nlen + 1u) return false;
+    }
+    if (!vlocr_ascii_ieq_n(s + off, name, nlen)) return false;
+    return vlocr_is_html_tag_delim(s[off + nlen]);
+}
+
+static bool vlocr_has_html_table_tag(const char *s, size_t len) {
+    if (!s) return false;
+    for (size_t i = 0u; i + 3u < len; i++) {
+        if (s[i] != '<') continue;
+        const size_t rem = len - i;
+        if (vlocr_match_html_tag_at(s + i, rem, "tr", 2u) ||
+            vlocr_match_html_tag_at(s + i, rem, "td", 2u) ||
+            vlocr_match_html_tag_at(s + i, rem, "th", 2u) ||
+            vlocr_match_html_tag_at(s + i, rem, "table", 5u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int q4_vlocr_parse_table_to_text(const char *markup_utf8, char **out_plain_utf8) {
     if (out_plain_utf8) *out_plain_utf8 = NULL;
     if (!markup_utf8 || !out_plain_utf8) return Q4_OCR_ERR_ARG;
@@ -1520,18 +1554,8 @@ int q4_vlocr_parse_table_to_text(const char *markup_utf8, char **out_plain_utf8)
     const size_t len = strlen(markup_utf8);
     pdf_buf_t out = { NULL, 0u, 0u, false };
 
-    /* Detect HTML tags vs Markdown/plain text */
-    bool has_html_table = false;
-    for (size_t i = 0u; i + 3u < len; i++) {
-        if (markup_utf8[i] == '<' &&
-            (vlocr_ascii_ieq_n(markup_utf8 + i + 1u, "tr", 2u) ||
-             vlocr_ascii_ieq_n(markup_utf8 + i + 1u, "td", 2u) ||
-             vlocr_ascii_ieq_n(markup_utf8 + i + 1u, "th", 2u) ||
-             vlocr_ascii_ieq_n(markup_utf8 + i + 1u, "table", 5u))) {
-            has_html_table = true;
-            break;
-        }
-    }
+    /* Detect HTML table tags (strict delimiter check so <this>/<true>/<table_name> stay plain text) */
+    const bool has_html_table = vlocr_has_html_table_tag(markup_utf8, len);
 
     if (has_html_table) {
         bool in_cell = false;
@@ -1553,13 +1577,16 @@ int q4_vlocr_parse_table_to_text(const char *markup_utf8, char **out_plain_utf8)
                         in_cell = true;
                         row_has_cell = true;
                     } else if (is_end && nlen >= 2u &&
-                               (vlocr_ascii_ieq_n(tag, "td", 2u) || vlocr_ascii_ieq_n(tag, "th", 2u))) {
+                               (vlocr_ascii_ieq_n(tag, "td", 2u) || vlocr_ascii_ieq_n(tag, "th", 2u)) &&
+                               (nlen == 2u || vlocr_is_space((unsigned char)tag[2]))) {
                         in_cell = false;
-                    } else if (is_end && nlen >= 2u && vlocr_ascii_ieq_n(tag, "tr", 2u)) {
+                    } else if (is_end && nlen >= 2u && vlocr_ascii_ieq_n(tag, "tr", 2u) &&
+                               (nlen == 2u || vlocr_is_space((unsigned char)tag[2]))) {
                         if (row_has_cell) (void)pbuf_append_byte(&out, '\n');
                         row_has_cell = false;
                         in_cell = false;
-                    } else if (!is_end && nlen >= 2u && vlocr_ascii_ieq_n(tag, "br", 2u)) {
+                    } else if (!is_end && nlen >= 2u && vlocr_ascii_ieq_n(tag, "br", 2u) &&
+                               (nlen == 2u || vlocr_is_space((unsigned char)tag[2]) || tag[2] == '/')) {
                         (void)pbuf_append_byte(&out, ' ');
                     }
                     i = close + 1u;
@@ -1670,7 +1697,7 @@ static q4_vlocr_block_type_t vlocr_classify_type(const char *type_str, const cha
     }
     if (raw_text) {
         const size_t rlen = strlen(raw_text);
-        if (strstr(raw_text, "<table") != NULL || strstr(raw_text, "<TABLE") != NULL ||
+        if (vlocr_has_html_table_tag(raw_text, rlen) ||
             strstr(raw_text, "|---") != NULL || strstr(raw_text, "| ---") != NULL ||
             (rlen >= 2u && raw_text[0] == '|' && raw_text[rlen - 1u] == '|')) {
             return Q4_VLOCR_BLK_TABLE;
@@ -1840,10 +1867,20 @@ static bool vlocr_json_parse_number(const char *s, size_t len, size_t *pos, floa
         }
     }
     if (n == 0u) return false;
+    if (*pos < len) {
+        const char c = s[*pos];
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+            *pos = start;
+            return false;
+        }
+    }
     tmp[n] = '\0';
     char *ep = NULL;
     double v = strtod(tmp, &ep);
-    if (!ep || ep == tmp || !isfinite(v) || !isfinite((float)v)) { *pos = start; return false; }
+    if (!ep || ep == tmp || *ep != '\0' || !isfinite(v) || !isfinite((float)v)) {
+        *pos = start;
+        return false;
+    }
     *out_val = (float)v;
     return true;
 }
@@ -2222,12 +2259,7 @@ int q4_vlocr_parse_grounded_output(const char *vlm_output_utf8,
     /* Pass 3: Ungrounded Markdown / HTML Table / LaTeX fallback -> proportional [0,1000) layout
      * Single-pass decode (zero double-decode!) with per-line block classification. */
     {
-        const bool is_html = (strstr(vlm_output_utf8, "<table") != NULL ||
-                              strstr(vlm_output_utf8, "<TABLE") != NULL ||
-                              strstr(vlm_output_utf8, "<tr") != NULL ||
-                              strstr(vlm_output_utf8, "<TR") != NULL ||
-                              strstr(vlm_output_utf8, "<td") != NULL ||
-                              strstr(vlm_output_utf8, "<TD") != NULL);
+        const bool is_html = vlocr_has_html_table_tag(vlm_output_utf8, len);
         if (is_html) {
             char *clean = NULL;
             int trc = q4_vlocr_parse_table_to_text(vlm_output_utf8, &clean);

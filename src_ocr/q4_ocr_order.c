@@ -296,17 +296,35 @@ static col_group_t *cluster_columns(const uint32_t *ids, uint32_t n,
     return gs;
 }
 
+static inline bool order_mul_sz(size_t a, size_t b, size_t *out) {
+    if (a == 0u || b == 0u) { *out = 0u; return true; }
+    if (b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 static bool split_spread(const q4_ocr_box_t *boxes, uint32_t n, float width, float height,
                          float hm,
                          uint32_t **out_right, uint32_t *out_nr,
                          uint32_t **out_left, uint32_t *out_nl) {
-    if (width < 1.1f * height || n < 6u) return false;
+    if (!boxes || n < 6u ||
+        !isfinite(width) || !isfinite(height) ||
+        !(width > 0.0f) || !(height > 0.0f) ||
+        width > 65536.0f || height > 65536.0f ||
+        width < 1.1f * height) {
+        return false;
+    }
     const uint32_t w_int = (uint32_t)width + 1u;
+    size_t cys_bytes = 0u;
+    if (!order_mul_sz((size_t)n, sizeof(float), &cys_bytes)) return false;
     uint32_t *cover = (uint32_t *)calloc((size_t)w_int, sizeof(uint32_t));
-    float    *cys   = (float *)malloc((size_t)n * sizeof(float));
+    float    *cys   = (float *)malloc(cys_bytes);
     if (!cover || !cys) { free(cover); free(cys); return false; }
 
-    for (uint32_t i = 0u; i < n; i++) cys[i] = box_cy(boxes[i]);
+    for (uint32_t i = 0u; i < n; i++) {
+        const float cy = box_cy(boxes[i]);
+        cys[i] = isfinite(cy) ? cy : 0.0f;
+    }
     qsort(cys, n, sizeof(float), cmp_f32);
     const float y_lo = percentile_sorted(cys, n, 5.0f);
     const float y_hi = percentile_sorted(cys, n, 95.0f);
@@ -314,12 +332,19 @@ static bool split_spread(const q4_ocr_box_t *boxes, uint32_t n, float width, flo
 
     for (uint32_t i = 0u; i < n; i++) {
         const q4_ocr_box_t b = boxes[i];
+        if (!isfinite(b.x0) || !isfinite(b.y0) || !isfinite(b.x1) || !isfinite(b.y1)) {
+            continue;
+        }
         const float c = box_cy(b);
         if (box_w(b) < 0.6f * width && c >= y_lo && c <= y_hi) {
-            uint32_t s = (b.x0 > 0.0f) ? (uint32_t)b.x0 : 0u;
-            if (s >= w_int) s = w_int - 1u;
-            uint32_t e = ((b.x1 > 0.0f) ? (uint32_t)b.x1 : 0u) + 1u;
-            if (e > w_int) e = w_int;
+            uint32_t s = 0u;
+            if (b.x0 > 0.0f) {
+                s = (b.x0 >= (float)(w_int - 1u)) ? (w_int - 1u) : (uint32_t)b.x0;
+            }
+            uint32_t e = 1u;
+            if (b.x1 > 0.0f) {
+                e = (b.x1 >= (float)(w_int - 1u)) ? w_int : ((uint32_t)b.x1 + 1u);
+            }
             for (uint32_t x = s; x < e; x++) cover[x]++;
         }
     }

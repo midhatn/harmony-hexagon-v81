@@ -3123,7 +3123,7 @@ static void tiled_q_pack_a_worker(void *arg, int tid, int nt) {
     int8_t a_raw[8][32] __attribute__((aligned(16)));
     for (uint32_t mti = t0; mti < t1; mti++) {
         const uint32_t m_off = mti * mr;
-        const uint32_t mc    = (m_off + mr <= p->m_len) ? mr : (p->m_len - m_off);
+        const uint32_t mc    = (p->m_len - m_off >= mr) ? mr : (p->m_len - m_off);
         const uint32_t m_abs = p->m_start + m_off;
         for (size_t b = 0u; b < p->nb; b++) {
             float *sc_dst = p->a_sc + ((size_t)mti * p->nb + b) * 8u;
@@ -3172,7 +3172,7 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
                                   uint32_t nb0,
                                   int8_t *b_pack,
                                   float *b_sc) {
-    const uint32_t nc     = (nb0 + 8u <= j->N) ? 8u : (j->N - nb0);
+    const uint32_t nc     = (j->N - nb0 >= 8u) ? 8u : (j->N - nb0);
     const uint32_t qt     = j->qtype;
     const size_t   nb     = j->nb;
 
@@ -3294,7 +3294,7 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
     const size_t   pk_bytes = (j->mode == AUD_PACK_SMMLA) ? 192u : 256u;
     for (uint32_t mti = 0u; mti < j->mt; mti++) {
         const uint32_t m_off = mti * mr;
-        const uint32_t mc    = (m_off + mr <= j->m_len) ? mr : (j->m_len - m_off);
+        const uint32_t mc    = (j->m_len - m_off >= mr) ? mr : (j->m_len - m_off);
         const uint32_t m_abs = j->m_start + m_off;
 
         const int8_t *a_tile_pk = j->a_pack + (size_t)mti * nb * pk_bytes;
@@ -3454,7 +3454,7 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
                                    int n_threads) {
     if (n_proj == 0u || !w_ptrs || !qtypes || !Ns || !Ys || !X || M == 0u || K == 0u) return;
 
-    const size_t nb = ((size_t)K + 31u) / 32u;
+    const size_t nb = (((size_t)K - 1u) / 32u) + 1u;
     const aud_pack_mode_t mode = aud_select_pack_mode();
 
     int nt = (n_threads > 1) ? n_threads : 1;
@@ -3468,16 +3468,21 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
     /* Cap A-pack scratch at <= 8 MiB per M-chunk so peak RAM stays tiny on 12 GB Android */
     const uint32_t mr           = (mode == AUD_PACK_SMMLA) ? 6u : 8u;
     const size_t   a_pk_bytes   = (mode == AUD_PACK_SMMLA) ? 192u : 256u;
-    const size_t   bytes_per_mt = nb * (a_pk_bytes + 8u * sizeof(float));
+    const size_t   per_nb_bytes = a_pk_bytes + 8u * sizeof(float);
+    if (nb > SIZE_MAX / per_nb_bytes || nb > SIZE_MAX / 256u) return;
+    const size_t   bytes_per_mt = nb * per_nb_bytes;
     size_t max_mt = (8u * 1024u * 1024u) / (bytes_per_mt ? bytes_per_mt : 1u);
     if (max_mt < 1u) max_mt = 1u;
-    const uint32_t total_mt = (M + mr - 1u) / mr;
+    const uint32_t total_mt = ((M - 1u) / mr) + 1u;
     if (max_mt > (size_t)total_mt) max_mt = (size_t)total_mt;
+    if (max_mt > (size_t)(UINT32_MAX / mr)) max_mt = (size_t)(UINT32_MAX / mr);
 
-    const size_t need_a_pk = max_mt * nb * a_pk_bytes;
-    const size_t need_a_sc = max_mt * nb * 8u * sizeof(float);
+    const size_t mt_a_pk   = nb * a_pk_bytes;
     const size_t need_b_pk = nb * 256u;
     const size_t need_b_sc = nb * 8u * sizeof(float);
+    if (max_mt > SIZE_MAX / mt_a_pk || max_mt > SIZE_MAX / need_b_sc) return;
+    const size_t need_a_pk = max_mt * mt_a_pk;
+    const size_t need_a_sc = max_mt * need_b_sc;
 
     aud_tpool_t *pool = aud_cur_tpool();
     bool use_pool = false;
@@ -3508,10 +3513,11 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
         }
     }
 
-    const uint32_t m_chunk_cap = (uint32_t)(max_mt * mr);
-    for (uint32_t m_start = 0u; m_start < M; m_start += m_chunk_cap) {
-        const uint32_t m_len = (m_start + m_chunk_cap <= M) ? m_chunk_cap : (M - m_start);
-        const uint32_t mt    = (m_len + mr - 1u) / mr;
+    const uint32_t m_chunk_cap = (uint32_t)(max_mt * (size_t)mr);
+    for (uint32_t m_start = 0u; m_start < M; ) {
+        const uint32_t rem   = M - m_start;
+        const uint32_t m_len = (rem < m_chunk_cap) ? rem : m_chunk_cap;
+        const uint32_t mt    = ((m_len - 1u) / mr) + 1u;
 
         pack_a_ctx_t pctx = { X, m_start, m_len, K, nb, mt, mode, a_pack, a_sc };
         const int nt_pack = (use_pool && mt >= 8u && nt > 1) ? nt : 1;
@@ -3523,7 +3529,7 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
 
         for (uint32_t p = 0u; p < n_proj; p++) {
             if (!w_ptrs[p] || !Ys[p] || Ns[p] == 0u) continue;
-            const uint32_t n_tiles = (Ns[p] + 7u) / 8u;
+            const uint32_t n_tiles = ((Ns[p] - 1u) / 8u) + 1u;
             const int nt_p = (use_pool && Ns[p] >= 32u && nt > 1) ? nt : 1;
 
             tiled_q_gemm_ctx_t gctx;
@@ -3553,6 +3559,8 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
                 tiled_q_gemm_tpool_worker(&gctx, 0, 1);
             }
         }
+        if (rem <= m_chunk_cap) break;
+        m_start += m_len;
     }
 
     if (use_pool) {
@@ -3622,10 +3630,16 @@ struct q4_aud_packed_w_s {
 };
 
 static q4_aud_packed_w_t *aud_packed_w_alloc(uint32_t N, uint32_t K) {
-    if (N == 0u || K == 0u) return NULL;
-    const uint32_t n_tiles = (N + 7u) / 8u;
-    const size_t   nb      = ((size_t)K + 31u) / 32u;
-    if (nb == 0u || (size_t)n_tiles > (SIZE_MAX / 256u) / nb) return NULL;
+    if (N == 0u || K == 0u || N > UINT32_MAX - 7u || K > UINT32_MAX - 31u) return NULL;
+    const size_t n_tiles_sz = (((size_t)N - 1u) / 8u) + 1u;
+    if (n_tiles_sz > (size_t)UINT32_MAX) return NULL;
+    const uint32_t n_tiles = (uint32_t)n_tiles_sz;
+    const size_t   nb      = (((size_t)K - 1u) / 32u) + 1u;
+    if (nb == 0u ||
+        (size_t)n_tiles > (SIZE_MAX / 256u) / nb ||
+        (size_t)n_tiles > (SIZE_MAX / (8u * sizeof(float))) / nb) {
+        return NULL;
+    }
     q4_aud_packed_w_t *pw = (q4_aud_packed_w_t *)calloc(1u, sizeof(*pw));
     if (!pw) return NULL;
     pw->N       = N;
@@ -3648,12 +3662,16 @@ q4_aud_packed_w_t *q4_aud_packed_w_create_q8_0(const uint8_t *w_data, uint32_t N
     if (!w_data || N == 0u || K == 0u) return NULL;
     q4_aud_packed_w_t *pw = aud_packed_w_alloc(N, K);
     if (!pw) return NULL;
-    const size_t nb      = pw->nb;
+    const size_t nb = pw->nb;
+    if (nb > SIZE_MAX / Q4_AUD_Q8_BLOCK_BYTES) {
+        q4_aud_packed_w_destroy(pw);
+        return NULL;
+    }
     const size_t rstride = nb * Q4_AUD_Q8_BLOCK_BYTES;
     int8_t b_raw[8][32] __attribute__((aligned(16)));
     for (uint32_t ti = 0u; ti < pw->n_tiles; ti++) {
         const uint32_t nb0 = ti * 8u;
-        const uint32_t nc  = (nb0 + 8u <= N) ? 8u : (N - nb0);
+        const uint32_t nc  = (N - nb0 >= 8u) ? 8u : (N - nb0);
         int8_t *tpk = pw->b_pack + (size_t)ti * nb * 256u;
         float  *tsc = pw->b_sc   + (size_t)ti * nb * 8u;
         for (size_t b = 0u; b < nb; b++) {
@@ -3676,15 +3694,17 @@ q4_aud_packed_w_t *q4_aud_packed_w_create_q8_0(const uint8_t *w_data, uint32_t N
 }
 
 q4_aud_packed_w_t *q4_aud_packed_w_create_i8_per_row(const uint8_t *w_i8_pr, uint32_t N, uint32_t K) {
-    if (!w_i8_pr || N == 0u || K == 0u) return NULL;
+    if (!w_i8_pr || N == 0u || K == 0u || K > UINT32_MAX - 7u) return NULL;
+    const size_t k_pad4 = ((size_t)K + 3u) & ~(size_t)3u;
+    if (k_pad4 > SIZE_MAX - 4u) return NULL;
+    const size_t rstride = 4u + k_pad4;
     q4_aud_packed_w_t *pw = aud_packed_w_alloc(N, K);
     if (!pw) return NULL;
-    const size_t nb      = pw->nb;
-    const size_t rstride = (size_t)(4u + ((K + 3u) & ~3u));
+    const size_t nb = pw->nb;
     int8_t b_raw[8][32] __attribute__((aligned(16)));
     for (uint32_t ti = 0u; ti < pw->n_tiles; ti++) {
         const uint32_t nb0 = ti * 8u;
-        const uint32_t nc  = (nb0 + 8u <= N) ? 8u : (N - nb0);
+        const uint32_t nc  = (N - nb0 >= 8u) ? 8u : (N - nb0);
         float row_sc[8];
         const int8_t *row_q[8];
         for (uint32_t c = 0u; c < nc; c++) {
@@ -3702,7 +3722,7 @@ q4_aud_packed_w_t *q4_aud_packed_w_create_i8_per_row(const uint8_t *w_i8_pr, uin
         float  *tsc = pw->b_sc   + (size_t)ti * nb * 8u;
         for (size_t b = 0u; b < nb; b++) {
             const uint32_t off = (uint32_t)(b * 32u);
-            const uint32_t len = (off + 32u <= K) ? 32u : ((off < K) ? (K - off) : 0u);
+            const uint32_t len = (off < K) ? ((K - off >= 32u) ? 32u : (K - off)) : 0u;
             float *bs_dst = tsc + b * 8u;
             for (uint32_t c = 0u; c < nc; c++) {
                 bs_dst[c] = row_sc[c];
@@ -3742,7 +3762,7 @@ typedef struct packed_gemm_ctx_s {
 static void packed_gemm_run_tile(const packed_gemm_ctx_t *j, uint32_t ti) {
     const q4_aud_packed_w_t *pw = j->pw;
     const uint32_t nb0    = ti * 8u;
-    const uint32_t nc     = (nb0 + 8u <= pw->N) ? 8u : (pw->N - nb0);
+    const uint32_t nc     = (pw->N - nb0 >= 8u) ? 8u : (pw->N - nb0);
     const size_t   nb     = pw->nb;
     const int8_t  *b_pack = pw->b_pack + (size_t)ti * nb * 256u;
     const float   *b_sc   = pw->b_sc   + (size_t)ti * nb * 8u;
@@ -3754,7 +3774,7 @@ static void packed_gemm_run_tile(const packed_gemm_ctx_t *j, uint32_t ti) {
 
     for (uint32_t mti = 0u; mti < j->mt; mti++) {
         const uint32_t m_off = mti * mr;
-        const uint32_t mc    = (m_off + mr <= j->m_len) ? mr : (j->m_len - m_off);
+        const uint32_t mc    = (j->m_len - m_off >= mr) ? mr : (j->m_len - m_off);
         const uint32_t m_abs = j->m_start + m_off;
         const int8_t  *a_tile_pk = j->a_pack + (size_t)mti * nb * pk_bytes;
         const float   *a_tile_sc = j->a_sc   + (size_t)mti * nb * 8u;
@@ -3865,14 +3885,20 @@ void q4_aud_gemm_packed_multi(uint32_t n_proj,
 
     const uint32_t mr           = (mode == AUD_PACK_SMMLA) ? 6u : 8u;
     const size_t   a_pk_bytes   = (mode == AUD_PACK_SMMLA) ? 192u : 256u;
-    const size_t   bytes_per_mt = nb * (a_pk_bytes + 8u * sizeof(float));
+    const size_t   per_nb_bytes = a_pk_bytes + 8u * sizeof(float);
+    if (nb == 0u || nb > SIZE_MAX / per_nb_bytes) return;
+    const size_t   bytes_per_mt = nb * per_nb_bytes;
     size_t max_mt = (8u * 1024u * 1024u) / (bytes_per_mt ? bytes_per_mt : 1u);
     if (max_mt < 1u) max_mt = 1u;
-    const uint32_t total_mt = (M + mr - 1u) / mr;
+    const uint32_t total_mt = ((M - 1u) / mr) + 1u;
     if (max_mt > (size_t)total_mt) max_mt = (size_t)total_mt;
+    if (max_mt > (size_t)(UINT32_MAX / mr)) max_mt = (size_t)(UINT32_MAX / mr);
 
-    const size_t need_a_pk = max_mt * nb * a_pk_bytes;
-    const size_t need_a_sc = max_mt * nb * 8u * sizeof(float);
+    const size_t mt_a_pk = nb * a_pk_bytes;
+    const size_t mt_a_sc = nb * 8u * sizeof(float);
+    if (max_mt > SIZE_MAX / mt_a_pk || max_mt > SIZE_MAX / mt_a_sc) return;
+    const size_t need_a_pk = max_mt * mt_a_pk;
+    const size_t need_a_sc = max_mt * mt_a_sc;
 
     aud_tpool_t *pool = aud_cur_tpool();
     bool use_pool = false;
@@ -3903,10 +3929,11 @@ void q4_aud_gemm_packed_multi(uint32_t n_proj,
         }
     }
 
-    const uint32_t m_chunk_cap = (uint32_t)(max_mt * mr);
-    for (uint32_t m_start = 0u; m_start < M; m_start += m_chunk_cap) {
-        const uint32_t m_len = (m_start + m_chunk_cap <= M) ? m_chunk_cap : (M - m_start);
-        const uint32_t mt    = (m_len + mr - 1u) / mr;
+    const uint32_t m_chunk_cap = (uint32_t)(max_mt * (size_t)mr);
+    for (uint32_t m_start = 0u; m_start < M; ) {
+        const uint32_t rem   = M - m_start;
+        const uint32_t m_len = (rem < m_chunk_cap) ? rem : m_chunk_cap;
+        const uint32_t mt    = ((m_len - 1u) / mr) + 1u;
 
         pack_a_ctx_t pctx = { X, m_start, m_len, K, nb, mt, mode, a_pack, a_sc };
         const int nt_pack = (use_pool && mt >= 4u && nt > 1) ? nt : 1;
@@ -3937,6 +3964,8 @@ void q4_aud_gemm_packed_multi(uint32_t n_proj,
                 packed_gemm_tpool_worker(&gctx, 0, 1);
             }
         }
+        if (rem <= m_chunk_cap) break;
+        m_start += m_len;
     }
 
     if (use_pool) {
