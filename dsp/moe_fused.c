@@ -5313,13 +5313,12 @@ static __attribute__((noinline)) uint32_t moe_route_token_cecar_ace(
         return 0u;
     }
 
-    /* Sacred Arabic/Quran Zero-Logit-Shift Guard:
-     * When Q4_ACE_TOK_FLAG_ARABIC_PROTECT + ace_ar_hard are active, force zero CECAR router
-     * logit perturbation (effective beta=0, lambda_t=0) AND zero ACE expert skipping ->
-     * 100% 0-ULP bit-exact baseline routing while host PD-LRU cache eviction stays active! */
+    /* Harmony v5.0 Sacred Arabic/Quran Zero-Logit-Shift Guard (100% hard b=0 lock):
+     * Whenever Q4_ACE_TOK_FLAG_ARABIC_PROTECT is set (unconditionally in v5.0, even if
+     * ace_ar_hard == 0), force zero router logit perturbation (b=0, lambda_t=0) AND zero
+     * ACE expert skipping -> 100% 0-ULP bit-exact baseline routing! */
     const int ar_hard_protect =
-        (((ctx->moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u) &&
-         ctx->moe_policy.ace_ar_hard != 0u) ? 1 : 0;
+        ((ctx->moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u) ? 1 : 0;
 #ifdef __hexagon__
     if (__builtin_expect(ar_hard_protect, 0) &&
         !(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && n_exp == 256u &&
@@ -6165,6 +6164,21 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                     uint32_t w0_real = (n_real_misses < w0_cap) ? n_real_misses : w0_cap;
                     w0_cnt = n_peeled + w0_real;
                     if (w0_cnt > Q4_MAX_MISSES_PER_LAYER) w0_cnt = Q4_MAX_MISSES_PER_LAYER;
+                }
+            }
+        }
+        /* Harmony v5.0 (Mobiinfer #496 DECODE_SPLIT_OVERLAP):
+         * During decode/verify (batch_k <= 8), measure W/E = cold_misses / (hits + misses).
+         * When W/E <= 65% and hits exist, overlap HTP hit execution with a bounded <= 6-expert
+         * wave-0 UFS kick (matching the UFS overlap window without saturating queue depth);
+         * when W/E > 65%, keep full MISS_KICK_FIRST scheduling! */
+        if (n_real_misses > 0u && batch_k <= 8u && n_hits > 0u && n_peeled == 0u) {
+            const uint32_t total_exp = n_hits + n_real_misses;
+            if ((n_real_misses * 100u) <= (65u * total_exp)) {
+                enum { Q4_V50_SPLIT_OVERLAP_W0_CAP = 6u };
+                if (w0_cnt > Q4_V50_SPLIT_OVERLAP_W0_CAP) {
+                    base_wave_cap = Q4_V50_SPLIT_OVERLAP_W0_CAP;
+                    w0_cnt        = Q4_V50_SPLIT_OVERLAP_W0_CAP;
                 }
             }
         }

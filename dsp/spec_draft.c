@@ -1100,11 +1100,46 @@ static void df_ingest_kv_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+/* Harmony v5.0 (Track 5.0-1C): Fail-closed DFlash-2 runtime contract check on DSP:
+ *   - dflash#160: reject Q4_DF_FLAG_UNSAFE_W4A16_ACT (require Q8/BF16/F16/F32 activations)
+ *   - RadixArk Disc #15 + dflash#156: enforce explicit ascending target_layer_ids on all real
+ *     trunks where model_l can hold n_target_layers distinct taps (preserves 4-layer unit stubs)
+ *   - colibri#3706: require >= 2K ring capacity by default (and reject any header < 2048);
+ *     preserves explicit 8 GiB WIN_1024 / sim df_conv_state_vaddr overrides while rejecting < 32. */
+static inline int df_v50_validate_runtime_contract(const q4_engine_ctx_t *ctx) {
+    if (!ctx || !ctx->df_hdr || !ctx->state) return Q4_ERR_NOT_INIT;
+    if ((ctx->df_hdr->flags & Q4_DF_FLAG_UNSAFE_W4A16_ACT) != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t model_l = (ctx->rm_hdr && ctx->rm_hdr->n_layers > 0u)
+                           ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
+    const uint32_t min_l_for_taps = ctx->df_hdr->n_target_layers +
+        ((ctx->df_hdr->tap_style == Q4_DF_TAP_BLOCK_INPUT) ? 1u : 0u);
+    if (ctx->df_hdr->n_target_layers > 0u && model_l >= min_l_for_taps) {
+        if (q4_dflash2_validate_tap_layers(ctx->df_hdr, model_l) != 0) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    if (ctx->df_hdr->ring_capacity > 0u && ctx->df_hdr->ring_capacity < 2048u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t ring_cap = q4_df_state_ring_cap(ctx->state);
+    const int has_explicit_cfg =
+        ((uint32_t)(ctx->state->df_conv_state_vaddr >> 32) == Q4_DF_KV_CFG_MAGIC);
+    if (ring_cap < 32u || (!has_explicit_cfg && ring_cap < 2048u)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    return Q4_OK;
+}
+
 int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                const uint32_t *positions, uint32_t n_toks,
                                uint32_t step_flags) {
     if (!ctx || !ctx->ready || !ctx->df_hdr || !ctx->state->df_kv_ring_vaddr) {
         return Q4_ERR_NOT_INIT;
+    }
+    if (df_v50_validate_runtime_contract(ctx) != Q4_OK) {
+        return Q4_ERR_INVALID_ARG;
     }
     if (!taps_flat || !positions || n_toks == 0u) return Q4_OK;
 
@@ -3632,6 +3667,9 @@ static int df_block_ref_impl(q4_engine_ctx_t *ctx, const float *blk_embd,
     if (!ctx || !ctx->ready || !ctx->df_hdr || !ctx->state->df_kv_ring_vaddr || !blk_embd) {
         return Q4_ERR_NOT_INIT;
     }
+    if (df_v50_validate_runtime_contract(ctx) != Q4_OK) {
+        return Q4_ERR_INVALID_ARG;
+    }
     if (ndraft == 0u) ndraft = Q4_DF_MAX_DRAFT;
     if (ndraft > Q4_DF_MAX_DRAFT_B16) ndraft = Q4_DF_MAX_DRAFT_B16;
     const uint32_t B = df_block_size_for_ndraft(ndraft, shrink_b);
@@ -4624,8 +4662,11 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
     const uint64_t c_cmt0 = q4_read_pcycles();
 
     /* 1. Commit verified tokens (+ in-place QSA KV / taps compaction if tree; fail-closed!).
-     *    Bill state commit (GDN deferred-commit + QSA KV compaction) to gdn_pcycles so
-     *    dflash2_pcycles reports pure DFlash2 (ingest + 5L draft + lm_head + Bellman/Astra). */
+     *    Harmony v5.0 (qsa-hisparse #13 + dflash#172/#183): enforce GDN handoff flush guard
+     *    and validate runtime DFlash-2 contract before mutating committed state! */
+    if (df_v50_validate_runtime_contract(ctx) != Q4_OK) return Q4_ERR_INVALID_ARG;
+    int hrc = q4_deltanet_guard_handoff_flush(ctx, Q4_GDN_HANDOFF_FLUSH_DEFERRED);
+    if (hrc != Q4_OK) return hrc;
     int rc = q4_engine_commit_state_ex(ctx, cmd->n_keep, is_tree ? win_path : NULL);
     if (rc != Q4_OK) return rc;
     const uint64_t c0      = q4_read_pcycles();

@@ -401,6 +401,9 @@ jobs:
           run_suite "GDN Ckpt+DASC"    "./src/build/test_v42_gdn_ckpt_dasc"  true                      || fail=1
           run_suite "8GB UFS + H-OPT"  "./src/build/test_v42_8gb_ufs_hopt"   true                      || fail=1
           run_suite "SYS1 v4.2.1"      "./src/build/test_v421_sys1"          true                      || fail=1
+          run_suite "v5.0 FITQ 2.0.7"  "./src/build/test_v50_fitq207_loader"   true                      || fail=1
+          run_suite "v5.0 Prefetch/DF" "./src/build/test_v50_prefetch_dflash"  true                      || fail=1
+          run_suite "v5.0 Survival"    "./src/build/test_v50_silicon_survival" true                      || fail=1
           exit "${fail}"
 
       - name: Run tools/q4_recv ASan+UBSan & wifi_fast_push loopback selftest

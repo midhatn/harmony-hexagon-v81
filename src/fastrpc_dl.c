@@ -17,9 +17,12 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "q4_cdsp_health_guard.h"
 
 #if defined(Q4_ANDROID_APK_DLOPEN)
 
@@ -67,6 +70,9 @@ typedef struct q4_fastrpc_dl_tbl {
 
 static pthread_once_t      g_fastrpc_once = PTHREAD_ONCE_INIT;
 static q4_fastrpc_dl_tbl_t g_fastrpc_tbl;
+/* Harmony v5.0 (Mobiinfer #351/#465): Track consecutive remote_handle64_open failures
+ * and fall back to CPU BEFORE the 3rd retry to avoid Android 17 libcdsprpc.so Scudo abort! */
+static _Atomic uint32_t    g_fastrpc_open_fails = 0u;
 
 static void fastrpc_dl_load_once(void) {
     /* Try bare soname first per Android 16 SP-HAL public.libraries.txt policy,
@@ -134,7 +140,19 @@ bool q4_fastrpc_dl_available(void) {
 
 int remote_handle64_open(const char *name, remote_handle64 *ph) {
     if (!q4_fastrpc_dl_available()) return -1;
-    return g_fastrpc_tbl.h64_open(name, ph);
+    uint32_t fails = atomic_load_explicit(&g_fastrpc_open_fails, memory_order_acquire);
+    if (!q4_cdsp_scudo_allow_retry(fails)) {
+        Q4_FRPC_LOGW("Mobiinfer#351/#465: suppressing FastRPC open retry #%u to prevent Android 17 Scudo abort",
+                     (unsigned)(fails + 1u));
+        return -1;
+    }
+    int rc = g_fastrpc_tbl.h64_open(name, ph);
+    if (rc != 0) {
+        atomic_fetch_add_explicit(&g_fastrpc_open_fails, 1u, memory_order_acq_rel);
+    } else {
+        atomic_store_explicit(&g_fastrpc_open_fails, 0u, memory_order_release);
+    }
+    return rc;
 }
 
 int remote_handle64_invoke(remote_handle64 h, uint32_t dwScalars, remote_arg *pra) {

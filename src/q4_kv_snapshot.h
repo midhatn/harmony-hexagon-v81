@@ -122,6 +122,25 @@ int  q4_cache_identity_derive_fp(const q4_cache_identity_t *id,
 bool q4_cache_identity_equal(const q4_cache_identity_t *a,
                              const q4_cache_identity_t *b);
 
+/* Harmony v5.0 (IRIDIS KvPrefixCache invalidation key):
+ * Binds ctx_len, batch_k, mmproj_sha256, GPU driver fingerprint, and OS build
+ * fingerprint into the prefix cache key so any runtime/driver/OS/context change
+ * automatically invalidates stale KV prefix snapshots fail-closed! */
+typedef struct q4_iridis_cache_env_s {
+    uint32_t ctx_len;
+    uint32_t batch_k;
+    uint8_t  mmproj_sha256[32];
+    char     gpu_driver_fp[64];
+    char     os_build_fp[64];
+} q4_iridis_cache_env_t;
+
+int  q4_iridis_prefix_invalidation_key(const q4_cache_identity_t *base_id,
+                                       const q4_iridis_cache_env_t *env,
+                                       uint8_t out_key_sha256[32]);
+
+int  q4_cache_identity_bind_iridis_env(q4_cache_identity_t *io_id,
+                                       const q4_iridis_cache_env_t *env);
+
 /* Domain-separated streaming FIPS 180-4 SHA-256 initializer over section lengths + payload. */
 void q4_lc_payload_hash_init(q4_sha256_ctx_t *ctx,
                              uint32_t n_tokens,

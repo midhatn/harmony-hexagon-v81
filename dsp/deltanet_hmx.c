@@ -639,6 +639,39 @@ void q4_deltanet_flush_deferred_and_drop(q4_engine_ctx_t *ctx) {
     q4_deltanet_drop_deferred(ctx);
 }
 
+/* Harmony v5.0 (qsa-hisparse #13): Explicit GDN handoff flush guard before QSA,
+ * state snapshot, or verify boundaries so deferred S-state / FP16-packed heads /
+ * dirty D-cache lines never leak stale state across hybrid GDN <-> QSA handoffs. */
+#ifdef __hexagon__
+static size_t q4_gdn_ssm_bytes(const q4_state_desc_t *st);
+static size_t q4_gdn_conv_bytes(void);
+#endif
+int q4_deltanet_guard_handoff_flush(q4_engine_ctx_t *ctx, uint32_t handoff_flags) {
+    if (!ctx) return Q4_OK;
+    int rc = Q4_OK;
+    if ((handoff_flags & Q4_GDN_HANDOFF_FLUSH_DEFERRED) != 0u) {
+        rc = dn_defer_flush_layers(ctx, Q4_GDN_LAYER_MASK_ALL);
+        if (rc != Q4_OK) return rc;
+    }
+    if ((handoff_flags & Q4_GDN_HANDOFF_MATERIALIZE_F32) != 0u &&
+        ctx->state && ctx->state->gdn_s_vaddr) {
+        q4_deltanet_materialize_s_f32(ctx, Q4_GDN_LAYER_MASK_ALL);
+    }
+#ifdef __hexagon__
+    if ((handoff_flags & Q4_GDN_HANDOFF_DCACHE_CLEAN) != 0u && ctx->state) {
+        if (ctx->state->gdn_s_vaddr) {
+            q4_dcache_clean((void *)(uintptr_t)ctx->state->gdn_s_vaddr,
+                            q4_gdn_ssm_bytes(ctx->state));
+        }
+        if (ctx->state->gdn_conv_vaddr) {
+            q4_dcache_clean((void *)(uintptr_t)ctx->state->gdn_conv_vaddr,
+                            q4_gdn_conv_bytes());
+        }
+    }
+#endif
+    return rc;
+}
+
 /* Compact 16-entry DSP-local signature ring preserving dtype==1 BF16 layer masks across
  * Q4_OP_STATE_SAVE / Q4_OP_STATE_RESTORE with zero checkpoint buffer size or ABI change. */
 typedef struct {

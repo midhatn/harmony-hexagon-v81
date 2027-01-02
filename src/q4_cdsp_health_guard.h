@@ -45,6 +45,15 @@ extern "C" {
 /* Conservative HyperOS / MIUI per-process ION/DMA-BUF ceiling (1.5 GiB). */
 #define Q4_HYPEROS_DMABUF_CAP_BYTES      (1536ULL * 1024ULL * 1024ULL)
 
+/* Mobiinfer #377/#379: Conservative HONOR MagicOS DMA-BUF / RAM ceiling (2.0 GiB DMA-BUF, 55% RAM). */
+#define Q4_MAGICOS_DMABUF_CAP_BYTES      (2048ULL * 1024ULL * 1024ULL)
+
+/* Mobiinfer #351/#465: Android 17 libcdsprpc.so Scudo abort fallback BEFORE 3rd retry (max 2 tries). */
+#define Q4_CDSP_SCUDO_MAX_RETRIES        2u
+
+/* IRIDIS: Hard 60% MemTotal LMK survival cutoff. */
+#define Q4_IRIDIS_LMK_MEMTOTAL_PCT       60u
+
 /* Default graceful idle teardown window (60 seconds in background). */
 #define Q4_CDSP_IDLE_TEARDOWN_DEFAULT_MS (60000ULL)
 
@@ -118,7 +127,8 @@ typedef struct q4_dmabuf_oem_policy_s {
     uint64_t cap_bytes;             /* Effective total DMA-BUF cap across all engines */
     uint8_t  is_hyperos_or_miui;    /* 1 if Xiaomi/Redmi/POCO HyperOS/MIUI detected   */
     uint8_t  disable_elastic_resize;/* 1 to default elastic DMA-BUF resize OFF        */
-    uint8_t  pad[6];
+    uint8_t  is_honor_magicos;      /* 1 if HONOR MagicOS detected (Mobiinfer #379)   */
+    uint8_t  pad[5];
 } q4_dmabuf_oem_policy_t;
 
 typedef struct q4_dmabuf_arbiter_snapshot_s {
@@ -146,6 +156,26 @@ void q4_dmabuf_detect_oem_policy(const char             *brand,
                                  uint64_t                default_cap_bytes,
                                  uint64_t                override_cap_bytes,
                                  q4_dmabuf_oem_policy_t *out_policy);
+
+/* Mobiinfer #377/#379: Extended OEM policy covering Xiaomi HyperOS (1.5 GiB DMA-BUF)
+ * AND HONOR MagicOS (2.0 GiB DMA-BUF cap + no elastic resize churn). */
+void q4_dmabuf_detect_oem_policy_ex(const char             *brand,
+                                    const char             *manufacturer,
+                                    const char             *hyperos_ver,
+                                    const char             *miui_ver,
+                                    const char             *magicos_ver,
+                                    uint64_t                default_cap_bytes,
+                                    uint64_t                override_cap_bytes,
+                                    q4_dmabuf_oem_policy_t *out_policy);
+
+/* Mobiinfer #351/#465: Android 17 libcdsprpc.so Scudo abort guard.
+ * Returns true iff attempt_idx (0-based consecutive failure count) is strictly < 2
+ * so callers fall back cleanly to ARM64 CPU BEFORE the 3rd retry! */
+bool q4_cdsp_scudo_allow_retry(uint32_t consecutive_failures);
+
+/* IRIDIS 60% MemTotal LMK cutoff helpers. */
+uint64_t q4_lmk_60pct_budget_bytes(double mem_total_mb);
+bool     q4_lmk_exceeds_60pct(uint64_t requested_bytes, double mem_total_mb);
 
 /* Create / destroy an independent arbiter instance (thread-safe). */
 q4_dmabuf_arbiter_t *q4_dmabuf_arbiter_create(const q4_dmabuf_oem_policy_t *policy);

@@ -369,7 +369,9 @@ bool q4_va_ledger_can_map(const q4_fastrpc_va_ledger_t *ledger,
         goto done;
     }
 
-    if (ledger->active_slots_total >= ledger->max_tracked_slots) {
+    if (ledger->active_slots_total >= ledger->max_tracked_slots ||
+        ledger->active_slots_total >= Q4_FASTRPC_HW_MAX_SLOTS ||
+        ledger->active_slots_total >= Q4_VA_LEDGER_MAX_ENTRIES) {
         why = Q4_VA_DENY_SLOTS_EXHAUSTED;
         goto done;
     }
@@ -430,6 +432,22 @@ bool q4_va_ledger_record_map(q4_fastrpc_va_ledger_t *ledger,
         }
         if (out_reason) *out_reason = why;
         return false;
+    }
+    if (ledger->active_slots_total >= Q4_FASTRPC_HW_MAX_SLOTS) {
+        ledger->map_refused_count++;
+        ledger->last_deny_reason = Q4_VA_DENY_SLOTS_EXHAUSTED;
+        if (out_reason) *out_reason = Q4_VA_DENY_SLOTS_EXHAUSTED;
+        return false;
+    }
+    if (dsp_va != 0ULL) {
+        for (uint32_t i = 0u; i < Q4_VA_LEDGER_MAX_ENTRIES; i++) {
+            if (ledger->entries[i].active && ledger->entries[i].dsp_va == dsp_va) {
+                ledger->map_refused_count++;
+                ledger->last_deny_reason = Q4_VA_DENY_VA_COLLISION;
+                if (out_reason) *out_reason = Q4_VA_DENY_VA_COLLISION;
+                return false;
+            }
+        }
     }
 
     uint32_t free_idx = Q4_VA_LEDGER_MAX_ENTRIES;
@@ -568,6 +586,7 @@ const char *q4_va_ledger_deny_str(q4_va_deny_reason_t reason) {
         case Q4_VA_DENY_EXT40_UNSUPPORTED: return "EXT40_UNSUPPORTED";
         case Q4_VA_DENY_SLAB_TOO_LARGE:    return "SLAB_TOO_LARGE";
         case Q4_VA_DENY_SLOTS_EXHAUSTED:   return "SLOTS_EXHAUSTED";
+        case Q4_VA_DENY_VA_COLLISION:      return "VA_COLLISION";
         case Q4_VA_DENY_VA32_OVERFLOW:     return "VA32_OVERFLOW";
         case Q4_VA_DENY_EXPERT_CAP:        return "EXPERT_CAP";
         case Q4_VA_DENY_VA40_OVERFLOW:     return "VA40_OVERFLOW";
@@ -1183,4 +1202,49 @@ const char *q4_vmem_tier_name(q4_vmem_tier_t tier) {
         case Q4_VMEM_TIER_DETACHED:         return "DETACHED_PINNED";
         default:                            return "UNKNOWN";
     }
+}
+
+/* llama.cpp #36343/#36494: Full 64-bit SplitMix64 VA/size hash preserving bit-56 and all
+ * high bits above 4 GiB (never truncates 40-bit/64-bit Hexagon VAs to 32 bits!). */
+uint64_t q4_va_hash_key_u64(uint64_t va_or_addr, uint64_t size_bytes) {
+    uint64_t h = va_or_addr ^ ((size_bytes << 17) | (size_bytes >> 47)) ^ 0x9E3779B97F4A7C15ULL;
+    h ^= (h >> 30);
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= (h >> 27);
+    h *= 0x94D049BB133111EBULL;
+    h ^= (h >> 31);
+    return h;
+}
+
+bool q4_va_ledger_check_64_mapping_cap(const q4_fastrpc_va_ledger_t *ledger,
+                                       uint64_t dsp_va,
+                                       uint64_t size_bytes,
+                                       q4_va_deny_reason_t *out_reason) {
+    if (!ledger || !ledger->initialized) {
+        if (out_reason) *out_reason = Q4_VA_DENY_INVALID_ARG;
+        return false;
+    }
+    if (ledger->active_slots_total >= Q4_FASTRPC_HW_MAX_SLOTS ||
+        ledger->active_slots_total >= Q4_VA_LEDGER_MAX_ENTRIES ||
+        ledger->active_slots_total >= ledger->max_tracked_slots) {
+        if (out_reason) *out_reason = Q4_VA_DENY_SLOTS_EXHAUSTED;
+        return false;
+    }
+    const uint64_t aligned = va_align_up_4k(size_bytes);
+    if (dsp_va != 0ULL && aligned > 0ULL && aligned != UINT64_MAX &&
+        dsp_va <= UINT64_MAX - aligned) {
+        const uint64_t new_end = dsp_va + aligned;
+        for (uint32_t i = 0u; i < Q4_VA_LEDGER_MAX_ENTRIES; ++i) {
+            const q4_va_ledger_entry_t *e = &ledger->entries[i];
+            if (!e->active || e->dsp_va == 0ULL || e->size_bytes == 0ULL) continue;
+            if (e->dsp_va > UINT64_MAX - e->size_bytes) continue;
+            const uint64_t e_end = e->dsp_va + e->size_bytes;
+            if (dsp_va < e_end && e->dsp_va < new_end) {
+                if (out_reason) *out_reason = Q4_VA_DENY_VA_COLLISION;
+                return false;
+            }
+        }
+    }
+    if (out_reason) *out_reason = Q4_VA_ALLOW;
+    return true;
 }

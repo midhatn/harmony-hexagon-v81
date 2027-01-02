@@ -253,6 +253,12 @@ typedef enum q4_qtype_e {
     Q4_QT_HVX_FITQ2_FQ6       = 94, /* Q4+4f,    V=4,  L=32, kS_c=8,  f=4, W=48 (192 B/tile, 6144 B/T32) */
     Q4_QT_HVX_FITQ2_PLAIN8    = 95, /* plain8,   raw u8[N,K] (q = u - 128) + unconditional FP32 s_row    */
 
+    /* Harmony v5.0 — FITQ 2.0.7 FORMAT.md §1.3.1 exact_block_float (FP8/FP4 + block scale).
+     * NEVER enable HVX FP8 on SM8750/v79 (hexagon-sdk#1 all-zeros hardware bug!). */
+    Q4_QT_EXACT_BF_FP8_E4M3   = 96, /* exact_block_float fp8 F8_E4M3 + block [br,bc] scale */
+    Q4_QT_EXACT_BF_FP8_E5M2   = 97, /* exact_block_float fp8 F8_E5M2 + block [br,bc] scale */
+    Q4_QT_EXACT_BF_FP4_E2M1   = 98, /* exact_block_float fp4 E2M1 (2/byte, low=left) + block [br,bc] scale */
+
     Q4_QT_NONE               = 0xFFFF
 } q4_qtype_t;
 
@@ -267,7 +273,8 @@ typedef enum q4_layout_mode_e {
     Q4_LAYOUT_HVX_TRELLIS32 = 6,  /* 32-row lane-transposed 64-stream planar trellis tile [lo4|(hi_bits)|d[32]] */
     Q4_LAYOUT_HVX_FITQ32    = 7,  /* FITQ 1.0 FTQ1 128B header + 512x16 lane-transposed u32[W][32] super-tiles */
     /* IDs 8 (Q4_LAYOUT_HVX_P12) and 9 (Q4_LAYOUT_HVX_TILE128_W2) reserved by DSP internal headers */
-    Q4_LAYOUT_HVX_FITQ2_32  = 10  /* FITQ 2.0 FTQ2 128B header + 512x16 lane-transposed u32[W][32] + FP32 s_row */
+    Q4_LAYOUT_HVX_FITQ2_32       = 10, /* FITQ 2.0 FTQ2 128B header + 512x16 lane-transposed u32[W][32] + FP32 s_row */
+    Q4_LAYOUT_EXACT_BLOCK_FLOAT  = 11  /* FITQ 2.0.7 §1.3.1 EBF1 128B header + raw elements + block scale tensor */
 } q4_layout_mode_t;
 
 /* Self-contained 128B header at offset 0 of each Q4_LAYOUT_HVX_FITQ32 matrix blob.
@@ -331,6 +338,45 @@ typedef struct q4_fitq2_mat_hdr_s {
     uint8_t  reserved[72];  /* @56..127 Zero-initialized (56 + 72 = 128 B exact) */
 } q4_fitq2_mat_hdr_t;
 Q4_FMT_STATIC_ASSERT(sizeof(q4_fitq2_mat_hdr_t) == 128, "q4_fitq2_mat_hdr_t must be 128 bytes");
+
+/* Self-contained 128B header for FITQ 2.0.7 FORMAT.md §1.3.1 exact_block_float blobs.
+ * Layout: [128B header][128B-aligned raw element bytes][128B-aligned block scale bytes].
+ * w[r, c] = fp32(element[r, c]) * fp32(scale[r / block_r, c / block_c]).
+ * Strict rule (hexagon-sdk#1): NEVER dispatch HVX FP8 on SM8750/v79! */
+#define Q4_EXACT_BF_MAT_MAGIC    0x31464245u /* "EBF1" little-endian */
+#define Q4_EXACT_BF_MAT_VERSION  1u
+
+typedef enum q4_exact_bf_fmt_e {
+    Q4_EBF_FMT_FP8_E4M3 = 1, /* 1 elem/byte, F8_E4M3 (K = stored_cols) */
+    Q4_EBF_FMT_FP8_E5M2 = 2, /* 1 elem/byte, F8_E5M2 (K = stored_cols) */
+    Q4_EBF_FMT_FP4_E2M1 = 3  /* 2 elems/byte, low nibble=left col (K = 2 * stored_cols) */
+} q4_exact_bf_fmt_t;
+
+typedef enum q4_exact_bf_scale_dtype_e {
+    Q4_EBF_SCALE_E8M0 = 0, /* F8_E8M0 / U8: 2^(b - 127), b == 255 refused */
+    Q4_EBF_SCALE_F32  = 1, /* IEEE binary32 */
+    Q4_EBF_SCALE_F16  = 2, /* IEEE binary16 (non-FTZ) */
+    Q4_EBF_SCALE_BF16 = 3  /* bfloat16 */
+} q4_exact_bf_scale_dtype_t;
+
+typedef struct q4_exact_bf_mat_hdr_s {
+    uint32_t magic;        /* @0   Q4_EXACT_BF_MAT_MAGIC ("EBF1") */
+    uint16_t version;      /* @4   Q4_EXACT_BF_MAT_VERSION (1) */
+    uint16_t elem_fmt;     /* @6   q4_exact_bf_fmt_t */
+    uint16_t scale_dtype;  /* @8   q4_exact_bf_scale_dtype_t */
+    uint16_t flags;        /* @10  Reserved (0) */
+    uint32_t n_rows;       /* @12  Logical rows N (>= 1) */
+    uint32_t n_cols;       /* @16  Logical cols K (>= 1; even for fp4) */
+    uint32_t block_r;      /* @20  Block rows br (>= 1) */
+    uint32_t block_c;      /* @24  Block logical cols bc (>= 1) */
+    uint32_t elem_off;     /* @28  128B-aligned offset of element bytes */
+    uint32_t elem_bytes;   /* @32  Exact element payload bytes */
+    uint32_t scale_off;    /* @36  128B-aligned offset of block scales */
+    uint32_t scale_bytes;  /* @40  Exact block scale payload bytes */
+    uint32_t total_bytes;  /* @44  Total 128B-aligned blob size */
+    uint8_t  reserved[80]; /* @48..127 Zero-initialized (48 + 80 = 128 B exact) */
+} q4_exact_bf_mat_hdr_t;
+Q4_FMT_STATIC_ASSERT(sizeof(q4_exact_bf_mat_hdr_t) == 128, "q4_exact_bf_mat_hdr_t must be 128 bytes");
 
 /* Offline register-bijection swizzle IDs (stored as uint8_t swizzle_id; 0 = none) */
 typedef enum q4_swizzle_id_e {
@@ -417,6 +463,9 @@ typedef enum q4_scale_dtype_e {
 #define Q4_DF_FLAG_DSPARK_CONF_HEAD     (1u << 5) /* v4.1 V8 DSpark calibrated confidence head (TIDs 127..133) */
 #define Q4_DF_FLAG_CASCADE_B16          (1u << 6) /* v4.1 V8 B=16 cascade (1 anchor + up to 15 drafts) */
 #define Q4_DF_FLAG_MFD_TREE_B16         (1u << 7) /* v4.1 V8 MFD M=3 mode embeddings (TID 134) */
+#ifndef Q4_DF_FLAG_UNSAFE_W4A16_ACT
+#define Q4_DF_FLAG_UNSAFE_W4A16_ACT     (1u << 9) /* v5.0 (dflash#160): illegal W4A16 act guard */
+#endif
 
 /* DFlash2 tap_style */
 #define Q4_DF_TAP_BLOCK_OUTPUT          0u /* post-FFN residual stream mean */
@@ -1208,6 +1257,19 @@ static inline uint32_t q4_qtype_is_fitq2(uint16_t qt) {
 
 static inline uint32_t q4_qtype_is_fitq2_any(uint16_t qt) {
     return (qt >= Q4_QT_HVX_FITQ2_FQ0P5 && qt <= Q4_QT_HVX_FITQ2_PLAIN8) ? 1u : 0u;
+}
+
+static inline uint32_t q4_qtype_is_exact_block_float(uint16_t qt) {
+    return (qt >= Q4_QT_EXACT_BF_FP8_E4M3 && qt <= Q4_QT_EXACT_BF_FP4_E2M1) ? 1u : 0u;
+}
+
+/* SM8750 / Hexagon v79 HVX FP8 hard ban (hexagon-sdk#1: HVX FP8 returns 0/128 all-zeros). */
+static inline uint32_t q4_arch_allows_hvx_fp8(uint32_t arch_ver) {
+    if (arch_ver == 79u || (arch_ver >= 100u && (arch_ver & 0xFFu) == 0x79u)) {
+        return 0u;
+    }
+    return (arch_ver == 81u || arch_ver >= 85u ||
+            (arch_ver >= 100u && ((arch_ver & 0xFFu) == 0x81u || (arch_ver & 0xFFu) >= 0x85u))) ? 1u : 0u;
 }
 
 /* FITQ 2.0 16x16 tile word count W (u32 words/tile; 64 for plain8; 0 if non-FITQ2). */

@@ -897,3 +897,31 @@ uint32_t q4_d05_filter_zero_shot_hints(const q4_d05_cand_t *cands,
     }
     return out_n;
 }
+
+/* Harmony v5.0 (Track 5.0-1D): B > 1 survival-ranked cold-miss filter hard-capped at
+ * k <= 4 (B==1) or k <= 6 (B > 1) experts/layer to stay inside the UFS overlap window. */
+uint32_t q4_d05_filter_b_gt_1_hints(const q4_d05_cand_t *cands,
+                                    uint32_t n_cands,
+                                    uint32_t batch_k,
+                                    const uint8_t resident_mask256[256],
+                                    uint16_t *out_eids,
+                                    uint32_t max_out) {
+    if (!cands || n_cands == 0u || !resident_mask256 || !out_eids || max_out == 0u) return 0u;
+    const uint32_t hard_cap = (batch_k > 1u) ? Q4_D05_V5_B_GT_1_MAX_MISSES
+                                             : Q4_D05_ZERO_SHOT_MAX_MISSES;
+    uint32_t lim = (max_out < hard_cap) ? max_out : hard_cap;
+    if (n_cands > Q4_D05_MAX_CANDS) n_cands = Q4_D05_MAX_CANDS;
+
+    uint64_t seen[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    uint32_t out_n = 0u;
+    for (uint32_t i = 0u; i < n_cands && out_n < lim; i++) {
+        const uint16_t eid = cands[i].eid;
+        if (eid >= D05_EXPERTS) continue;
+        if (resident_mask256[eid] != 0u) continue;
+        const uint64_t bit = 1ULL << (eid & 63u);
+        if ((seen[eid >> 6] & bit) != 0ULL) continue;
+        seen[eid >> 6] |= bit;
+        out_eids[out_n++] = eid;
+    }
+    return out_n;
+}
