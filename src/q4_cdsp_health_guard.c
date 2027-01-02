@@ -456,9 +456,22 @@ static bool parse_i64_strict(const char *s, int64_t *out) {
 /* Returns: 1 = loaded cleanly, 0 = file absent, -1 = corrupt/invalid format. */
 static int load_sentinel_file(const char *path, sentinel_state_t *st) {
     memset(st, 0, sizeof(*st));
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return (errno == ENOENT) ? 0 : -1;
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
     }
 
     char buf[Q4_SENTINEL_BUF_MAX];

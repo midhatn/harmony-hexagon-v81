@@ -118,6 +118,21 @@ static void test_source_files_and_config_sha98(void) {
         unlink(cpath);
         CHECK(q4_fitq207_validate_meta_json(meta, strlen(meta), dir, &opts, &info, err, sizeof(err)) == Q4_FITQ207_ERR_CONFIG_IO,
               "#98 missing on-disk config.json fails when required");
+        /* #469.7: optional mode allows genuine ENOENT, but MUST fail closed on symlink! */
+        q4_fitq207_meta_opts_t opts_opt = { false, false, false };
+        CHECK(q4_fitq207_validate_meta_json(meta, strlen(meta), dir, &opts_opt, &info, err, sizeof(err)) == Q4_FITQ207_OK &&
+              !info.config_json_verified,
+              "#469.7: optional mode tolerates genuine ENOENT config.json");
+        char real_cfg[280];
+        snprintf(real_cfg, sizeof(real_cfg), "%s/real_cfg.json", dir);
+        FILE *rfp = fopen(real_cfg, "wb");
+        if (rfp) { fwrite(cfg_txt, 1u, 7u, rfp); fclose(rfp); }
+        if (symlink(real_cfg, cpath) == 0) {
+            CHECK(q4_fitq207_validate_meta_json(meta, strlen(meta), dir, &opts_opt, &info, err, sizeof(err)) == Q4_FITQ207_ERR_CONFIG_IO,
+                  "#469.7: symlink config.json fails closed even when require_config_json_verify==false");
+            unlink(cpath);
+        }
+        unlink(real_cfg);
         rmdir(dir);
     }
 
@@ -259,6 +274,15 @@ static void test_exact_block_float_131(void) {
         ch.scale_off = 128u;
         CHECK(q4_exact_bf_validate_hdr(&ch, 384u, Q4_QT_EXACT_BF_FP8_E4M3, 4u, 2u) == Q4_FITQ207_ERR_BAD_EBF_HDR,
               "P1 regression: overlapping elem_off & scale_off refused fail-closed");
+
+        /* #469.2: near-UINT32_MAX / UINT64_MAX elem_bytes/scale_bytes rejected before align arithmetic */
+        const uint8_t one_b[4] = { 0x38u, 0x38u, 0x38u, 0x38u };
+        CHECK(q4_exact_bf_pack_blob(Q4_EBF_FMT_FP8_E4M3, Q4_EBF_SCALE_F32,
+                                    1u, 2u, 1u, 2u,
+                                    one_b, (size_t)UINT32_MAX,
+                                    one_b, 4u,
+                                    blob, sizeof(blob), &written) == Q4_FITQ207_ERR_INVALID_ARG,
+              "#469.2: q4_exact_bf_pack_blob rejects oversized elem_bytes > UINT32_MAX-256");
     }
 }
 

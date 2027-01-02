@@ -2807,6 +2807,7 @@ struct q4_flashadapter_kv {
      *   write_io_buf : HKV #54 deadlock-free unlocked pwrite buffer (serialized by write_in_progress) */
     q4_fa_ufs_page_t       *sync_io_buf;
     q4_fa_ufs_page_t       *write_io_buf;
+    q4_fa_ufs_page_t       *write_plain_buf;
     bool                    write_in_progress;
     uint64_t                writing_key;
 
@@ -2825,9 +2826,12 @@ struct q4_flashadapter_kv {
     uint64_t                idx_next_write_seq;
     q4_fa_idx_spill_page_t *idx_sync_io_buf;
 
-    /* Reusable residual moment scratch (allocated only when enable_residual_mean) */
+    /* Reusable residual moment scratch (allocated only when enable_residual_mean):
+     *   res_scratch_a/b      : writer-only (protected across unlocked pwrite by write_in_progress)
+     *   res_scratch_reader   : reader-only inside q4_fa_verify_and_attend_d0 under fa->mu */
     q4_fa_res_moment_t *res_scratch_a;
     q4_fa_res_moment_t *res_scratch_b;
+    q4_fa_res_moment_t *res_scratch_reader;
 
     /* Async Prefetch Worker Pool (TSan-clean bounded ring + condvar) */
     bool               pool_started;
@@ -3941,14 +3945,15 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
         return NULL;
     }
 
-    fa->cache_slab   = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, slab_bytes);
-    fa->sync_io_buf  = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
-    fa->write_io_buf = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
-    fa->slots        = (fa_cache_slot_t *)calloc(fa->cache_cap, sizeof(fa_cache_slot_t));
-    fa->ht_keys      = (uint64_t *)malloc(htk_bytes);
-    fa->ht_slots     = (uint32_t *)malloc(hts_bytes);
-    fa->layers       = (fa_layer_state_t *)calloc(cfg->n_qsa_layers, sizeof(fa_layer_state_t));
-    if (!fa->cache_slab || !fa->sync_io_buf || !fa->write_io_buf ||
+    fa->cache_slab      = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, slab_bytes);
+    fa->sync_io_buf     = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
+    fa->write_io_buf    = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
+    fa->write_plain_buf = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
+    fa->slots           = (fa_cache_slot_t *)calloc(fa->cache_cap, sizeof(fa_cache_slot_t));
+    fa->ht_keys         = (uint64_t *)malloc(htk_bytes);
+    fa->ht_slots        = (uint32_t *)malloc(hts_bytes);
+    fa->layers          = (fa_layer_state_t *)calloc(cfg->n_qsa_layers, sizeof(fa_layer_state_t));
+    if (!fa->cache_slab || !fa->sync_io_buf || !fa->write_io_buf || !fa->write_plain_buf ||
         !fa->slots || !fa->ht_keys || !fa->ht_slots || !fa->layers) {
         q4_fa_destroy(fa);
         return NULL;
@@ -4001,9 +4006,10 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
     uint64_t total_res_ram_bytes = 0ULL;
 
     if (cfg->enable_residual_mean) {
-        fa->res_scratch_a = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
-        fa->res_scratch_b = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
-        if (!fa->res_scratch_a || !fa->res_scratch_b) {
+        fa->res_scratch_a      = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
+        fa->res_scratch_b      = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
+        fa->res_scratch_reader = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
+        if (!fa->res_scratch_a || !fa->res_scratch_b || !fa->res_scratch_reader) {
             q4_fa_destroy(fa);
             return NULL;
         }
@@ -4132,7 +4138,8 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
         (fa->idx_sync_io_buf ? (uint64_t)sizeof(q4_fa_idx_spill_page_t) : 0ULL);
     fa->stats.res_ram_bytes = total_res_ram_bytes +
         (fa->res_scratch_a ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL) +
-        (fa->res_scratch_b ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL);
+        (fa->res_scratch_b ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL) +
+        (fa->res_scratch_reader ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL);
     fa->stats.rba_enabled    = cfg->enable_rba;
     fa->stats.browsa_enabled = cfg->enable_browsa;
     fa->writing_key          = Q4_FA_EMPTY_KEY;
@@ -4185,9 +4192,11 @@ void q4_fa_destroy(q4_flashadapter_kv_t *fa) {
     free(fa->cache_slab);
     free(fa->sync_io_buf);
     free(fa->write_io_buf);
+    free(fa->write_plain_buf);
     free(fa->idx_sync_io_buf);
     free(fa->res_scratch_a);
     free(fa->res_scratch_b);
+    free(fa->res_scratch_reader);
     free(fa->slots);
     free(fa->ht_keys);
     free(fa->ht_slots);
@@ -4387,7 +4396,11 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
         off = fa->next_disk_off;
     }
 
-    q4_fa_ufs_page_t *wbuf = fa->write_io_buf ? fa->write_io_buf : fa->sync_io_buf;
+    q4_fa_ufs_page_t *wbuf  = fa->write_io_buf ? fa->write_io_buf : fa->sync_io_buf;
+    q4_fa_ufs_page_t *pbuf  = fa->write_plain_buf;
+    if (pbuf) {
+        memcpy(pbuf, packed_page, sizeof(q4_fa_ufs_page_t));
+    }
     memcpy(wbuf, packed_page, sizeof(q4_fa_ufs_page_t));
     bool page_sealed = false;
     int seal_rc = fa_aead_seal_page_inplace(&fa->aead_hooks, fa->has_aead_hooks,
@@ -4414,9 +4427,9 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
     int rc = fa_pwrite_page4k(spill_fd, spill_o_direct, off, wbuf);
 
     pthread_mutex_lock(&fa->mu);
-    fa->writing_key       = Q4_FA_EMPTY_KEY;
-    fa->write_in_progress = false;
     if (rc != Q4_FA_OK) {
+        fa->writing_key       = Q4_FA_EMPTY_KEY;
+        fa->write_in_progress = false;
         fa->stats.io_errors++;
         fa->last_async_write_err  = (int32_t)rc;
         fa->async_write_err_count++;
@@ -4437,14 +4450,24 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
     fa->stats.pages_spilled++;
     fa->stats.ufs_bytes_written += Q4_FA_PAGE_BYTES;
 
-    /* Keep Hit-Priority LRU coherent if cached. */
+    /* Keep Hit-Priority LRU coherent if cached: wait for any pin/load to clear before
+     * overwriting cache_slab[s], using our own write_plain_buf snapshot (never caller pointer
+     * after unlock!). */
     uint32_t s = fa_ht_find(fa, key);
+    while (s != Q4_FA_INVALID_U32 &&
+           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
+        pthread_cond_wait(&fa->cv_slot, &fa->mu);
+        s = fa_ht_find(fa, key);
+    }
     if (s != Q4_FA_INVALID_U32 &&
         (fa->slots[s].state == FA_SLOT_READY || fa->slots[s].state == FA_SLOT_ERROR)) {
-        memcpy(&fa->cache_slab[s], packed_page, sizeof(q4_fa_ufs_page_t));
+        const q4_fa_ufs_page_t *plain_src = pbuf ? pbuf : packed_page;
+        memcpy(&fa->cache_slab[s], plain_src, sizeof(q4_fa_ufs_page_t));
         fa->slots[s].state    = FA_SLOT_READY;
         fa->slots[s].last_err = Q4_FA_OK;
     }
+    fa->writing_key       = Q4_FA_EMPTY_KEY;
+    fa->write_in_progress = false;
     pthread_cond_broadcast(&fa->cv_slot);
     return Q4_FA_OK;
 }
@@ -4454,12 +4477,24 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
 static int fa_promote_inram_to_spill_locked(q4_flashadapter_kv_t *fa, uint32_t qsa_slot) {
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
     if (!ls->inram_pages || !ls->inram_valid) return Q4_FA_OK;
-    for (uint32_t p = 0u; p < ls->inram_cap_pages; ++p) {
+    q4_fa_ufs_page_t *promo_buf = (q4_fa_ufs_page_t *)malloc(sizeof(q4_fa_ufs_page_t));
+    if (!promo_buf) return Q4_FA_ERR_OOM;
+    for (uint32_t p = 0u; ls->inram_pages && ls->inram_valid && p < ls->inram_cap_pages; ++p) {
+        while (fa->write_in_progress) {
+            pthread_cond_wait(&fa->cv_slot, &fa->mu);
+        }
+        if (!ls->inram_pages || !ls->inram_valid || p >= ls->inram_cap_pages) break;
         if (!ls->inram_valid[p]) continue;
         if (ls->page_disk_off[p] != UINT64_MAX) continue;
-        int rc = fa_flush_page_to_spill_locked(fa, qsa_slot, p, &ls->inram_pages[p]);
-        if (rc != Q4_FA_OK) return rc;
+        memcpy(promo_buf, &ls->inram_pages[p], sizeof(q4_fa_ufs_page_t));
+        int rc = fa_flush_page_to_spill_locked(fa, qsa_slot, p, promo_buf);
+        if (rc != Q4_FA_OK) {
+            free(promo_buf);
+            return rc;
+        }
     }
+    free(promo_buf);
+    if (!ls->inram_pages || !ls->inram_valid) return Q4_FA_OK;
     free(ls->inram_pages);
     free(ls->inram_valid);
     ls->inram_pages     = NULL;
@@ -4514,11 +4549,13 @@ static int fa_persist_and_commit_page_locked(q4_flashadapter_kv_t *fa,
     /* Wait for any active load or unlocked attention reader pin on this page BEFORE
      * touching scratch buffers, disk, cache, or residual moments. */
     const uint64_t key = fa_make_key(qsa_slot, page_id);
-    uint32_t s = fa_ht_find(fa, key);
-    while (s != Q4_FA_INVALID_U32 &&
-           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
+    for (;;) {
+        uint32_t s = fa_ht_find(fa, key);
+        bool busy = fa->write_in_progress ||
+                    (s != Q4_FA_INVALID_U32 &&
+                     (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u));
+        if (!busy) break;
         pthread_cond_wait(&fa->cv_slot, &fa->mu);
-        s = fa_ht_find(fa, key);
     }
 
     /* From here until return, fa->mu is held uninterrupted (no cond_wait!). */
@@ -4770,7 +4807,9 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
 
     ls->seq_len = new_seq_len;
 
-    /* When an 8-token page completes (lane == 7), pack, persist & commit atomically */
+    /* When an 8-token page completes (lane == 7), pack, persist & commit atomically.
+     * Also promote any buffered in-RAM pages once spill_mode activates (including exact
+     * multiples of Q4_FA_TOKENS_PER_PAGE such as 4096 tokens where lane == 7!). */
     if (lane == Q4_FA_TOKENS_PER_PAGE - 1u) {
         q4_fa_ufs_page_t packed;
         rc = q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, page_id,
@@ -4782,7 +4821,8 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
         if (rc == Q4_FA_OK) {
             rc = fa_persist_and_commit_page_locked(fa, qsa_slot, page_id, spill_mode, &packed);
         }
-    } else if (spill_mode && ls->inram_pages != NULL) {
+    }
+    if (rc == Q4_FA_OK && spill_mode && ls->inram_pages != NULL) {
         rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
     }
 
@@ -5507,23 +5547,30 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             rc = Q4_FA_ERR_OOM;
         }
 
-        /* Phase 1a: Wait for any in-flight async prefetches while holding ZERO pins &
-         * ZERO FA_SLOT_LOADING reservations -> 100% ABBA deadlock-free under TSan! */
-        for (uint32_t i = 0u; rc == Q4_FA_OK && i < n_exact; ++i) {
-            const uint32_t pid = exact_pages[i];
-            if (has_open && pid == open_pid_snap) continue;
-            if (pid >= ls->pages_cap) {
-                rc = Q4_FA_ERR_CTX_OVERFLOW;
-                break;
+        /* Phase 1a: Wait for any in-flight async prefetches or spill writes while holding ZERO pins &
+         * ZERO FA_SLOT_LOADING reservations -> 100% ABBA deadlock-free under TSan! Repeat until a
+         * full pass over exact_pages[0..n_exact-1] completes without unlocking fa->mu so Phase 1b
+         * observes zero FA_SLOT_LOADING or active writing_key entries. */
+        bool phase1a_waited = false;
+        do {
+            phase1a_waited = false;
+            for (uint32_t i = 0u; rc == Q4_FA_OK && i < n_exact; ++i) {
+                const uint32_t pid = exact_pages[i];
+                if (has_open && pid == open_pid_snap) continue;
+                if (pid >= ls->pages_cap) {
+                    rc = Q4_FA_ERR_CTX_OVERFLOW;
+                    break;
+                }
+                const uint64_t key = fa_make_key(qsa_slot, pid);
+                uint32_t s = fa_ht_find(fa, key);
+                while ((fa->write_in_progress && fa->writing_key == key) ||
+                       (s != Q4_FA_INVALID_U32 && fa->slots[s].state == FA_SLOT_LOADING)) {
+                    phase1a_waited = true;
+                    pthread_cond_wait(&fa->cv_slot, &fa->mu);
+                    s = fa_ht_find(fa, key);
+                }
             }
-            const uint64_t key = fa_make_key(qsa_slot, pid);
-            uint32_t s = fa_ht_find(fa, key);
-            while ((fa->write_in_progress && fa->writing_key == key) ||
-                   (s != Q4_FA_INVALID_U32 && fa->slots[s].state == FA_SLOT_LOADING)) {
-                pthread_cond_wait(&fa->cv_slot, &fa->mu);
-                s = fa_ht_find(fa, key);
-            }
-        }
+        } while (rc == Q4_FA_OK && phase1a_waited);
 
         /* Phase 1b: Pin all ready cache hits & reserve single-flight FA_SLOT_LOADING
          * slots for cold misses WITHOUT ever calling pthread_cond_wait! */
@@ -5804,10 +5851,10 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                                     }
                                 }
                             }
-                            if (sub_pg && fa->res_scratch_b) {
-                                if (q4_fa_res_moment_from_page4k(sub_pg, UINT32_MAX, fa->res_scratch_b) == Q4_FA_OK &&
-                                    fa->res_scratch_b->count <= dst->count) {
-                                    (void)q4_fa_res_moment_subtract(dst, dst, fa->res_scratch_b);
+                            if (sub_pg && fa->res_scratch_reader) {
+                                if (q4_fa_res_moment_from_page4k(sub_pg, UINT32_MAX, fa->res_scratch_reader) == Q4_FA_OK &&
+                                    fa->res_scratch_reader->count <= dst->count) {
+                                    (void)q4_fa_res_moment_subtract(dst, dst, fa->res_scratch_reader);
                                 }
                             }
                         }

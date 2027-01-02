@@ -564,8 +564,10 @@ void q4_thermal_guard_get_stats(const q4_thermal_guard_t *g,
 
 void q4_thermal_guard_reset_critical_hysteresis(q4_thermal_guard_t *g) {
     if (!g) return;
+    pthread_mutex_lock(&g->cdsp_cb_mu);
     atomic_store_explicit(&g->critical_active, false, memory_order_release);
     atomic_store_explicit(&g->critical_since_ms, 0ULL, memory_order_release);
+    pthread_mutex_unlock(&g->cdsp_cb_mu);
 }
 
 bool q4_thermal_guard_should_hard_unload(q4_thermal_guard_t *g,
@@ -581,8 +583,10 @@ bool q4_thermal_guard_should_hard_unload(q4_thermal_guard_t *g,
         return false;
     }
     if (thermal_status < Q4_THERMAL_CRITICAL) {
+        pthread_mutex_lock(&g->cdsp_cb_mu);
         atomic_store_explicit(&g->critical_active, false, memory_order_release);
         atomic_store_explicit(&g->critical_since_ms, 0ULL, memory_order_release);
+        pthread_mutex_unlock(&g->cdsp_cb_mu);
         return false;
     }
 
@@ -643,15 +647,38 @@ bool q4_mem_watermark_eval(double mem_avail_mb,
 /* ============================================================================
  * Exact .q4rm Header + Tensor Directory Dense-Byte Probe
  * ============================================================================ */
+static inline bool tg_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > UINT64_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
+static inline bool tg_u64_fits_size(uint64_t v) {
+#if SIZE_MAX < UINT64_MAX
+    return v <= (uint64_t)SIZE_MAX;
+#else
+    (void)v;
+    return true;
+#endif
+}
+
 int q4_rm_probe_exact_dense_bytes(const char *q4rm_path, q4_rm_dense_probe_t *out) {
     if (!q4rm_path || !q4rm_path[0] || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    int fd = open(q4rm_path, O_RDONLY);
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+    int fd = open(q4rm_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(q4_rm_header_t)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(q4_rm_header_t)) {
+        close(fd);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
         close(fd);
         return -1;
     }
@@ -670,80 +697,102 @@ int q4_rm_probe_exact_dense_bytes(const char *q4rm_path, q4_rm_dense_probe_t *ou
     out->hdr_dense_data_bytes  = hdr.dense_data_bytes;
     out->hdr_expert_data_bytes = hdr.expert_data_bytes;
 
-    if (hdr.tensor_count > 0ULL && hdr.tensor_count <= 65536ULL) {
-        const uint64_t dir_bytes = hdr.tensor_count * (uint64_t)sizeof(q4_tensor_desc_t);
-        if (hdr.tensor_dir_off <= out->file_total_bytes &&
-            dir_bytes <= out->file_total_bytes - hdr.tensor_dir_off) {
-            q4_tensor_desc_t *tds = (q4_tensor_desc_t *)malloc((size_t)dir_bytes);
-            if (!tds) {
-                (void)q4_fadvise_dontneed(fd, 0, 0);
-                close(fd);
-                return -1;
-            }
-            size_t got = 0u;
-            bool ok = true;
-            while (got < (size_t)dir_bytes) {
-                ssize_t r = pread(fd, (uint8_t *)tds + got, (size_t)dir_bytes - got,
-                                  (off_t)(hdr.tensor_dir_off + (uint64_t)got));
-                if (r < 0) {
-                    if (errno == EINTR) continue;
-                    ok = false;
-                    break;
-                }
-                if (r == 0) { ok = false; break; }
-                got += (size_t)r;
-            }
-            if (!ok) {
-                free(tds);
-                (void)q4_fadvise_dontneed(fd, 0, 0);
-                close(fd);
-                return -1;
-            }
-
-            uint64_t trunk_b = 0ULL, lm_b = 0ULL, mtp_b = 0ULL, stream_b = 0ULL;
-            uint32_t n_res = 0u, n_str = 0u;
-            for (uint64_t i = 0ULL; i < hdr.tensor_count; i++) {
-                const q4_tensor_desc_t *td = &tds[i];
-                const bool is_stream = ((td->flags & Q4_TFLAG_ODIRECT_STREAM) != 0u) ||
-                                       (td->tensor_id == Q4_TID_TOKEN_EMBD) ||
-                                       (td->region_hint == Q4_MHINT_EMBD_ODIRECT);
-                if (is_stream) {
-                    stream_b += td->byte_size;
-                    n_str++;
-                    continue;
-                }
-                n_res++;
-                if (td->tensor_id == Q4_TID_OUTPUT_LM_HEAD ||
-                    td->region_hint == Q4_MHINT_LM_HEAD) {
-                    lm_b += td->byte_size;
-                } else if (td->layer_id == Q4_MTP_LAYER_ID ||
-                           td->region_hint == Q4_MHINT_MTP_DENSE) {
-                    mtp_b += td->byte_size;
-                } else {
-                    trunk_b += td->byte_size;
-                }
-            }
-            free(tds);
-
-            out->trunk_dense_bytes          = trunk_b;
-            out->lm_head_bytes              = lm_b;
-            out->mtp_dense_bytes            = mtp_b;
-            out->odirect_stream_bytes       = stream_b;
-            out->exact_resident_dense_bytes = trunk_b + lm_b + mtp_b;
-            out->n_resident_tensors         = n_res;
-            out->n_streamed_tensors         = n_str;
-            out->used_tensor_dir            = true;
+    if (hdr.tensor_count > 0ULL) {
+        if (hdr.tensor_count > 65536ULL) {
+            (void)q4_fadvise_dontneed(fd, 0, 0);
+            close(fd);
+            return -1;
         }
+        const uint64_t dir_bytes = hdr.tensor_count * (uint64_t)sizeof(q4_tensor_desc_t);
+        if (hdr.tensor_dir_off > out->file_total_bytes ||
+            dir_bytes > out->file_total_bytes - hdr.tensor_dir_off ||
+            !tg_u64_fits_size(dir_bytes)) {
+            (void)q4_fadvise_dontneed(fd, 0, 0);
+            close(fd);
+            return -1;
+        }
+        q4_tensor_desc_t *tds = (q4_tensor_desc_t *)malloc((size_t)dir_bytes);
+        if (!tds) {
+            (void)q4_fadvise_dontneed(fd, 0, 0);
+            close(fd);
+            return -1;
+        }
+        size_t got = 0u;
+        bool ok = true;
+        while (got < (size_t)dir_bytes) {
+            ssize_t r = pread(fd, (uint8_t *)tds + got, (size_t)dir_bytes - got,
+                              (off_t)(hdr.tensor_dir_off + (uint64_t)got));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            if (r == 0) { ok = false; break; }
+            got += (size_t)r;
+        }
+        if (!ok) {
+            free(tds);
+            (void)q4_fadvise_dontneed(fd, 0, 0);
+            close(fd);
+            return -1;
+        }
+
+        uint64_t trunk_b = 0ULL, lm_b = 0ULL, mtp_b = 0ULL, stream_b = 0ULL;
+        uint32_t n_res = 0u, n_str = 0u;
+        for (uint64_t i = 0ULL; i < hdr.tensor_count; i++) {
+            const q4_tensor_desc_t *td = &tds[i];
+            const bool is_stream = ((td->flags & Q4_TFLAG_ODIRECT_STREAM) != 0u) ||
+                                   (td->tensor_id == Q4_TID_TOKEN_EMBD) ||
+                                   (td->region_hint == Q4_MHINT_EMBD_ODIRECT);
+            if (is_stream) {
+                if (!tg_add_u64(stream_b, td->byte_size, &stream_b)) { ok = false; break; }
+                n_str++;
+                continue;
+            }
+            n_res++;
+            if (td->tensor_id == Q4_TID_OUTPUT_LM_HEAD ||
+                td->region_hint == Q4_MHINT_LM_HEAD) {
+                if (!tg_add_u64(lm_b, td->byte_size, &lm_b)) { ok = false; break; }
+            } else if (td->layer_id == Q4_MTP_LAYER_ID ||
+                       td->region_hint == Q4_MHINT_MTP_DENSE) {
+                if (!tg_add_u64(mtp_b, td->byte_size, &mtp_b)) { ok = false; break; }
+            } else {
+                if (!tg_add_u64(trunk_b, td->byte_size, &trunk_b)) { ok = false; break; }
+            }
+        }
+        free(tds);
+
+        uint64_t res_tot = 0ULL;
+        if (!ok || !tg_add_u64(trunk_b, lm_b, &res_tot) || !tg_add_u64(res_tot, mtp_b, &res_tot)) {
+            (void)q4_fadvise_dontneed(fd, 0, 0);
+            close(fd);
+            return -1;
+        }
+        out->trunk_dense_bytes          = trunk_b;
+        out->lm_head_bytes              = lm_b;
+        out->mtp_dense_bytes            = mtp_b;
+        out->odirect_stream_bytes       = stream_b;
+        out->exact_resident_dense_bytes = res_tot;
+        out->n_resident_tensors         = n_res;
+        out->n_streamed_tensors         = n_str;
+        out->used_tensor_dir            = true;
     }
 
     if (!out->used_tensor_dir) {
         /* Fallback ONLY when tensor_count == 0 (synthetic minimal header): use header fields,
          * NEVER total file size! */
+        uint64_t res_tot = 0ULL;
+        if (!tg_add_u64(hdr.dense_data_bytes, hdr.lm_head_data_bytes, &res_tot) ||
+            !tg_add_u64(res_tot, hdr.mtp_data_bytes, &res_tot)) {
+            (void)q4_fadvise_dontneed(fd, 0, 0);
+            close(fd);
+            return -1;
+        }
         out->trunk_dense_bytes          = hdr.dense_data_bytes;
         out->lm_head_bytes              = hdr.lm_head_data_bytes;
         out->mtp_dense_bytes            = hdr.mtp_data_bytes;
         out->odirect_stream_bytes       = hdr.embd_data_bytes;
-        out->exact_resident_dense_bytes = hdr.dense_data_bytes + hdr.lm_head_data_bytes + hdr.mtp_data_bytes;
+        out->exact_resident_dense_bytes = res_tot;
     }
 
     (void)q4_fadvise_dontneed(fd, 0, 0);

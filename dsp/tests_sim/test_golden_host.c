@@ -15709,6 +15709,10 @@ static int run_w4c_unit(void) {
             if (!q4_qsa_hmx_plan_vtcm_verify_ex(bases[bi], 8096u * 1024u, 16u, 0)) ok47a = 0;
             if (!q4_qsa_hmx_plan_vtcm_verify_ex(bases[bi], 4096u * 1024u, 16u, 1)) ok47a = 0;
         }
+        /* #471.1: HMX :deep +0x7C 8 KiB tail guard past p_crot MUST be enforced against budget_bytes */
+        if (q4_qsa_hmx_plan_vtcm_verify_ex(0u, 3272u * 1024u, 48u, 1)) ok47a = 0;
+        if (q4_qsa_hmx_plan_vtcm_verify_ex(0u, 3272u * 1024u + 4096u, 48u, 1)) ok47a = 0;
+        if (!q4_qsa_hmx_plan_vtcm_verify_ex(0u, 3272u * 1024u + 8192u, 48u, 1)) ok47a = 0;
         printf("  [%s] 47A W4C-Q2 QSA VTCM o_acc plan & 4 MiB TLB guard (8 MiB + 4 MiB fallback)\n",
                ok47a ? "PASS" : "FAIL");
         if (!ok47a) fails++;
@@ -22212,13 +22216,14 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
      * ZERO 4 MiB TLB crossings on EVERY HMX operand + >= 8 KiB tail guard, plus pick_hmx_and_scratch! */
     {
         int f_a = 0;
-        const uintptr_t bases[3] = {
+        const uintptr_t bases[4] = {
             (uintptr_t)0x10000000u,
             (uintptr_t)0xD8000000u,
-            (uintptr_t)0xD8018000u
+            (uintptr_t)0xD8018000u,
+            (uintptr_t)0xD8028000u /* shifted base (ov%4M=256K) exercises 12 MiB Mode D fallback */
         };
         const size_t sizes[2] = { 8096u * 1024u, 12192u * 1024u };
-        for (int bi = 0; bi < 3; ++bi) {
+        for (int bi = 0; bi < 4; ++bi) {
             for (int si = 0; si < 2; ++si) {
                 q4_vtcm_arena_t a;
                 memset(&a, 0, sizeof(a));
@@ -22281,10 +22286,22 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
                     };
                     for (int ri = 0; ri < 11; ++ri) {
                         if (r_lo[ri] < ov_lo || r_lo[ri] + r_sz[ri] > ov_hi) f_a++;
+                        /* #471.2: every HMX buffer (indices 2..9) keeps >= 8 KiB tail guard before ov_hi */
+                        if (ri >= 2 && ri <= 9 &&
+                            r_lo[ri] + r_sz[ri] + (uintptr_t)Q4_VTCM_HMX_TAIL_GUARD > ov_hi) {
+                            f_a++;
+                        }
                         for (int rj = ri + 1; rj < 11; ++rj) {
                             if (!(r_lo[ri] + r_sz[ri] <= r_lo[rj] ||
                                   r_lo[rj] + r_sz[rj] <= r_lo[ri])) f_a++;
                         }
+                    }
+                    /* #471.2: Mode D HMX buffers also keep >= 8 KiB tail guard before ov_hi */
+                    if ((uintptr_t)a.vis.wgt_crot[0] + a.vis.wgt_crot_bytes + Q4_VTCM_HMX_TAIL_GUARD > ov_hi ||
+                        (uintptr_t)a.vis.wgt_crot[1] + a.vis.wgt_crot_bytes + Q4_VTCM_HMX_TAIL_GUARD > ov_hi ||
+                        (uintptr_t)a.vis.act_crot + a.vis.act_crot_bytes + Q4_VTCM_HMX_TAIL_GUARD > ov_hi ||
+                        (uintptr_t)a.vis.out_f32 + a.vis.out_f32_bytes + Q4_VTCM_HMX_TAIL_GUARD > ov_hi) {
+                        f_a++;
                     }
                 }
 
@@ -22373,22 +22390,29 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
         slot.qsa_kv_vaddr          = 0x22240000ULL;
         slot.qsa_kv_scale_vaddr    = 0x22260000ULL;
 
+        /* #471.7: stale tp_r_bf16[] MUST be cleared on BOTH bind and unbind! */
+        ctx.tp_r_bf16[0].active   = 1u;
+        ctx.tp_r_bf16[0].layer_id = 3u;
         q4_cmd_t bcmd;
         memset(&bcmd, 0, sizeof(bcmd));
         bcmd.opcode    = Q4_OP_AGENT_SLOT_BIND;
         bcmd.arg[0]    = 2u;
         bcmd.aux_vaddr = (uint64_t)(uintptr_t)&slot;
         if (q4_engine_agent_slot_bind(&ctx, &bcmd, NULL) != Q4_OK) f_b++;
+        if (ctx.tp_r_bf16[0].active != 0u) f_b++;
         if (st.gdn_s_vaddr != slot.gdn_s_vaddr || st.seq_len != 12u) f_b++;
 
-        /* Mutate active slot counters, then unbind -> slot gets 15u, legacy gets exact orig_st! */
+        /* Mutate active slot counters + tp_r_bf16[], then unbind -> slot gets 15u, legacy gets exact orig_st! */
         st.seq_len = 15u;
+        ctx.tp_r_bf16[0].active   = 1u;
+        ctx.tp_r_bf16[0].layer_id = 5u;
         const uint32_t ep_before = ctx.qsa_fp16_tail_epoch;
         q4_cmd_t ucmd;
         memset(&ucmd, 0, sizeof(ucmd));
         ucmd.opcode = Q4_OP_AGENT_SLOT_BIND;
         ucmd.arg[0] = (uint64_t)Q4_AGENT_SLOT_NONE;
         if (q4_engine_agent_slot_bind(&ctx, &ucmd, NULL) != Q4_OK) f_b++;
+        if (ctx.tp_r_bf16[0].active != 0u) f_b++;
         if (slot.token_pos != 15u) f_b++;
         if (memcmp(&st, &orig_st, sizeof(orig_st)) != 0) f_b++;
         if (ctx.qsa_evicted_pages[0] != 3u || ctx.qsa_evicted_pages[5] != 7u ||

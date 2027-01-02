@@ -2291,6 +2291,9 @@ static __attribute__((noinline)) int qsa_idx_append_batch_ex(
         qsa_quest_invalidate_ix(ix, blk0);
         t += n_full_blks * 4u;
         ix->ix_len = pos_start + t;
+        if (ix->ix_len > ix->c4_pending.committed_prefix_len) {
+            ix->c4_pending.committed_prefix_len = ix->ix_len;
+        }
         ix->ix_tail_pos3d_valid = 0u;
     }
 
@@ -6165,7 +6168,11 @@ static void qsa_hmx_o_acc_slice_p(qsa_hmx_pipe_t *p, uint32_t step, uint32_t slo
                         memset(o_row, 0, 256u * sizeof(float));
                     } else {
 #ifdef __hexagon__
-                        q4_hvx_vec_scale_f32_v81(o_row, a, 256u);
+                        if (o_aligned) {
+                            q4_hvx_vec_scale_f32_v81(o_row, a, 256u);
+                        } else {
+                            for (uint32_t d = 0u; d < 256u; d++) o_row[d] *= a;
+                        }
 #else
                         for (uint32_t d = 0u; d < 256u; d++) o_row[d] *= a;
 #endif
@@ -6233,7 +6240,11 @@ static void qsa_hmx_o_acc_slice_p(qsa_hmx_pipe_t *p, uint32_t step, uint32_t slo
                         memset(o_row, 0, 256u * sizeof(float));
                     } else {
 #ifdef __hexagon__
-                        q4_hvx_vec_scale_f32_v81(o_row, a, 256u);
+                        if (o_aligned) {
+                            q4_hvx_vec_scale_f32_v81(o_row, a, 256u);
+                        } else {
+                            for (uint32_t d = 0u; d < 256u; d++) o_row[d] *= a;
+                        }
 #else
                         for (uint32_t d = 0u; d < 256u; d++) o_row[d] *= a;
 #endif
@@ -6712,7 +6723,7 @@ static int qsa_hmx_plan_vtcm_ex(qsa_hmx_vtcm_layout_t *L, uintptr_t base_va,
     L->off_o_out = off; off += o_bytes;
     off = qsa_hmx_vtcm_sec_off_ex(off, p_bytes, 2048u, guard_8k, base_va);
     L->off_p_crot = off; off += p_bytes;
-    if (off > budget_bytes) return 0;
+    if (off + guard_8k > budget_bytes) return 0;
     /* Wave 4C (W4C-Q2): Optional HVX-only VTCM FP32 O_acc [n_qt*8, 4096] (n_tiles_tot * 64 KiB).
      * Eliminates 11.5 GB DDR R/W across causal KV tiles with 0-ULP FP32 exactness! */
     const size_t oa_off   = (off + 127u) & ~(size_t)127u;
@@ -6743,7 +6754,7 @@ int q4_qsa_hmx_plan_vtcm_verify_ex(uintptr_t base_va, size_t budget_bytes,
     for (uint32_t i = 0u; i < 6u; ++i) {
         uintptr_t va = base_va + offs[i];
         if ((va & (aligns[i] - 1u)) != 0u) return 0;
-        if (offs[i] + lens[i] > budget_bytes) return 0;
+        if (offs[i] + lens[i] + 8192u > budget_bytes) return 0;
         if ((va & (page_sz - 1u)) + lens[i] + 8192u > page_sz) return 0;
         if (i + 1u < 6u && offs[i] + lens[i] > offs[i + 1u]) return 0;
     }
@@ -12355,7 +12366,8 @@ qsa_idx_done: ;
     if (nomut && !ctx->loop_extra_pass && has_idx_k) {
         const uint32_t snap_blk = ix->snap_len >> 2;
         const int had_dual_c4 = (ix->c4_pending.active_dual_count > 0u ||
-                                 ix->c4_pending.committed_prefix_len > ix->snap_len) ? 1 : 0;
+                                 ix->c4_pending.committed_prefix_len > ix->snap_len ||
+                                 ix->ix_len > ix->snap_len) ? 1 : 0;
         memcpy(ix->ix_tail, ix->snap_tail, sizeof(ix->ix_tail));
         memcpy(ix->ix_dead, ix->snap_dead, sizeof(ix->ix_dead));
         memcpy(ix->ix_dead_bf16, ix->snap_dead_bf16, sizeof(ix->ix_dead_bf16));
@@ -13418,11 +13430,11 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
         uintptr_t og_lo = (uintptr_t)og_slab;
         uintptr_t og_hi = (uintptr_t)(og_slab + (size_t)bk * 4096u);
         uintptr_t pq_lo = (uintptr_t)pq_slab;
-        int direct_og   = !(og_lo < pq_end && pq_lo < og_hi);
+        int direct_og   = !(og_lo < pq_end && pq_lo < og_hi) && ((og_lo & 127u) == 0u);
         if (!direct_og && bk > slab_k) {
             bk = slab_k;
             og_hi = (uintptr_t)(og_slab + (size_t)bk * 4096u);
-            direct_og = !(og_lo < pq_end && pq_lo < og_hi);
+            direct_og = !(og_lo < pq_end && pq_lo < og_hi) && ((og_lo & 127u) == 0u);
         }
         float *slab_out = direct_og ? og_slab : ctx->buf_tmp_c;
 

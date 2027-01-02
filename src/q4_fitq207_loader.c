@@ -32,6 +32,9 @@
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
@@ -671,13 +674,15 @@ int q4_fitq207_verify_config_json_bytes(const q4_fitq207_meta_info_t *info,
          ? Q4_FITQ207_OK : Q4_FITQ207_ERR_CONFIG_SHA_MISMATCH;
 }
 
-int q4_fitq207_verify_config_json_file(const q4_fitq207_meta_info_t *info,
-                                       const char *dir_or_file_path) {
+static int verify_config_json_file_ex(const q4_fitq207_meta_info_t *info,
+                                      const char *dir_or_file_path,
+                                      bool *out_missing) {
+    if (out_missing) *out_missing = false;
     if (!info || !info->has_config_json_source_file || !dir_or_file_path || !dir_or_file_path[0]) {
         return Q4_FITQ207_ERR_INVALID_ARG;
     }
     struct stat st;
-    char path_buf[1024];
+    char path_buf[4128];
     const char *target = dir_or_file_path;
     if (stat(dir_or_file_path, &st) == 0 && S_ISDIR(st.st_mode)) {
         int wn = snprintf(path_buf, sizeof(path_buf), "%s/config.json", dir_or_file_path);
@@ -685,9 +690,17 @@ int q4_fitq207_verify_config_json_file(const q4_fitq207_meta_info_t *info,
         target = path_buf;
     }
 
-    int fd = open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return Q4_FITQ207_ERR_CONFIG_IO;
+    int fd = open(target, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (out_missing && errno == ENOENT) *out_missing = true;
+        return Q4_FITQ207_ERR_CONFIG_IO;
+    }
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return Q4_FITQ207_ERR_CONFIG_IO;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
         close(fd);
         return Q4_FITQ207_ERR_CONFIG_IO;
     }
@@ -716,6 +729,11 @@ int q4_fitq207_verify_config_json_file(const q4_fitq207_meta_info_t *info,
     f207_sha256_final(&sha, digest);
     return f207_ct_memeq_32(digest, info->config_json_sha256)
          ? Q4_FITQ207_OK : Q4_FITQ207_ERR_CONFIG_SHA_MISMATCH;
+}
+
+int q4_fitq207_verify_config_json_file(const q4_fitq207_meta_info_t *info,
+                                       const char *dir_or_file_path) {
+    return verify_config_json_file_ex(info, dir_or_file_path, NULL);
 }
 
 int q4_fitq207_validate_meta_json(const char *json,
@@ -817,15 +835,16 @@ int q4_fitq207_validate_meta_json(const char *json,
     }
 
     if (out_info->has_config_json_source_file && model_dir_opt && model_dir_opt[0]) {
-        int crc = q4_fitq207_verify_config_json_file(out_info, model_dir_opt);
+        bool cfg_missing = false;
+        int crc = verify_config_json_file_ex(out_info, model_dir_opt, &cfg_missing);
         if (crc == Q4_FITQ207_OK) {
             out_info->config_json_verified = true;
         } else if (crc == Q4_FITQ207_ERR_CONFIG_SHA_MISMATCH) {
             fitq207_set_err(err_buf, err_cap,
                             "config.json integrity mismatch vs meta.source_files['config.json'].sha256");
             return crc;
-        } else if (opts.require_config_json_verify) {
-            fitq207_set_err(err_buf, err_cap, "missing or unreadable config.json in '%s'", model_dir_opt);
+        } else if (!cfg_missing || opts.require_config_json_verify) {
+            fitq207_set_err(err_buf, err_cap, "missing, non-regular, or unreadable config.json in '%s'", model_dir_opt);
             return crc;
         }
     }
@@ -1165,6 +1184,10 @@ int q4_exact_bf_pack_blob(q4_exact_bf_fmt_t elem_fmt,
                           size_t *out_written) {
     if (out_written) *out_written = 0u;
     if (!elem_data || !scale_data || !out_blob) return Q4_FITQ207_ERR_INVALID_ARG;
+    if ((uint64_t)elem_bytes > (uint64_t)UINT32_MAX - 256ULL ||
+        (uint64_t)scale_bytes > (uint64_t)UINT32_MAX - 256ULL) {
+        return Q4_FITQ207_ERR_INVALID_ARG;
+    }
 
     const uint64_t elem_off  = 128ULL;
     const uint64_t scale_off = q4_align_up_u64(elem_off + (uint64_t)elem_bytes, 128ULL);

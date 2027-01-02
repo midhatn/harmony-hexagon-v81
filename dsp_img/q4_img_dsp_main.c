@@ -732,18 +732,21 @@ static int img_smmu_reclaim_cb(void *user, int32_t fd, uint64_t dsp_va,
     return rc;
 }
 
-static void img_ext_map_record(q4_img_session_t *s, int32_t fd, uint64_t va,
-                               uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
-    if (!s || fd < 0 || va == 0ULL) return;
+static int img_ext_map_record(q4_img_session_t *s, int32_t fd, uint64_t va,
+                              uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
+    if (!s || fd < 0 || va == 0ULL) return 0;
     int free_idx = -1;
     for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
         if (s->ext_maps[i].in_use && s->ext_maps[i].fd == fd) {
-            if (s->ext_maps[i].quarantined) return; /* never overwrite quarantined slot */
-            s->ext_maps[i].dsp_va      = va;
-            s->ext_maps[i].len         = len;
-            s->ext_maps[i].needs_unmap = needs_unmap;
-            s->ext_maps[i].is_wb       = is_wb;
-            return;
+            if (s->ext_maps[i].quarantined) return 0; /* never overwrite quarantined slot */
+            if (needs_unmap || !s->ext_maps[i].needs_unmap) {
+                s->ext_maps[i].dsp_va = va;
+                s->ext_maps[i].len    = len;
+            }
+            if (needs_unmap) s->ext_maps[i].needs_unmap = 1u;
+            if (is_wb)       s->ext_maps[i].is_wb       = 1u;
+            s->ext_maps[i].last_unmap_rc = 0;
+            return 1;
         }
         if (!s->ext_maps[i].in_use && free_idx < 0) free_idx = (int)i;
     }
@@ -757,7 +760,9 @@ static void img_ext_map_record(q4_img_session_t *s, int32_t fd, uint64_t va,
         e->last_unmap_rc = 0;
         e->dsp_va        = va;
         e->len           = len;
+        return 1;
     }
+    return 0;
 }
 
 static void img_ext_unmap_all(q4_img_session_t *s) {
@@ -1989,7 +1994,14 @@ int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
             if (full_va != 0ULL) {
                 if (s && q4_smmu_quarantine_is_va_blocked(&s->smmu_q, full_va,
                                                           full_len ? full_len : 4096ULL)) {
-                    if (HAP_mmap_put) (void)HAP_mmap_put((int)fd);
+                    if (HAP_mmap_put) {
+                        int prc = HAP_mmap_put((int)fd);
+                        if (prc != 0) {
+                            (void)q4_smmu_quarantine_add(&s->smmu_q, fd, full_va,
+                                                         full_len ? full_len : 4096ULL,
+                                                         (int32_t)prc, 0u);
+                        }
+                    }
                     *map_rc = (int32)Q4_ERR_DMA_FAULT;
                     return AEE_SUCCESS;
                 }
@@ -1997,6 +2009,13 @@ int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
                 *dsp_va = full_va;
                 *dsp_pa = pa;
                 return AEE_SUCCESS;
+            }
+            /* Release HAP_mmap_get refcount before falling through to 40-bit ext map. */
+            if (HAP_mmap_put) {
+                int prc = HAP_mmap_put((int)fd);
+                if (prc != 0 && s) {
+                    (void)q4_smmu_quarantine_add(&s->smmu_q, fd, 0ULL, 0ULL, (int32_t)prc, 0u);
+                }
             }
         }
     }
@@ -2027,11 +2046,28 @@ int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
                         up.request_id    = HAP_MEM_UNMAP;
                         up.munmap.dsp_va = p.mmap.dsp_va;
                         up.munmap.len    = g.getfd.len;
-                        (void)HAP_mem_request(&up);
+                        int urc = HAP_mem_request(&up);
+                        if (urc != 0) {
+                            (void)q4_smmu_quarantine_add(&s->smmu_q, fd, p.mmap.dsp_va,
+                                                         g.getfd.len, (int32_t)urc, 1u);
+                        }
                         *map_rc = (int32)Q4_ERR_DMA_FAULT;
                         return AEE_SUCCESS;
                     }
-                    img_ext_map_record(s, fd, p.mmap.dsp_va, g.getfd.len, 1u, (a == 0) ? 1u : 0u);
+                    if (!img_ext_map_record(s, fd, p.mmap.dsp_va, g.getfd.len, 1u, (a == 0) ? 1u : 0u)) {
+                        HAP_mem_req_payload_t up;
+                        memset(&up, 0, sizeof(up));
+                        up.request_id    = HAP_MEM_UNMAP;
+                        up.munmap.dsp_va = p.mmap.dsp_va;
+                        up.munmap.len    = g.getfd.len;
+                        int urc = HAP_mem_request(&up);
+                        if (urc != 0 && s) {
+                            (void)q4_smmu_quarantine_add(&s->smmu_q, fd, p.mmap.dsp_va,
+                                                         g.getfd.len, (int32_t)urc, 1u);
+                        }
+                        *map_rc = (int32)Q4_ERR_DMA_FAULT;
+                        return AEE_SUCCESS;
+                    }
                     *map_rc = 0;
                     *dsp_va = p.mmap.dsp_va;
                     *dsp_pa = p.mmap.dsp_pa;
@@ -2318,6 +2354,18 @@ int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
         inv_rc = img_dcache_inv_f32_2d(p.y_va, p.m_tokens, ys);
     }
     if (inv_rc == Q4_OK) inv_rc = img_dcache_inv_weight_meta_ex(s, &p.w, p.flags);
+    if (inv_rc == Q4_OK && (p.w.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) != 0u && p.svd_rank != 0u) {
+        size_t sa_el = 0u, sa_b = 0u, sb_el = 0u, sb_b = 0u;
+        if (!q4_img_mul_size((size_t)p.w.n_rows, (size_t)p.svd_rank, &sa_el) ||
+            !q4_img_mul_size(sa_el, 2u, &sa_b) ||
+            !q4_img_mul_size((size_t)p.svd_rank, (size_t)p.w.k_cols, &sb_el) ||
+            !q4_img_mul_size(sb_el, 2u, &sb_b)) {
+            inv_rc = Q4_ERR_INVALID_ARG;
+        } else {
+            inv_rc = img_dcache_inv_va32_checked(p.svd_a_va, sa_b);
+            if (inv_rc == Q4_OK) inv_rc = img_dcache_inv_va32_checked(p.svd_b_va, sb_b);
+        }
+    }
     int rc = inv_rc;
     if (rc == Q4_OK) {
         img_dcache_inv_sync();
@@ -2357,6 +2405,10 @@ int q4_img_dsp_attn(remote_handle64 h, const uint8 *params, int paramsLen,
     int inv_rc = img_dcache_inv_f32_3d(p.q_va, p.n_q, p.n_heads, p.head_dim);
     if (inv_rc == Q4_OK) inv_rc = img_dcache_inv_f32_3d(p.k_va, p.n_kv, p.n_kv_heads, p.head_dim);
     if (inv_rc == Q4_OK) inv_rc = img_dcache_inv_f32_3d(p.v_va, p.n_kv, p.n_kv_heads, p.head_dim);
+    if (inv_rc == Q4_OK && p.mode == Q4_IMG_ATTN_PREFIX_KV && p.n_prefix > 0u) {
+        inv_rc = img_dcache_inv_f32_3d(p.k_prefix_va, p.n_prefix, p.n_kv_heads, p.head_dim);
+        if (inv_rc == Q4_OK) inv_rc = img_dcache_inv_f32_3d(p.v_prefix_va, p.n_prefix, p.n_kv_heads, p.head_dim);
+    }
     if (inv_rc == Q4_OK && !img_va32_ok(p.o_va)) inv_rc = Q4_ERR_INVALID_ARG;
     int rc = inv_rc;
     if (rc == Q4_OK) {
@@ -2435,6 +2487,14 @@ int q4_img_dsp_adaln(remote_handle64 h, const uint8 *params, int paramsLen,
     uint64_t c0 = HAP_perf_get_pcycles();
     int inv_rc = img_dcache_inv_f32_2d(p.x_va, p.n_tok, p.hidden_size);
     if (inv_rc == Q4_OK && !img_va32_ok(p.dst_va)) inv_rc = Q4_ERR_INVALID_ARG;
+    const uint32_t mod_rows = p.per_tok_mod ? p.n_tok : 1u;
+    if (inv_rc == Q4_OK && p.op_kind == 0u) {
+        if (p.shift_va) inv_rc = img_dcache_inv_f32_2d(p.shift_va, mod_rows, p.hidden_size);
+        if (inv_rc == Q4_OK && p.scale_va) inv_rc = img_dcache_inv_f32_2d(p.scale_va, mod_rows, p.hidden_size);
+    } else if (inv_rc == Q4_OK && p.op_kind == 1u) {
+        if (p.gate_va) inv_rc = img_dcache_inv_f32_2d(p.gate_va, mod_rows, p.hidden_size);
+        if (inv_rc == Q4_OK && p.dst_va) inv_rc = img_dcache_inv_f32_2d(p.dst_va, p.n_tok, p.hidden_size);
+    }
     int rc = inv_rc;
     if (rc == Q4_OK) {
         img_dcache_inv_sync();

@@ -1748,6 +1748,71 @@ static void test_round2_audit_regressions_p0_p1(void) {
     t_rm_dir_recursive(root_dir);
 }
 
+/* =========================================================================
+ * Test 11: Issue #469.4 / #469.5 FlashAdapter Exact-4K Spill & Residual Concurrency
+ * ========================================================================= */
+static void test_issue469_exact_mult8_spill_and_residual(void) {
+    printf("[11/11] Issue #469.4/#469.5 exact multiple-of-8 spill promotion & residual scratch isolation...\n");
+
+    char root_dir[] = "/tmp/q4_i469_fa_XXXXXX";
+    if (!mkdtemp(root_dir)) {
+        CHECK(false, "#469.5 mkdtemp");
+        return;
+    }
+    char spill_path[384];
+    snprintf(spill_path, sizeof(spill_path), "%s/fa_exact64.bin", root_dir);
+
+    q4_fa_config_t fcfg;
+    q4_fa_config_default(&fcfg);
+    fcfg.n_qsa_layers          = 1u;
+    fcfg.active_ring_layers    = 1u;
+    fcfg.max_ctx_toks          = 256u;
+    fcfg.topk_tokens           = 64u;
+    fcfg.cache_capacity_pages  = 4u;
+    fcfg.min_spill_ctx_toks    = 64u; /* Exact multiple of Q4_FA_TOKENS_PER_PAGE (8) -> lane==7 boundary! */
+    fcfg.enable_spill          = true;
+    fcfg.use_o_direct          = false;
+    fcfg.enable_residual_mean  = true;
+    fcfg.residual_group_pages  = 2u;
+    fcfg.n_io_workers          = 2u;
+    fcfg.spill_path            = spill_path;
+
+    q4_flashadapter_kv_t *fa = q4_fa_create(&fcfg);
+    CHECK(fa != NULL, "#469.5 create FlashAdapter with min_spill_ctx_toks=64 (multiple of 8)");
+    if (fa) {
+        float k[512], v[512], ki[128], q[16 * 256], qix[512], out[16 * 256];
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            k[i] = 0.05f * sinf((float)i * 0.13f);
+            v[i] = 0.05f * cosf((float)i * 0.17f);
+            qix[i] = 0.1f;
+        }
+        for (uint32_t i = 0u; i < 128u; ++i) ki[i] = 0.1f;
+        for (uint32_t i = 0u; i < 16u * 256u; ++i) q[i] = 0.05f;
+
+        bool ingest_ok = true;
+        for (uint32_t pos = 0u; pos < 64u; ++pos) {
+            if (q4_fa_ingest_token(fa, 0u, pos, k, v, ki) != Q4_FA_OK) {
+                ingest_ok = false;
+                break;
+            }
+        }
+        CHECK(ingest_ok, "#469.5 ingest 64 tokens across exact-64 spill boundary succeeds");
+
+        q4_fa_stats_t st;
+        q4_fa_get_stats(fa, &st);
+        CHECK(st.pages_spilled == 8ULL,
+              "#469.5 all 8 in-RAM pages promoted on exact multiple-of-8 min_spill_ctx_toks boundary");
+
+        q4_fa_verify_result_t vr;
+        int vrc = q4_fa_verify_and_attend_d0(fa, 0u, q, qix, 0.0625f, NULL, out, &vr);
+        CHECK(vrc == Q4_FA_OK,
+              "#469.5 verify_and_attend_d0 immediately finds all spilled pages (no Q4_FA_ERR_NOT_FOUND)");
+
+        q4_fa_destroy(fa);
+    }
+    t_rm_dir_recursive(root_dir);
+}
+
 int main(void) {
     printf("=== Harmony v4.1 Live FlashAdapter-KV + HKV + SphericalIVF + LivingCache Bridge Suite ===\n");
     test_lazy_standby_zero_overhead();
@@ -1760,6 +1825,7 @@ int main(void) {
     test_tsan_concurrent_live_bridge_stress();
     test_hkv_v02_qchunk128_prefill_and_instant_cold_resume();
     test_round2_audit_regressions_p0_p1();
+    test_issue469_exact_mult8_spill_and_residual();
 
     printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

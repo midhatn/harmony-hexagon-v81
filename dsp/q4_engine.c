@@ -3702,8 +3702,7 @@ int q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
     ctx->tp_l1_ple_done     = 0u;
     ctx->tp_gdn_f16.valid   = 0u;
     ctx->tp_gdn_u8.valid    = 0u;
-    ctx->tp_gdn_f16.valid   = 0u;
-    ctx->tp_gdn_u8.valid    = 0u;
+    memset(ctx->tp_r_bf16, 0, sizeof(ctx->tp_r_bf16));
     for (uint32_t s = 0u; s <= Q4_QSA_LAYERS; s++) {
         ctx->qsa_idx[s].ix_len   = 0u;
         ctx->qsa_idx[s].snap_len = 0u;
@@ -4110,6 +4109,7 @@ int q4_engine_q4pc_slot_op(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *
     ctx->tp_l1_ple_done     = 0u;
     ctx->tp_gdn_f16.valid   = 0u;
     ctx->tp_gdn_u8.valid    = 0u;
+    memset(ctx->tp_r_bf16, 0, sizeof(ctx->tp_r_bf16));
 
     if (st->qsa_k_idx_pending != 0ULL) {
         const q4_kv_paging_desc_t *kvp =
@@ -10224,6 +10224,7 @@ static __attribute__((noinline)) int q4_agent_bind_slot_desc(
     ctx->tp_l1_ple_done      = 0u;
     ctx->tp_gdn_f16.valid    = 0u;
     ctx->tp_gdn_u8.valid     = 0u;
+    memset(ctx->tp_r_bf16, 0, sizeof(ctx->tp_r_bf16));
     ctx->agent_rt.active_slot_id = new_id;
     ctx->agent_rt.active_slot    = slot;
     slot->state = Q4_AGENT_SLOT_ACTIVE;
@@ -10240,6 +10241,8 @@ static __attribute__((noinline)) int q4_agent_bind_slot_desc(
 
 static __attribute__((noinline)) void q4_agent_unbind_slot(q4_engine_ctx_t *ctx) {
     if (!ctx) return;
+    q4_tp_flush_pending(ctx, 0, NULL);
+    q4_vtcm_preload_drain(ctx);
     const int frc = q4_deltanet_flush_deferred(ctx);
     const uint32_t prev_id = ctx->agent_rt.active_slot_id;
     if (frc != Q4_OK) {
@@ -10289,6 +10292,7 @@ static __attribute__((noinline)) void q4_agent_unbind_slot(q4_engine_ctx_t *ctx)
     ctx->tp_l1_ple_done          = 0u;
     ctx->tp_gdn_f16.valid        = 0u;
     ctx->tp_gdn_u8.valid         = 0u;
+    memset(ctx->tp_r_bf16, 0, sizeof(ctx->tp_r_bf16));
     q4_qsa_fp16_tail_invalidate_all(ctx);
     if (ctx->agent_rt.preempt_ctrl != NULL) {
         q4_dcache_invalidate(ctx->agent_rt.preempt_ctrl, sizeof(*ctx->agent_rt.preempt_ctrl));

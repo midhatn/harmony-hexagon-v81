@@ -261,7 +261,9 @@ static inline void q4_vtcm_layout_overlays_impl(q4_vtcm_arena_t *a) {
      * with moe.expert_buf[0..1] as non-HMX uDMA raw staging). */
     memset(&a->hmx_a2, 0, sizeof(a->hmx_a2));
     {
-        uint8_t *ov_end = ov + sz;
+        uint8_t *ov_end     = ov + sz;
+        uint8_t *hmx_ov_end = (sz > (size_t)Q4_VTCM_HMX_TAIL_GUARD)
+                            ? (ov_end - Q4_VTCM_HMX_TAIL_GUARD) : ov;
         if (is_12mb) {
             /* 12 MiB v85: wgt_raw[0..1] = 2x3072 KiB (non-HMX, aliases moe.expert_buf).
              * Keep out_crot[0..1] as ONE contiguous 512 KiB single-page HMX block (four
@@ -288,7 +290,7 @@ static inline void q4_vtcm_layout_overlays_impl(q4_vtcm_arena_t *a) {
                      128u * 1024u  /* 4: bias_banks  */
                 };
                 uint8_t *p2_out[5] = { NULL };
-                if (q4_vtcm_pack_hmx_set(p_ws + 576u * 1024u, ov_end, p2_sz, p2_out, 5u)) {
+                if (q4_vtcm_pack_hmx_set(p_ws + 576u * 1024u, hmx_ov_end, p2_sz, p2_out, 5u)) {
                     ac0 = p_ac0; epi = p_epi; ws_ptr = p_ws;
                     ac1 = p2_out[0]; wc0 = p2_out[1]; wc1 = p2_out[2];
                     outp = p2_out[3]; bias = p2_out[4];
@@ -405,9 +407,9 @@ static inline void q4_vtcm_layout_overlays_impl(q4_vtcm_arena_t *a) {
                 if (!ac && (size_t)(ov_end - post_w) >= (1088u + 768u) * 1024u) {
                     uint8_t *at2 = post_w;
                     uint8_t *ms2 = at2 + 1088u * 1024u;
-                    uint8_t *ac2 = q4_vtcm_bump_hmx(ms2 + 768u * 1024u, ov_end,
+                    uint8_t *ac2 = q4_vtcm_bump_hmx(ms2 + 768u * 1024u, hmx_ov_end,
                                                     1920u * 1024u, Q4_HMX_CROUTON_BYTES);
-                    uint8_t *of2 = ac2 ? q4_vtcm_bump_hmx(ac2 + 1920u * 1024u, ov_end,
+                    uint8_t *of2 = ac2 ? q4_vtcm_bump_hmx(ac2 + 1920u * 1024u, hmx_ov_end,
                                                           2048u * 1024u, Q4_HMX_CROUTON_BYTES) : NULL;
                     if (of2) {
                         at = at2; ms = ms2; ac = ac2; of = of2;

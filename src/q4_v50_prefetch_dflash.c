@@ -10,6 +10,7 @@
 
 #include "q4_v50_prefetch_dflash.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -358,10 +359,11 @@ uint32_t q4_v50_df2_decoupled_verify_width(uint32_t draft_b,
 }
 
 uint32_t q4_v50_parse_df2_verify_nmax(const char *env_val) {
-    if (!env_val || env_val[0] == '\0') return Q4_V50_DF2_NMAX_DEFAULT;
+    if (!env_val || env_val[0] < '0' || env_val[0] > '9') return Q4_V50_DF2_NMAX_DEFAULT;
+    errno = 0;
     char *endp = NULL;
     unsigned long v = strtoul(env_val, &endp, 10);
-    if (!endp || endp == env_val || *endp != '\0') return Q4_V50_DF2_NMAX_DEFAULT;
+    if (errno != 0 || !endp || endp == env_val || *endp != '\0') return Q4_V50_DF2_NMAX_DEFAULT;
     if (v < (unsigned long)Q4_V50_DF2_NMAX_MIN) return Q4_V50_DF2_NMAX_MIN;
     if (v > (unsigned long)Q4_V50_DF2_NMAX_MAX) return Q4_V50_DF2_NMAX_MAX;
     return (uint32_t)v;
@@ -377,6 +379,10 @@ int q4_v50_inp_out_ids_build(uint32_t total_batch_rows,
         return -1;
     }
     if (first_out_row > total_batch_rows || n_out_rows > total_batch_rows - first_out_row) {
+        return -1;
+    }
+    if ((size_t)total_batch_rows > SIZE_MAX / bytes_per_row ||
+        (size_t)n_out_rows > SIZE_MAX / bytes_per_row) {
         return -1;
     }
     memset(out_plan, 0, sizeof(*out_plan));
@@ -446,6 +452,35 @@ uint32_t q4_v50_copy_draft_propose(const int32_t *hist,
     return avail;
 }
 
+static inline bool v50_u64_fits_size(uint64_t v) {
+#if SIZE_MAX < UINT64_MAX
+    return v <= (uint64_t)SIZE_MAX;
+#else
+    (void)v;
+    return true;
+#endif
+}
+
+static bool v50_df2_ring_elems_checked(uint32_t n_layers,
+                                       uint32_t ring_cap,
+                                       uint32_t n_heads_kv,
+                                       uint32_t head_dim,
+                                       uint64_t *out_elems) {
+    uint64_t acc = (uint64_t)n_layers;
+    const uint64_t factors[4] = {
+        2ULL,
+        (uint64_t)ring_cap,
+        (uint64_t)n_heads_kv,
+        (uint64_t)head_dim
+    };
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (factors[i] == 0ULL || acc > UINT64_MAX / factors[i]) return false;
+        acc *= factors[i];
+    }
+    *out_elems = acc;
+    return true;
+}
+
 int q4_v50_df2_ring_snap_encode(const q4_v50_df2_ring_snap_hdr_t *meta_in,
                                 const uint16_t *ring_f16_payload,
                                 uint8_t *out_buf,
@@ -459,12 +494,14 @@ int q4_v50_df2_ring_snap_encode(const q4_v50_df2_ring_snap_hdr_t *meta_in,
         meta_in->n_heads_kv == 0u || meta_in->head_dim == 0u) {
         return -1;
     }
-    const uint64_t elems = (uint64_t)meta_in->n_layers * 2ULL *
-                           (uint64_t)meta_in->ring_capacity *
-                           (uint64_t)meta_in->n_heads_kv *
-                           (uint64_t)meta_in->head_dim;
-    if (elems > (UINT32_MAX / 2u)) return -1;
+    uint64_t elems = 0ULL;
+    if (!v50_df2_ring_elems_checked(meta_in->n_layers, meta_in->ring_capacity,
+                                    meta_in->n_heads_kv, meta_in->head_dim, &elems)) {
+        return -1;
+    }
+    if (elems > (uint64_t)(UINT32_MAX / 2u)) return -1;
     const uint32_t pbytes = (uint32_t)(elems * 2ULL);
+    if (!v50_u64_fits_size((uint64_t)sizeof(q4_v50_df2_ring_snap_hdr_t) + (uint64_t)pbytes)) return -1;
     const size_t total = sizeof(q4_v50_df2_ring_snap_hdr_t) + (size_t)pbytes;
     if (out_cap < total) return -1;
 
@@ -505,12 +542,13 @@ int q4_v50_df2_ring_snap_decode(const uint8_t *buf,
         h.n_layers == 0u || h.n_heads_kv == 0u || h.head_dim == 0u) {
         return -3;
     }
-    const uint64_t expected_elems = (uint64_t)h.n_layers * 2ULL *
-                                    (uint64_t)h.ring_capacity *
-                                    (uint64_t)h.n_heads_kv *
-                                    (uint64_t)h.head_dim;
-    if (expected_elems > (uint64_t)out_ring_cap_elems ||
+    uint64_t expected_elems = 0ULL;
+    if (!v50_df2_ring_elems_checked(h.n_layers, h.ring_capacity,
+                                    h.n_heads_kv, h.head_dim, &expected_elems) ||
+        expected_elems > (uint64_t)out_ring_cap_elems ||
+        expected_elems > (uint64_t)(UINT32_MAX / 2u) ||
         expected_elems * 2ULL != (uint64_t)h.payload_bytes ||
+        !v50_u64_fits_size((uint64_t)sizeof(h) + (uint64_t)h.payload_bytes) ||
         buf_len != sizeof(h) + (size_t)h.payload_bytes) {
         return -4;
     }

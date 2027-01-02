@@ -1362,18 +1362,21 @@ static int q4_smmu_reclaim_cb(void *user, int32_t fd, uint64_t dsp_va,
     return rc;
 }
 
-static void q4_ext_map_record(q4_dsp_session_t *s, int32_t fd, uint64_t va,
-                              uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
-    if (!s || fd < 0 || va == 0ULL) return;
+static int q4_ext_map_record(q4_dsp_session_t *s, int32_t fd, uint64_t va,
+                             uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
+    if (!s || fd < 0 || va == 0ULL) return 0;
     int free_idx = -1;
     for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
-        if (s->ext_maps[i].in_use && !s->ext_maps[i].quarantined && s->ext_maps[i].fd == fd) {
-            s->ext_maps[i].dsp_va        = va;
-            s->ext_maps[i].len           = len;
-            s->ext_maps[i].needs_unmap   = needs_unmap;
-            s->ext_maps[i].is_wb         = is_wb;
+        if (s->ext_maps[i].in_use && s->ext_maps[i].fd == fd) {
+            if (s->ext_maps[i].quarantined) return 0;
+            if (needs_unmap || !s->ext_maps[i].needs_unmap) {
+                s->ext_maps[i].dsp_va = va;
+                s->ext_maps[i].len    = len;
+            }
+            if (needs_unmap) s->ext_maps[i].needs_unmap = 1u;
+            if (is_wb)       s->ext_maps[i].is_wb       = 1u;
             s->ext_maps[i].last_unmap_rc = 0;
-            return;
+            return 1;
         }
         if (!s->ext_maps[i].in_use && free_idx < 0) free_idx = (int)i;
     }
@@ -1387,7 +1390,9 @@ static void q4_ext_map_record(q4_dsp_session_t *s, int32_t fd, uint64_t va,
         e->last_unmap_rc = 0;
         e->dsp_va        = va;
         e->len           = len;
+        return 1;
     }
+    return 0;
 }
 
 /* Resolve or map a 40-bit extended-VA DMA-BUF fd via weak HAP_mem_request (#131/#134/#137):
@@ -1483,7 +1488,19 @@ static int q4_ext_map_fd_va(q4_dsp_session_t *s, int32_t fd, uint64_t hint_len,
                 g.getfd.fd   = (int)fd;
                 if (HAP_mem_request(&g) == 0) pa = g.getfd.pa;
             }
-            q4_ext_map_record(s, fd, p.mmap.dsp_va, map_len, 1u, (attempt == 0) ? 1u : 0u);
+            if (!q4_ext_map_record(s, fd, p.mmap.dsp_va, map_len, 1u, (attempt == 0) ? 1u : 0u)) {
+                HAP_mem_req_payload_t u;
+                memset(&u, 0, sizeof(u));
+                u.request_id    = HAP_MEM_UNMAP;
+                u.munmap.dsp_va = p.mmap.dsp_va;
+                u.munmap.len    = map_len;
+                int urc = HAP_mem_request(&u);
+                if (urc != 0 && s) {
+                    (void)q4_smmu_quarantine_add(&s->smmu_q, fd, p.mmap.dsp_va, map_len, (int32_t)urc, 1u);
+                }
+                *out_rc = (int32_t)Q4_ERR_DMA_FAULT;
+                return (int)Q4_ERR_DMA_FAULT;
+            }
             *out_rc = 0;
             *out_va = p.mmap.dsp_va;
             *out_pa = pa;
