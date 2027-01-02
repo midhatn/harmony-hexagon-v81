@@ -416,6 +416,7 @@ int q4_asr_transcribe_pcm16(q4_asr_ctx_t *ctx,
     memset(out_res, 0, sizeof(*out_res));
     const uint64_t t0 = q4_aud_now_ns();
 
+    if (n_samples > (SIZE_MAX / 2u) / sizeof(float)) return Q4_AUD_ERR_OOM;
     float *f32 = (float *)malloc(n_samples * sizeof(float));
     if (!f32) return Q4_AUD_ERR_OOM;
     const float scale = 1.0f / 32768.0f;

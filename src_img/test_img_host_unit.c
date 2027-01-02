@@ -6221,6 +6221,43 @@ static void test_v50_redteam_r2_vae_and_runtime_fixes(void) {
           "[v50-22a] R2 #4: FLUX.2 VAE encoder accepts asymmetric %32==0 widths & rejects <32 / non-mult-of-32");
 }
 
+static void test_v50_issue_470_vae_bounds(void) {
+    printf("[test] 23. v5.0 #470 FLUX.2 & WanVAE Channel / Spatial Bounds Hardening...\n");
+    q4_img_tensor_desc_t *tds = (q4_img_tensor_desc_t *)calloc(320u, sizeof(*tds));
+    if (!tds) return;
+    q4_img_file_t vf;
+
+    /* 23a. FLUX.2 decoder layout MUST reject C0..C3 > Q4_IMG_VAE_MAX_CH (1024) even when % 32 == 0 */
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 384u, 1024u, 128u, 256u, 512u, 512u);
+    const bool ok_1024 = q4_img_flux2_vae_file_valid(&vf);
+
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 1056u, 192u, 384u, 384u, 128u, 256u, 512u, 512u);
+    const bool rej_dc0 = !q4_img_flux2_vae_file_valid(&vf);
+
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 1056u, 384u, 384u, 128u, 256u, 512u, 512u);
+    const bool rej_dc1 = !q4_img_flux2_vae_file_valid(&vf);
+
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 1056u, 384u, 128u, 256u, 512u, 512u);
+    const bool rej_dc2 = !q4_img_flux2_vae_file_valid(&vf);
+
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 384u, 1056u, 128u, 256u, 512u, 512u);
+    const bool rej_dc3 = !q4_img_flux2_vae_file_valid(&vf);
+
+    /* 23b. WanVAE & FLUX.2 decode entrypoints MUST fail closed on > Q4_IMG_VAE_MAX_OUT_DIM / sf latents */
+    float dummy_lat[16] = {0.0f};
+    float dummy_out[16] = {0.0f};
+    const int rc_wan_h  = q4_img_wan_vae_decode_rgba_f32_ex(&vf, NULL, dummy_lat, 2049u, 8u, true, true, dummy_out, NULL);
+    const int rc_wan_w  = q4_img_wan_vae_decode_rgba_f32_ex(&vf, NULL, dummy_lat, 8u, 2049u, true, true, dummy_out, NULL);
+    const int rc_f2_bn  = q4_img_flux2_vae_decode_rgb_f32_ex(&vf, NULL, dummy_lat, 1025u, 8u, true, true, dummy_out, NULL);
+    const int rc_f2_raw = q4_img_flux2_vae_decode_rgb_f32_ex(&vf, NULL, dummy_lat, 2049u, 8u, false, true, dummy_out, NULL);
+
+    free(tds);
+    CHECK(ok_1024 && rej_dc0 && rej_dc1 && rej_dc2 && rej_dc3 &&
+          rc_wan_h == Q4_IMG_ERR_ARG && rc_wan_w == Q4_IMG_ERR_ARG &&
+          rc_f2_bn == Q4_IMG_ERR_ARG && rc_f2_raw == Q4_IMG_ERR_ARG,
+          "[v50-23a] #470 FLUX.2 VAE enforces C0..C3 <= 1024 & WanVAE/FLUX.2 reject >16384px output latents");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -6245,6 +6282,7 @@ int main(void) {
     test_v422_e5_math_and_stream_hardening();
     test_v50_multimodal_image_guards();
     test_v50_redteam_r2_vae_and_runtime_fixes();
+    test_v50_issue_470_vae_bounds();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

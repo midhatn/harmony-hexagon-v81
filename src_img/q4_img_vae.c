@@ -1284,7 +1284,12 @@ static int wan_upsample_2x_and_resample(q4_img_fastrpc_t *rpc, const wan_conv_w_
                                         const float *x_in, uint32_t C_in, uint32_t H, uint32_t W,
                                         float **out_buf, q4_img_vae_timing_t *tm) {
     *out_buf = NULL;
+    if (H > UINT32_MAX / 2u || W > UINT32_MAX / 2u) return Q4_IMG_ERR_OOM;
     const uint32_t H2 = H * 2u, W2 = W * 2u;
+    if (!vae_f32_dims_ok((size_t)C_in, (size_t)H2, (size_t)W2) ||
+        !vae_f32_dims_ok((size_t)resamp->c_out, (size_t)H2, (size_t)W2)) {
+        return Q4_IMG_ERR_OOM;
+    }
     const size_t sp1 = (size_t)H * W;
     const size_t sp2 = (size_t)H2 * W2;
 
@@ -1462,8 +1467,12 @@ int q4_img_wan_vae_decode_rgba_f32_ex(const q4_img_file_t *vae_file,
                                       float *out_rgba_f32,
                                       q4_img_vae_timing_t *out_timing) {
     if (out_timing) memset(out_timing, 0, sizeof(*out_timing));
-    if (!vae_file || !latents_chw || !out_rgba_f32 || h_lat == 0u || w_lat == 0u) {
+    if (!vae_file || !latents_chw || !out_rgba_f32 || h_lat == 0u || w_lat == 0u ||
+        h_lat > (Q4_IMG_VAE_MAX_OUT_DIM / 8u) || w_lat > (Q4_IMG_VAE_MAX_OUT_DIM / 8u)) {
         return Q4_IMG_ERR_ARG;
+    }
+    if (!vae_f32_dims_ok(4u, (size_t)h_lat * 8u, (size_t)w_lat * 8u)) {
+        return Q4_IMG_ERR_OOM;
     }
     wan_decoder_t *dec = NULL;
     int rc = wan_decoder_load(vae_file, &dec);
@@ -1472,7 +1481,11 @@ int q4_img_wan_vae_decode_rgba_f32_ex(const q4_img_file_t *vae_file,
     const size_t   sp0          = (size_t)h_lat * (size_t)w_lat;
     const uint64_t est_peak_b   = 4ULL * 6144ULL * (uint64_t)sp0 * sizeof(float);
     const uint64_t avail_b      = q4_img_mem_available_bytes();
-    const bool     prefer_tiled = ((h_lat > 64u || w_lat > 64u) &&
+    const bool     untiled_fits = vae_f32_dims_ok(384u, (size_t)h_lat * 2u, (size_t)w_lat * 2u) &&
+                                  vae_f32_dims_ok(192u, (size_t)h_lat * 4u, (size_t)w_lat * 4u) &&
+                                  vae_f32_dims_ok(96u,  (size_t)h_lat * 8u, (size_t)w_lat * 8u);
+    const bool     prefer_tiled = !untiled_fits ||
+                                  ((h_lat > 64u || w_lat > 64u) &&
                                    avail_b > 0ULL &&
                                    avail_b < est_peak_b + (512ULL * 1024ULL * 1024ULL));
     if (!prefer_tiled) {
@@ -2129,7 +2142,8 @@ bool q4_img_flux2_vae_parse_layout(const q4_img_file_t *vae_file,
     /* block_id == -1: decoder.conv_in, decoder.conv_norm_out, decoder.conv_out, [post_quant_conv] */
     const uint32_t C3 = vae_file->tensors[bn1_s + 1u].dims[0];
     const uint32_t C0 = vae_file->tensors[bn1_s + 2u].dims[0];
-    if (C3 < 32u || (C3 % 32u) != 0u || C0 < 32u || (C0 % 32u) != 0u) return false;
+    if (C3 < 32u || C3 > Q4_IMG_VAE_MAX_CH || (C3 % 32u) != 0u ||
+        C0 < 32u || C0 > Q4_IMG_VAE_MAX_CH || (C0 % 32u) != 0u) return false;
     if (!flux2_td_is_1d(vae_file,   bn1_s + 0u, C3) ||
         !flux2_td_is_conv(vae_file, bn1_s + 1u, C3, 32u, 3u, 3u) ||
         !flux2_td_is_1d(vae_file,   bn1_s + 2u, C0) ||
@@ -2199,7 +2213,7 @@ bool q4_img_flux2_vae_parse_layout(const q4_img_file_t *vae_file,
     if (!flux2_parse_resnet_at(vae_file, &p, b1_e, C3, C3, &out->mid_r[1])) return false;
     if (p + 2u > b1_e) return false;
     const uint32_t C2 = vae_file->tensors[p + 1u].dims[0];
-    if (C2 < 32u || (C2 % 32u) != 0u) return false;
+    if (C2 < 32u || C2 > Q4_IMG_VAE_MAX_CH || (C2 % 32u) != 0u) return false;
     if (!flux2_parse_resnet_at(vae_file, &p, b1_e, C3, C2, &out->up_r[1][0])) return false;
     for (uint32_t r = 1u; r < R; r++) {
         if (!flux2_parse_resnet_at(vae_file, &p, b1_e, C2, C2, &out->up_r[1][r])) return false;
@@ -2216,7 +2230,7 @@ bool q4_img_flux2_vae_parse_layout(const q4_img_file_t *vae_file,
     p = b2_s;
     if (p + 2u > b2_e) return false;
     const uint32_t C1 = vae_file->tensors[p + 1u].dims[0];
-    if (C1 < 32u || (C1 % 32u) != 0u) return false;
+    if (C1 < 32u || C1 > Q4_IMG_VAE_MAX_CH || (C1 % 32u) != 0u) return false;
     if (!flux2_parse_resnet_at(vae_file, &p, b2_e, C2, C1, &out->up_r[2][0])) return false;
     for (uint32_t r = 1u; r < R; r++) {
         if (!flux2_parse_resnet_at(vae_file, &p, b2_e, C1, C1, &out->up_r[2][r])) return false;
@@ -2625,7 +2639,11 @@ int q4_img_flux2_vae_decode_rgb_f32_ex(const q4_img_file_t *vae_file,
     uint32_t H = apply_bn_unpatchify ? (h_lat * 2u) : h_lat;
     uint32_t W = apply_bn_unpatchify ? (w_lat * 2u) : w_lat;
     if (!vae_f32_dims_ok(32u, (size_t)H, (size_t)W) ||
-        !vae_f32_dims_ok((size_t)C3, (size_t)H, (size_t)W)) {
+        !vae_f32_dims_ok((size_t)C3, (size_t)H, (size_t)W) ||
+        !vae_f32_dims_ok((size_t)C3, (size_t)H * 2u, (size_t)W * 2u) ||
+        !vae_f32_dims_ok((size_t)C2, (size_t)H * 4u, (size_t)W * 4u) ||
+        !vae_f32_dims_ok((size_t)C1, (size_t)H * 8u, (size_t)W * 8u) ||
+        !vae_f32_dims_ok((size_t)C0, (size_t)H * 8u, (size_t)W * 8u)) {
         flux2_decoder_free(d);
         return Q4_IMG_ERR_OOM;
     }

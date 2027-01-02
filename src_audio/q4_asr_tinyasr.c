@@ -1544,9 +1544,15 @@ static int tinyasr_run_embed(const q4_asr_tinyasr_ctx_t *ctx, const float *feats
     }
 
     const size_t row_stride = (size_t)TINYASR_FW * TINYASR_C3;
-    float *cn_y = (float *)tinyasr_calloc_checked((size_t)tc * row_stride, sizeof(float));
-    float *cn_h = (float *)tinyasr_calloc_checked((size_t)tc * TINYASR_FW * ctx->emb_cn_pw1.N, sizeof(float));
-    float *cn_z = (float *)tinyasr_calloc_checked((size_t)tc * row_stride, sizeof(float));
+    size_t cn_y_elems = 0u, cn_h_elems = 0u;
+    if (!tinyasr_mul_ok(tc, row_stride, &cn_y_elems) ||
+        !tinyasr_mul3_ok(tc, TINYASR_FW, ctx->emb_cn_pw1.N, &cn_h_elems)) {
+        free(rows);
+        return Q4_AUD_ERR_OOM;
+    }
+    float *cn_y = (float *)tinyasr_calloc_checked(cn_y_elems, sizeof(float));
+    float *cn_h = (float *)tinyasr_calloc_checked(cn_h_elems, sizeof(float));
+    float *cn_z = (float *)tinyasr_calloc_checked(cn_y_elems, sizeof(float));
     if (!cn_y || !cn_h || !cn_z) {
         free(rows); free(cn_y); free(cn_h); free(cn_z);
         return Q4_AUD_ERR_OOM;
@@ -1558,16 +1564,18 @@ static int tinyasr_run_embed(const q4_asr_tinyasr_ctx_t *ctx, const float *feats
     else tinyasr_cn_dw_worker(&dwc, 0, 1);
 
     tinyasr_lin_run(&ctx->emb_cn_pw1, cn_y, cn_h, tc * TINYASR_FW, ctx->n_threads);
-    tinyasr_swoosh_l(cn_h, (size_t)tc * TINYASR_FW * ctx->emb_cn_pw1.N);
+    tinyasr_swoosh_l(cn_h, cn_h_elems);
     tinyasr_lin_run(&ctx->emb_cn_pw2, cn_h, cn_z, tc * TINYASR_FW, ctx->n_threads);
-    tinyasr_add_inplace(cn_z, rows + (size_t)3u * row_stride, (size_t)tc * row_stride);
+    tinyasr_add_inplace(cn_z, rows + (size_t)3u * row_stride, cn_y_elems);
 
     free(rows);
     free(cn_y);
     free(cn_h);
 
     const uint32_t d0 = ctx->stacks[0].dim;
-    float *e = (float *)tinyasr_calloc_checked((size_t)tc * d0, sizeof(float));
+    size_t e_elems = 0u;
+    if (!tinyasr_mul_ok(tc, d0, &e_elems)) { free(cn_z); return Q4_AUD_ERR_OOM; }
+    float *e = (float *)tinyasr_calloc_checked(e_elems, sizeof(float));
     if (!e) { free(cn_z); return Q4_AUD_ERR_OOM; }
 
     tinyasr_lin_run(&ctx->emb_out, cn_z, e, tc, ctx->n_threads);
@@ -2926,6 +2934,7 @@ int q4_asr_tinyasr_open_from_file(q4_audio_file_t *f,
         tinyasr_get_lin(ctx, "emb.c1.w", "emb.c1.b", 32u, 72u, &ctx->emb_c1, err_buf, err_cap) != Q4_AUD_OK ||
         tinyasr_get_lin(ctx, "emb.c2.w", "emb.c2.b", TINYASR_C3, 288u, &ctx->emb_c2, err_buf, err_cap) != Q4_AUD_OK ||
         tinyasr_get_lin(ctx, "emb.cn.pw1.w", "emb.cn.pw1.b", 0u, TINYASR_C3, &ctx->emb_cn_pw1, err_buf, err_cap) != Q4_AUD_OK ||
+        ctx->emb_cn_pw1.N == 0u || ctx->emb_cn_pw1.N > 16384u ||
         tinyasr_get_lin(ctx, "emb.cn.pw2.w", "emb.cn.pw2.b", TINYASR_C3, ctx->emb_cn_pw1.N, &ctx->emb_cn_pw2, err_buf, err_cap) != Q4_AUD_OK ||
         tinyasr_get_lin(ctx, "emb.out.w", "emb.out.b", d0, TINYASR_FW * TINYASR_C3, &ctx->emb_out, err_buf, err_cap) != Q4_AUD_OK) {
         ctx->file = NULL;
@@ -3000,17 +3009,17 @@ int q4_asr_tinyasr_open_from_file(q4_audio_file_t *f,
             if (tinyasr_get_lin(ctx, nw, NULL, st->heads * st->pd, ctx->pos_dim, &L->aw_pos, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
 
             snprintf(nw, sizeof(nw), "%s.ff1.in.w", p); snprintf(nb, sizeof(nb), "%s.ff1.in.b", p);
-            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->ff1_in, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
+            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->ff1_in, err_buf, err_cap) != Q4_AUD_OK || L->ff1_in.N > 16384u) goto bad_tensor;
             snprintf(nw, sizeof(nw), "%s.ff1.out.w", p); snprintf(nb, sizeof(nb), "%s.ff1.out.b", p);
             if (tinyasr_get_lin(ctx, nw, nb, dim, L->ff1_in.N, &L->ff1_out, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
 
             snprintf(nw, sizeof(nw), "%s.ff2.in.w", p); snprintf(nb, sizeof(nb), "%s.ff2.in.b", p);
-            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->ff2_in, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
+            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->ff2_in, err_buf, err_cap) != Q4_AUD_OK || L->ff2_in.N > 16384u) goto bad_tensor;
             snprintf(nw, sizeof(nw), "%s.ff2.out.w", p); snprintf(nb, sizeof(nb), "%s.ff2.out.b", p);
             if (tinyasr_get_lin(ctx, nw, nb, dim, L->ff2_in.N, &L->ff2_out, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
 
             snprintf(nw, sizeof(nw), "%s.ff3.in.w", p); snprintf(nb, sizeof(nb), "%s.ff3.in.b", p);
-            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->ff3_in, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
+            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->ff3_in, err_buf, err_cap) != Q4_AUD_OK || L->ff3_in.N > 16384u) goto bad_tensor;
             snprintf(nw, sizeof(nw), "%s.ff3.out.w", p); snprintf(nb, sizeof(nb), "%s.ff3.out.b", p);
             if (tinyasr_get_lin(ctx, nw, nb, dim, L->ff3_in.N, &L->ff3_out, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
 
@@ -3020,14 +3029,14 @@ int q4_asr_tinyasr_open_from_file(q4_audio_file_t *f,
             if (tinyasr_get_lin(ctx, nw, nb, dim, hid, &L->nl_out, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
 
             snprintf(nw, sizeof(nw), "%s.sa1.in.w", p); snprintf(nb, sizeof(nb), "%s.sa1.in.b", p);
-            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->sa1_in, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
+            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->sa1_in, err_buf, err_cap) != Q4_AUD_OK || L->sa1_in.N > 16384u) goto bad_tensor;
             if ((L->sa1_in.N % st->heads) != 0u) goto bad_tensor;
             L->sa1_vdim = L->sa1_in.N;
             snprintf(nw, sizeof(nw), "%s.sa1.out.w", p); snprintf(nb, sizeof(nb), "%s.sa1.out.b", p);
             if (tinyasr_get_lin(ctx, nw, nb, dim, L->sa1_vdim, &L->sa1_out, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
 
             snprintf(nw, sizeof(nw), "%s.sa2.in.w", p); snprintf(nb, sizeof(nb), "%s.sa2.in.b", p);
-            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->sa2_in, err_buf, err_cap) != Q4_AUD_OK) goto bad_tensor;
+            if (tinyasr_get_lin(ctx, nw, nb, 0u, dim, &L->sa2_in, err_buf, err_cap) != Q4_AUD_OK || L->sa2_in.N > 16384u) goto bad_tensor;
             if ((L->sa2_in.N % st->heads) != 0u) goto bad_tensor;
             L->sa2_vdim = L->sa2_in.N;
             snprintf(nw, sizeof(nw), "%s.sa2.out.w", p); snprintf(nb, sizeof(nb), "%s.sa2.out.b", p);
@@ -3201,7 +3210,7 @@ int q4_asr_tinyasr_transcribe_f32(q4_asr_tinyasr_ctx_t *ctx,
     memset(out_res, 0, sizeof(*out_res));
     if (sample_rate == 0u || sample_rate > 384000u) return Q4_AUD_ERR_ARG;
     if (n_samples > 0u && !pcm) return Q4_AUD_ERR_ARG;
-    if (n_samples > (size_t)TINYASR_MAX_AUDIO_SEC * (size_t)sample_rate) return Q4_AUD_ERR_ARG;
+    if ((uint64_t)n_samples > (uint64_t)TINYASR_MAX_AUDIO_SEC * (uint64_t)sample_rate) return Q4_AUD_ERR_ARG;
 
     const uint64_t t0_ns = q4_aud_now_ns();
     const uint32_t lang_idx = tinyasr_resolve_lang(ctx, lang_hint_opt);
@@ -3296,9 +3305,9 @@ int q4_asr_tinyasr_transcribe_f32(q4_asr_tinyasr_ctx_t *ctx,
             if (chunk_end - ctx_start > TINYASR_MAX_CHUNK_SAMPLES) {
                 chunk_end = ctx_start + TINYASR_MAX_CHUNK_SAMPLES;
             }
-            const uint32_t ctx_start_ms = (uint32_t)((ctx_start * 1000u) / TINYASR_SR);
+            const uint32_t ctx_start_ms = (uint32_t)(((uint64_t)ctx_start * 1000ULL) / TINYASR_SR);
             const uint32_t keep_from_ms = (cut_pos > 0u)
-                                        ? (uint32_t)((cut_pos * 1000u) / TINYASR_SR)
+                                        ? (uint32_t)(((uint64_t)cut_pos * 1000ULL) / TINYASR_SR)
                                         : 0u;
 
             tinyasr_word_t *c_ws = NULL;
@@ -3320,11 +3329,15 @@ int q4_asr_tinyasr_transcribe_f32(q4_asr_tinyasr_ctx_t *ctx,
                     continue;
                 }
                 if (all_nw == all_cap) {
+                    if (all_cap > UINT32_MAX / 2u) {
+                        for (uint32_t r = wi; r < c_nw; r++) free(c_ws[r].text);
+                        rc = Q4_AUD_ERR_OOM;
+                        break;
+                    }
                     uint32_t ncap = (all_cap == 0u) ? 64u : all_cap * 2u;
                     tinyasr_word_t *nw_arr = (tinyasr_word_t *)realloc(all_ws, (size_t)ncap * sizeof(*nw_arr));
                     if (!nw_arr) {
                         for (uint32_t r = wi; r < c_nw; r++) free(c_ws[r].text);
-                        free(c_ws);
                         rc = Q4_AUD_ERR_OOM;
                         break;
                     }
@@ -3365,7 +3378,7 @@ int q4_asr_tinyasr_transcribe_pcm16(q4_asr_tinyasr_ctx_t *ctx,
         return q4_asr_tinyasr_transcribe_f32(ctx, NULL, 0u, sample_rate, lang_hint_opt, out_res);
     }
     if (!pcm16 || sample_rate == 0u || sample_rate > 384000u ||
-        n_samples > (size_t)TINYASR_MAX_AUDIO_SEC * (size_t)sample_rate) {
+        (uint64_t)n_samples > (uint64_t)TINYASR_MAX_AUDIO_SEC * (uint64_t)sample_rate) {
         return Q4_AUD_ERR_ARG;
     }
     float *f32 = (float *)tinyasr_calloc_checked(n_samples, sizeof(float));

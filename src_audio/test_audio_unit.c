@@ -4865,7 +4865,7 @@ static void test_v50_multimodal_voice_hotwords_partials_timestamps(void) {
     unlink(p_ctc);
 }
 
-static bool build_mini_tinyasr_q4aud(const char *path, uint32_t n_durations) {
+static bool build_mini_tinyasr_q4aud_ex(const char *path, uint32_t n_durations, uint32_t ff1_n) {
     mock_q4au_t m;
     memset(&m, 0, sizeof(m));
     m.model_kind  = Q4_AUD_MODEL_TINYASR;
@@ -4897,6 +4897,9 @@ static bool build_mini_tinyasr_q4aud(const char *path, uint32_t n_durations) {
     uint32_t d1[4]    = {1u, 0u, 0u, 0u};
     uint32_t d_aw[4]  = {24u, 8u, 0u, 0u},     d24[4] = {24u, 0u, 0u, 0u};
     uint32_t d_8x8[4] = {8u, 8u, 0u, 0u};
+    uint32_t d_ff1_in[4]  = {ff1_n, 8u, 0u, 0u};
+    uint32_t d_ff1_b[4]   = {ff1_n, 0u, 0u, 0u};
+    uint32_t d_ff1_out[4] = {8u, ff1_n, 0u, 0u};
     uint32_t d_16x8[4]= {16u, 8u, 0u, 0u},     d16[4] = {16u, 0u, 0u, 0u};
     uint32_t d_18x8[4]= {18u, 8u, 0u, 0u},     d18[4] = {18u, 0u, 0u, 0u};
     uint32_t d_8x6[4] = {8u, 6u, 0u, 0u};
@@ -4923,13 +4926,13 @@ static bool build_mini_tinyasr_q4aud(const char *path, uint32_t n_durations) {
     ok &= mock_q4au_add_const(&m, "emb.norm.ls",  Q4_AUD_QT_F32, 1u, d1,    0.0f, 0.0f);
     ok &= mock_q4au_add_const(&m, "lang.enc.w",   Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
 
-    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.in.w",   Q4_AUD_QT_F32, 2u, d_aw,   0.0f, 0.01f);
-    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.in.b",   Q4_AUD_QT_F32, 1u, d24,    0.0f, 0.0f);
-    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.pos.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
-    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.in.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
-    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.in.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
-    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.out.w", Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
-    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.out.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.in.w",   Q4_AUD_QT_F32, 2u, d_aw,      0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.in.b",   Q4_AUD_QT_F32, 1u, d24,       0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.pos.w",  Q4_AUD_QT_F32, 2u, d_8x8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.in.w",  Q4_AUD_QT_F32, 2u, d_ff1_in,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.in.b",  Q4_AUD_QT_F32, 1u, d_ff1_b,   0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.out.w", Q4_AUD_QT_F32, 2u, d_ff1_out, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.out.b", Q4_AUD_QT_F32, 1u, d8,        0.0f, 0.0f);
     ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff2.in.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
     ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff2.in.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
     ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff2.out.w", Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
@@ -4985,6 +4988,10 @@ static bool build_mini_tinyasr_q4aud(const char *path, uint32_t n_durations) {
     bool written = ok && mock_q4au_write(&m, path);
     mock_q4au_free(&m);
     return written;
+}
+
+static bool build_mini_tinyasr_q4aud(const char *path, uint32_t n_durations) {
+    return build_mini_tinyasr_q4aud_ex(path, n_durations, 8u);
 }
 
 static void test_v50_redteam_r2_multimodal_audio_fixes(void) {
@@ -5160,6 +5167,75 @@ static void test_v50_redteam_r2_multimodal_audio_fixes(void) {
     unlink(p_hdr2b);
 }
 
+static void test_v50_issue_470_audio_hardening(void) {
+    printf("[test] 20. v5.0 #470 Audio Hardening (PCM16 malloc overflow, TinyASR >16384 dim cap & 64-bit audio duration)...\n");
+
+    char p_coh[256], p_bigff[256], p_valid_t[256];
+    snprintf(p_coh,     sizeof(p_coh),     "/tmp/q4aud_470_coh_%ld.q4aud",     (long)getpid());
+    snprintf(p_bigff,   sizeof(p_bigff),   "/tmp/q4aud_470_bigff_%ld.q4aud",   (long)getpid());
+    snprintf(p_valid_t, sizeof(p_valid_t), "/tmp/q4aud_470_valid_t_%ld.q4aud", (long)getpid());
+
+    /* 20a. [470-3] q4_asr_transcribe_pcm16 MUST reject n_samples > (SIZE_MAX/2)/sizeof(float) fail-closed */
+    CHECK(build_mini_cohere2_q4aud(p_coh), "Build synthetic Cohere2 pack for #470 PCM16 overflow test");
+    {
+        q4_asr_ctx_t *actx = NULL;
+        char err[256] = {0};
+        int ro = q4_asr_open(p_coh, true, 2, &actx, err, sizeof(err));
+        int16_t dummy_pcm[4] = {0, 0, 0, 0};
+        q4_asr_result_t res;
+        memset(&res, 0, sizeof(res));
+        int rc_ovf = (ro == Q4_AUD_OK && actx)
+                   ? q4_asr_transcribe_pcm16(actx, dummy_pcm, (SIZE_MAX / 2u) / sizeof(float) + 1u,
+                                             16000u, "en", &res)
+                   : Q4_AUD_OK;
+        q4_asr_result_free(&res);
+        if (actx) q4_asr_close(actx);
+        CHECK(ro == Q4_AUD_OK && rc_ovf == Q4_AUD_ERR_OOM,
+              "#470-3: q4_asr_transcribe_pcm16 rejects oversized n_samples with Q4_AUD_ERR_OOM before malloc");
+    }
+
+    /* 20b. [470-2] TinyASR MUST reject ff1_in.N > 16384u fail-closed on open */
+    CHECK(build_mini_tinyasr_q4aud_ex(p_bigff, 2u, 16385u),
+          "Build synthetic TinyASR pack with ff1_in.N=16385 (>16384 cap)");
+    {
+        q4_asr_tinyasr_ctx_t *tctx = NULL;
+        char err[256] = {0};
+        int r_big = q4_asr_tinyasr_open(p_bigff, true, 2, &tctx, err, sizeof(err));
+        if (tctx) q4_asr_tinyasr_close(tctx);
+        CHECK(r_big == Q4_AUD_ERR_FORMAT && tctx == NULL,
+              "#470-2: TinyASR rejects weight dimension N > 16384 fail-closed on open");
+    }
+
+    /* 20c. [470-5] TinyASR audio duration guard rejects >4h audio cleanly in f32 & pcm16 paths */
+    CHECK(build_mini_tinyasr_q4aud(p_valid_t, 2u), "Build valid synthetic TinyASR pack for #470 duration test");
+    {
+        q4_asr_tinyasr_ctx_t *tctx = NULL;
+        char err[256] = {0};
+        int ro = q4_asr_tinyasr_open(p_valid_t, true, 2, &tctx, err, sizeof(err));
+        float dummy_f[4] = {0.0f};
+        int16_t dummy_i[4] = {0};
+        q4_asr_result_t rf, ri;
+        memset(&rf, 0, sizeof(rf));
+        memset(&ri, 0, sizeof(ri));
+        const size_t over_4h_16k = (size_t)14400u * 16000u + 1u;
+        int rc_f = (ro == Q4_AUD_OK && tctx)
+                 ? q4_asr_tinyasr_transcribe_f32(tctx, dummy_f, over_4h_16k, 16000u, "ar", &rf)
+                 : Q4_AUD_OK;
+        int rc_i = (ro == Q4_AUD_OK && tctx)
+                 ? q4_asr_tinyasr_transcribe_pcm16(tctx, dummy_i, over_4h_16k, 16000u, "ar", &ri)
+                 : Q4_AUD_OK;
+        q4_asr_result_free(&rf);
+        q4_asr_result_free(&ri);
+        if (tctx) q4_asr_tinyasr_close(tctx);
+        CHECK(ro == Q4_AUD_OK && rc_f == Q4_AUD_ERR_ARG && rc_i == Q4_AUD_ERR_ARG,
+              "#470-5: TinyASR f32/pcm16 reject >4h audio fail-closed without overflow or allocation");
+    }
+
+    unlink(p_coh);
+    unlink(p_bigff);
+    unlink(p_valid_t);
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -5181,6 +5257,7 @@ int main(void) {
     test_v422_e6_audio_hardening();
     test_v50_multimodal_voice_hotwords_partials_timestamps();
     test_v50_redteam_r2_multimodal_audio_fixes();
+    test_v50_issue_470_audio_hardening();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
