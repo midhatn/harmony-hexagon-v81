@@ -85,6 +85,7 @@ upstream licenses listed below.
    - Source:   https://github.com/midhatn/harmony-hexagon-v81 (Apache-2.0)
                https://github.com/midhatn/harmony-android (Apache-2.0)
                https://github.com/midhatn/harmony_mcp (MIT)
+               https://huggingface.co/MidhatN/Harmony-v5 (Official v5.0 Hub)
                https://huggingface.co/MidhatN/Harmony-v4 (Official v4.1.0 Hub)
                https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81 (Legacy v3 Hub)
    - Author:   MidhatN / Harmony Project Contributors
