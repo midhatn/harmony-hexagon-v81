@@ -1019,19 +1019,18 @@ static int taef2_pool_init(taef2_pool_t *p, uint32_t max_K) {
     if (pthread_mutex_init(&p->mu, NULL) != 0) return Q4_IMG_OK;
     p->mutex_init = true;
     if (pthread_cond_init(&p->cv_work, NULL) != 0) {
-        taef2_pool_destroy(p);
-        /* Fallback cleanly to single-thread with tid=0 scratch. */
-        p->col_bufs[0] = (float *)malloc(p->col_cap_floats * sizeof(float));
-        if (!p->col_bufs[0]) return Q4_IMG_ERR_OOM;
-        p->n_threads = 1u;
+        pthread_mutex_destroy(&p->mu);
+        p->mutex_init = false;
+        /* Keep tid=0 col_bufs[0] & col_cap_floats intact for single-thread fallback. */
         return Q4_IMG_OK;
     }
     p->cv_work_init = true;
     if (pthread_cond_init(&p->cv_done, NULL) != 0) {
-        taef2_pool_destroy(p);
-        p->col_bufs[0] = (float *)malloc(p->col_cap_floats * sizeof(float));
-        if (!p->col_bufs[0]) return Q4_IMG_ERR_OOM;
-        p->n_threads = 1u;
+        pthread_cond_destroy(&p->cv_work);
+        p->cv_work_init = false;
+        pthread_mutex_destroy(&p->mu);
+        p->mutex_init = false;
+        /* Keep tid=0 col_bufs[0] & col_cap_floats intact for single-thread fallback. */
         return Q4_IMG_OK;
     }
     p->cv_done_init = true;
