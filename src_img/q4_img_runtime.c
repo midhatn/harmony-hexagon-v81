@@ -1497,18 +1497,46 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         }
     }
 
-    q4_img_file_t *taef2_file = NULL;
-    if (rc == Q4_IMG_OK && req->progress_cb && req->taef2_path && req->taef2_path[0]) {
-        if (q4_img_file_open(req->taef2_path, true, false, &taef2_file, NULL, 0u) != Q4_IMG_OK ||
-            !q4_img_taef2_file_valid(taef2_file)) {
-            q4_img_file_close(taef2_file);
-            taef2_file = NULL;
-        }
-    }
-
     const uint32_t total_active_steps = (sched.active_steps > start_step_idx)
                                       ? (sched.active_steps - start_step_idx)
                                       : (sched.cfg.num_steps - start_step_idx);
+
+    /* Load & pre-pack TAEF2 weights + persistent worker pool ONCE per generation
+     * (skips final step where full VAE runs immediately next, and gates CPU TAEF2
+     * to <= 512px by default to prevent multi-second 1024px preview stalls;
+     * HARMONY_IMG_TAEF2_MAX_PX=0 cleanly disables TAEF2 previews). */
+    uint32_t taef2_max_px = Q4_TAEF2_LIVE_PREVIEW_MAX_SIDE_PX;
+    {
+        const char *tmax_env = getenv("HARMONY_IMG_TAEF2_MAX_PX");
+        if (tmax_env && tmax_env[0] != '\0') {
+            errno = 0;
+            char *endp = NULL;
+            long v = strtol(tmax_env, &endp, 10);
+            if (errno == 0 && endp != tmax_env && *endp == '\0' &&
+                (v == 0L || (v >= 64L && v <= 4096L))) {
+                taef2_max_px = (uint32_t)v;
+            }
+        }
+    }
+    const uint32_t taef2_out_w = w_lat * 16u;
+    const uint32_t taef2_out_h = h_lat * 16u;
+    const bool taef2_res_ok = (taef2_max_px > 0u &&
+                               taef2_out_w <= taef2_max_px &&
+                               taef2_out_h <= taef2_max_px);
+    q4_img_taef2_ctx_t *taef2_ctx = NULL;
+    if (rc == Q4_IMG_OK && req->progress_cb && taef2_res_ok && total_active_steps > 1u &&
+        req->taef2_path && req->taef2_path[0]) {
+        q4_img_file_t *taef2_file = NULL;
+        if (q4_img_file_open(req->taef2_path, true, false, &taef2_file, NULL, 0u) == Q4_IMG_OK &&
+            q4_img_taef2_file_valid(taef2_file)) {
+            if (q4_img_taef2_ctx_create(taef2_file, &taef2_ctx) != Q4_IMG_OK) {
+                taef2_ctx = NULL;
+            }
+        }
+        /* All 79 tensors are pre-packed inside taef2_ctx; release FD immediately. */
+        q4_img_file_close(taef2_file);
+    }
+
     for (uint32_t step = start_step_idx; step < sched.cfg.num_steps && rc == Q4_IMG_OK; step++) {
         if (fabsf(sched.sigmas[step + 1u] - sched.sigmas[step]) < 1e-7f) {
             continue;
@@ -1561,11 +1589,12 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
             uint32_t pw = 0u, ph = 0u;
             const uint8_t *pptr = NULL;
             uint8_t *taef2_rgb = NULL;
-            if (taef2_file) {
+            /* Skip TAEF2 on the final step (full VAE decodes the final image immediately next). */
+            if (taef2_ctx && steps_done < total_active_steps) {
                 /* DiffusersTAEF2Wrapper uses identity BN on FLUX.2 DiT latents -> NULL BN. */
-                if (q4_img_taef2_decode_flux2_latent_rgb_u8(taef2_file, NULL, x0_hat_chw,
-                                                            h_lat, w_lat, true, 256u,
-                                                            &taef2_rgb, &pw, &ph) == Q4_IMG_OK &&
+                if (q4_img_taef2_ctx_decode_flux2_latent_rgb_u8(taef2_ctx, NULL, x0_hat_chw,
+                                                                h_lat, w_lat, true, 256u,
+                                                                &taef2_rgb, &pw, &ph) == Q4_IMG_OK &&
                     taef2_rgb && pw > 0u && ph > 0u) {
                     pptr = taef2_rgb;
                     prev_emitted++;
@@ -1613,8 +1642,8 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         }
     }
 
-    q4_img_file_close(taef2_file);
-    taef2_file = NULL;
+    q4_img_taef2_ctx_destroy(taef2_ctx);
+    taef2_ctx = NULL;
 
     q4_img_stream_stats_t dit_st;
     q4_img_flux2_dit_get_stream_stats(fdit, &dit_st);

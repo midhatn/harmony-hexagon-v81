@@ -30,8 +30,44 @@
 extern "C" {
 #endif
 
+/* Maximum output side (px) for synchronous CPU TAEF2 live step previews before
+ * falling back to sub-millisecond linear preview_proj (overridable via
+ * HARMONY_IMG_TAEF2_MAX_PX; prevents ~6+ s/step CPU stalls at 1024x1024). */
+#define Q4_TAEF2_LIVE_PREVIEW_MAX_SIDE_PX 512u
+
+/* Opaque reusable TAEF2 context holding pre-packed FP32 weights + persistent
+ * worker threadpool + per-thread im2col scratch so multi-step FLUX.2 live
+ * previews incur 0 disk reloads and 0 per-layer pthread spawns. */
+typedef struct q4_img_taef2_ctx q4_img_taef2_ctx_t;
+
 /* Fail-closed structural validation of a Q4_IMG_ARCH_VAE_TAEF2 (24) .q4img container. */
 bool q4_img_taef2_file_valid(const q4_img_file_t *f);
+
+/* Load & pre-pack TAEF2 weights once and initialize persistent worker pool. */
+int  q4_img_taef2_ctx_create(const q4_img_file_t *taef2_file,
+                             q4_img_taef2_ctx_t **out_ctx);
+
+/* Destroy reusable TAEF2 context (joins worker pool and frees all buffers). */
+void q4_img_taef2_ctx_destroy(q4_img_taef2_ctx_t *ctx);
+
+/* Reusable-context exact FP32 decode [32, h_lat, w_lat] -> [3, h_lat*8, w_lat*8]. */
+int  q4_img_taef2_ctx_decode_rgb_f32(q4_img_taef2_ctx_t *ctx,
+                                     const float *lat32_chw,
+                                     uint32_t h_lat,
+                                     uint32_t w_lat,
+                                     float *out_rgb_f32);
+
+/* Reusable-context FLUX.2 latent -> HWC RGB u8 decode (caller free(*out_rgb_u8)). */
+int  q4_img_taef2_ctx_decode_flux2_latent_rgb_u8(q4_img_taef2_ctx_t *ctx,
+                                                 const q4_img_file_t *flux2_vae_bn_opt,
+                                                 const float *latents_chw,
+                                                 uint32_t h_lat,
+                                                 uint32_t w_lat,
+                                                 bool apply_bn_unpatchify,
+                                                 uint32_t max_side_px,
+                                                 uint8_t **out_rgb_u8,
+                                                 uint32_t *out_w,
+                                                 uint32_t *out_h);
 
 /* Exact FP32 decode of an unpatchified 32-channel latent [32, h_lat, w_lat] ->
  * [3, h_lat * 8, w_lat * 8] CHW FP32 RGB (raw network output before [0, 1] u8 clamp).

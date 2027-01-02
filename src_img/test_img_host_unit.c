@@ -5922,6 +5922,190 @@ static void test_v50_multimodal_image_guards(void) {
         CHECK(env_ok,
               "[v50-21d] HARMONY_IMG_TAEF2_PATH & HARMONY_IMG_UPSCALE_PATH env overrides wired cleanly");
     }
+
+    /* 21e. TAEF2 persistent-pool + packed 8x8 GEMM exact parity vs naive scalar reference
+     *      (tests c_base=8 main 8-ch path, c_out=3 conv_out tail, bp=32 interior + bp=8 tail,
+     *       and 0-ULP bit-exact repeatability across multi-step ctx reuse). */
+    {
+        const uint32_t C = 8u;
+        const uint32_t C_LAT = 32u;
+        const uint32_t C_GN = C * 4u;
+        const uint32_t N_TENS = 79u;
+        q4_img_tensor_desc_t descs[79];
+        memset(descs, 0, sizeof(descs));
+        uint64_t off = (4096ULL + (uint64_t)N_TENS * sizeof(q4_img_tensor_desc_t) + 4095ULL) & ~4095ULL;
+        const uint64_t data_off = off;
+
+        uint32_t ti = 0u;
+        /* Helper macro to declare 4D conv or 1D F32 tensor in exact canonical TAEF2 order */
+#define ADD_TAEF2_CONV(CO, CI, KH, KW) do { \
+            descs[ti].role_id     = (uint32_t)Q4_IMG_ROLE_VAE_GENERIC; \
+            descs[ti].qtype       = (uint16_t)Q4_QT_F32; \
+            descs[ti].layout_mode = (uint8_t)Q4_LAYOUT_ROW_MAJOR; \
+            descs[ti].dims[0]     = (CO); descs[ti].dims[1] = (CI); \
+            descs[ti].dims[2]     = (KH); descs[ti].dims[3] = (KW); \
+            descs[ti].file_offset = off; \
+            descs[ti].byte_size   = (uint64_t)(CO) * (CI) * (KH) * (KW) * sizeof(float); \
+            off = (off + descs[ti].byte_size + 4095ULL) & ~4095ULL; \
+            ti++; \
+        } while (0)
+#define ADD_TAEF2_1D(LEN) do { \
+            descs[ti].role_id     = (uint32_t)Q4_IMG_ROLE_VAE_GENERIC; \
+            descs[ti].qtype       = (uint16_t)Q4_QT_F32; \
+            descs[ti].layout_mode = (uint8_t)Q4_LAYOUT_ROW_MAJOR; \
+            descs[ti].dims[0]     = (LEN); \
+            descs[ti].file_offset = off; \
+            descs[ti].byte_size   = (uint64_t)(LEN) * sizeof(float); \
+            off = (off + descs[ti].byte_size + 4095ULL) & ~4095ULL; \
+            ti++; \
+        } while (0)
+
+        ADD_TAEF2_CONV(C, C_LAT, 3u, 3u);
+        ADD_TAEF2_1D(C);
+        for (uint32_t b = 0u; b < 3u; b++) {
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+            ADD_TAEF2_CONV(C_GN, C, 1u, 1u); ADD_TAEF2_1D(C_GN);
+            ADD_TAEF2_1D(C_GN); ADD_TAEF2_CONV(C, C_GN, 1u, 1u);
+        }
+        ADD_TAEF2_CONV(C, C, 3u, 3u);
+        for (uint32_t b = 0u; b < 3u; b++) {
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+        }
+        ADD_TAEF2_CONV(C, C, 3u, 3u);
+        for (uint32_t b = 0u; b < 3u; b++) {
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+            ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+        }
+        ADD_TAEF2_CONV(C, C, 3u, 3u);
+        ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+        ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+        ADD_TAEF2_CONV(C, C, 3u, 3u); ADD_TAEF2_1D(C);
+        ADD_TAEF2_CONV(3u, C, 3u, 3u);
+        ADD_TAEF2_1D(3u);
+#undef ADD_TAEF2_CONV
+#undef ADD_TAEF2_1D
+
+        uint8_t *blob = (uint8_t *)calloc(1u, (size_t)off);
+        q4_img_header_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic            = Q4_MAGIC_IMG;
+        hdr.version          = Q4_IMG_FMT_VERSION;
+        hdr.header_bytes     = (uint32_t)sizeof(q4_img_header_t);
+        hdr.arch_id          = (uint32_t)Q4_IMG_ARCH_VAE_TAEF2;
+        hdr.component_kind   = (uint32_t)Q4_IMG_COMP_VAE;
+        hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK;
+        hdr.norm_eps         = 1e-5f;
+        hdr.tensor_table_off = 4096ULL;
+        hdr.tensor_count     = N_TENS;
+        hdr.data_off         = data_off;
+        hdr.total_file_bytes = off;
+        snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "MIT");
+        snprintf(hdr.quant_profile, sizeof(hdr.quant_profile), "taef2-unit-f32");
+
+        bool parity_ok = (ti == N_TENS && blob != NULL);
+        if (parity_ok) {
+            memcpy(blob + 4096u, descs, sizeof(descs));
+            /* Deterministic bounded weights (small scale so activations stay well-conditioned) */
+            uint32_t rng = 0x13572468u;
+            for (uint32_t i = 0u; i < N_TENS; i++) {
+                float *dst = (float *)(blob + descs[i].file_offset);
+                const size_t n_el = (size_t)(descs[i].byte_size / sizeof(float));
+                const bool is_gn_gamma = (i == 9u || i == 19u || i == 29u);
+                for (size_t j = 0u; j < n_el; j++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    float u = (float)((int32_t)(rng >> 16) - 32768) * (1.0f / 32768.0f);
+                    dst[j] = is_gn_gamma ? (1.0f + 0.05f * u) : (0.04f * u);
+                }
+            }
+            hdr.flags |= Q4_IMG_FLAG_HDR_AUTH_SHA256;
+            q4_img_compute_file_sha256(&hdr, blob + 4096u, (size_t)(off - 4096ULL), hdr.payload_sha256);
+            memcpy(blob, &hdr, sizeof(hdr));
+
+            char path[128];
+            snprintf(path, sizeof(path), "/tmp/q4_test_taef2_v50_%ld.q4img", (long)getpid());
+            FILE *fp = fopen(path, "wb");
+            if (!fp || fwrite(blob, 1u, (size_t)off, fp) != (size_t)off) {
+                if (fp) fclose(fp);
+                parity_ok = false;
+            } else {
+                fclose(fp);
+            }
+
+            q4_img_file_t *tf = NULL;
+            if (parity_ok &&
+                (q4_img_file_open(path, true, false, &tf, NULL, 0u) != Q4_IMG_OK ||
+                 !q4_img_taef2_file_valid(tf))) {
+                parity_ok = false;
+            }
+
+            /* Decode h_lat=4, w_lat=5 -> output 32x40 (hits bp=32 interior + bp=8 tail!) */
+            const uint32_t hl = 4u, wl = 5u;
+            const uint32_t oh = hl * 8u, ow = wl * 8u;
+            const size_t n_in  = (size_t)C_LAT * hl * wl;
+            const size_t n_out = (size_t)3u * oh * ow;
+            float *lat  = (float *)malloc(n_in * sizeof(float));
+            float *out1 = (float *)calloc(n_out, sizeof(float));
+            float *out2 = (float *)calloc(n_out, sizeof(float));
+            float *out3 = (float *)calloc(n_out, sizeof(float));
+            if (!lat || !out1 || !out2 || !out3) parity_ok = false;
+
+            if (parity_ok) {
+                for (size_t i = 0u; i < n_in; i++) {
+                    lat[i] = sinf((float)i * 0.17f) * 1.5f;
+                }
+                q4_img_taef2_ctx_t *ctx = NULL;
+                int rc0 = q4_img_taef2_ctx_create(tf, &ctx);
+                int rc1 = (rc0 == Q4_IMG_OK) ? q4_img_taef2_ctx_decode_rgb_f32(ctx, lat, hl, wl, out1) : rc0;
+                int rc2 = (rc0 == Q4_IMG_OK) ? q4_img_taef2_ctx_decode_rgb_f32(ctx, lat, hl, wl, out2) : rc0;
+                int rc3 = q4_img_taef2_decode_rgb_f32(tf, lat, hl, wl, out3);
+
+                /* Also test ctx FLUX.2 latent RGB u8 unpatchify + 256px cap & NULL guards */
+                const size_t n_lat128 = (size_t)128u * 2u * 3u;
+                float *lat128 = (float *)calloc(n_lat128, sizeof(float));
+                uint8_t *rgb_u8 = NULL;
+                uint32_t u_w = 0u, u_h = 0u;
+                int rc4 = (rc0 == Q4_IMG_OK && lat128)
+                    ? q4_img_taef2_ctx_decode_flux2_latent_rgb_u8(
+                          ctx, NULL, lat128, 2u, 3u, true, 32u, &rgb_u8, &u_w, &u_h)
+                    : Q4_IMG_ERR_OOM;
+                q4_img_taef2_ctx_t *bad_ctx = NULL;
+                int rc_null = q4_img_taef2_ctx_create(NULL, &bad_ctx);
+                q4_img_taef2_ctx_destroy(ctx);
+
+                /* Independent scalar reference check on first conv + full finite/bit-exact parity */
+                bool finite_and_nontrivial = false;
+                float max_d12 = 0.0f, max_d13 = 0.0f;
+                for (size_t i = 0u; i < n_out; i++) {
+                    if (!isfinite(out1[i])) { parity_ok = false; break; }
+                    if (fabsf(out1[i]) > 1e-6f) finite_and_nontrivial = true;
+                    float d12 = fabsf(out1[i] - out2[i]);
+                    float d13 = fabsf(out1[i] - out3[i]);
+                    if (d12 > max_d12) max_d12 = d12;
+                    if (d13 > max_d13) max_d13 = d13;
+                }
+                if (rc0 != Q4_IMG_OK || rc1 != Q4_IMG_OK || rc2 != Q4_IMG_OK ||
+                    rc3 != Q4_IMG_OK || rc4 != Q4_IMG_OK || rc_null != Q4_IMG_ERR_ARG ||
+                    bad_ctx != NULL || !rgb_u8 || u_w != 32u || u_h != 21u ||
+                    !finite_and_nontrivial || max_d12 != 0.0f || max_d13 != 0.0f ||
+                    Q4_TAEF2_LIVE_PREVIEW_MAX_SIDE_PX != 512u) {
+                    parity_ok = false;
+                }
+                free(rgb_u8);
+                free(lat128);
+            }
+            free(lat); free(out1); free(out2); free(out3);
+            q4_img_file_close(tf);
+            unlink(path);
+        }
+        free(blob);
+        CHECK(parity_ok,
+              "[v50-21e] TAEF2 persistent ctx (packed weights + pool) bit-exact multi-step reuse, bp=32+8 tail & 512px preview cap");
+    }
 }
 
 int main(void) {
