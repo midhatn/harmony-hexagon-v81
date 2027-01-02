@@ -1388,9 +1388,10 @@ int q4_ocr_recognize_and_export_pdf(q4_ocr_engine_t *eng,
     }
 
     /* For JPEG scans, embed original raw JPEG bytes verbatim (/DCTDecode, zero recompression!);
-     * for PNG scans, embed already-decoded RGBA directly (avoiding double PNG decode!). */
+     * pass w=0, h=0 so is_exact_raw_rgba never misclassifies a small JPEG whose length == 4*w*h.
+     * For PNG scans, embed already-decoded RGBA directly (avoiding double PNG decode!). */
     if (embed_orig_jpeg) {
-        rc = q4_ocr_export_searchable_pdf(&page, img_bytes, img_len, (int)w, (int)h, out_pdf_path);
+        rc = q4_ocr_export_searchable_pdf(&page, img_bytes, img_len, 0, 0, out_pdf_path);
     } else {
         rc = q4_ocr_export_searchable_pdf(&page, rgba, (size_t)w * (size_t)h * 4u,
                                           (int)w, (int)h, out_pdf_path);

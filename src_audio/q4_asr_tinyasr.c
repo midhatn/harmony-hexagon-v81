@@ -1178,7 +1178,23 @@ static bool tinyasr_extract_hint_hotwords(const char *lang_hint_opt,
     const char *end = strchr(hw, ';');
     size_t len = end ? (size_t)(end - hw) : strlen(hw);
     if (len == 0u) return false;
-    if (len >= hw_cap) len = hw_cap - 1u;
+    if (len >= hw_cap) {
+        size_t cut = hw_cap - 1u;
+        /* Never split mid UTF-8 multi-byte codepoint (e.g. 2-byte Arabic letters). */
+        while (cut > 0u && (((uint8_t)hw[cut]) & 0xC0u) == 0x80u) {
+            cut--;
+        }
+        /* Prefer trimming cleanly back to the last complete word delimiter if present. */
+        size_t delim = cut;
+        while (delim > 0u && hw[delim - 1u] != ',' && hw[delim - 1u] != '|') {
+            delim--;
+        }
+        if (delim > 0u) {
+            cut = delim - 1u;
+        }
+        len = cut;
+        if (len == 0u) return false;
+    }
     memcpy(out_hw, hw, len);
     out_hw[len] = '\0';
 
@@ -2171,12 +2187,16 @@ static int tinyasr_decode_greedy(const q4_asr_tinyasr_ctx_t *ctx,
         if (D > 0u) {
             tinyasr_lin_run(&ctx->join_dur, ds->j_h, ds->j_dur, 1u, 1);
             if (best == ctx->blank_id) {
-                uint32_t bd = 1u;
-                float md = ds->j_dur[1];
-                for (uint32_t k = 2u; k < D; k++) {
-                    if (ds->j_dur[k] > md) { md = ds->j_dur[k]; bd = k; }
+                if (D >= 2u) {
+                    uint32_t bd = 1u;
+                    float md = ds->j_dur[1];
+                    for (uint32_t k = 2u; k < D; k++) {
+                        if (ds->j_dur[k] > md) { md = ds->j_dur[k]; bd = k; }
+                    }
+                    d_step = bd;
+                } else {
+                    d_step = 1u;
                 }
-                d_step = bd;
                 run = 0u;
             } else {
                 uint32_t bd = 0u;
@@ -2792,42 +2812,33 @@ static int tinyasr_finalize_result(const tinyasr_word_t *ws, uint32_t nw,
  * 11. Public C11 API
  * ========================================================================= */
 
-int q4_asr_tinyasr_open(const char *q4aud_path,
-                        bool verify_sha256,
-                        int n_threads,
-                        q4_asr_tinyasr_ctx_t **out_ctx,
-                        char *err_buf,
-                        size_t err_cap) {
+int q4_asr_tinyasr_open_from_file(q4_audio_file_t *f,
+                                  int n_threads,
+                                  q4_asr_tinyasr_ctx_t **out_ctx,
+                                  char *err_buf,
+                                  size_t err_cap) {
     if (out_ctx) *out_ctx = NULL;
-    if (!q4aud_path || !out_ctx) {
+    if (!f || !out_ctx) {
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: invalid arguments");
         return Q4_AUD_ERR_ARG;
     }
 
-    q4_audio_file_t *f = NULL;
-    int rc = q4_aud_file_open(q4aud_path, verify_sha256, &f, err_buf, err_cap);
-    if (rc != Q4_AUD_OK) return rc;
-
     if (f->hdr.model_kind != (uint32_t)Q4_AUD_MODEL_TINYASR) {
-        q4_aud_file_close(f);
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: expected Q4_AUD_MODEL_TINYASR (11)");
         return Q4_AUD_ERR_FORMAT;
     }
     if (f->hdr.sample_rate != TINYASR_SR || f->hdr.n_mel_bins != TINYASR_MEL_BINS ||
         f->hdr.n_fft != TINYASR_FFT_LEN || f->hdr.hop_length != TINYASR_HOP_LEN) {
-        q4_aud_file_close(f);
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: unexpected front-end DSP parameters");
         return Q4_AUD_ERR_FORMAT;
     }
     if (!f->meta_json || !f->vocab_buf || f->vocab_len < 2u) {
-        q4_aud_file_close(f);
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: missing metadata JSON or vocab");
         return Q4_AUD_ERR_FORMAT;
     }
 
     q4_asr_tinyasr_ctx_t *ctx = (q4_asr_tinyasr_ctx_t *)calloc(1u, sizeof(*ctx));
     if (!ctx) {
-        q4_aud_file_close(f);
         return Q4_AUD_ERR_OOM;
     }
     ctx->file      = f;
@@ -2849,6 +2860,7 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
         !q4_aud_meta_get_u32(mj, "enc_out_dim", &ctx->enc_out_dim) ||
         !q4_aud_meta_get_u32(mj, "out_ds",      &ctx->out_ds)) {
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: missing required meta_json fields");
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -2870,9 +2882,10 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
         ctx->n_langs == 0u || ctx->n_langs > TINYASR_MAX_LANGS ||
         ctx->enc_out_dim < 4u || ctx->enc_out_dim > 4096u ||
         ctx->out_ds == 0u || ctx->out_ds > TINYASR_MAX_DS ||
-        ctx->n_durations > TINYASR_MAX_DUR ||
+        ctx->n_durations == 1u || ctx->n_durations > TINYASR_MAX_DUR ||
         (ctx->has_lstm && (ctx->lstm_hidden == 0u || ctx->lstm_hidden > 4096u))) {
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: out-of-range architecture dimensions");
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -2885,8 +2898,9 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
         }
     }
 
-    rc = tinyasr_fbank_init(&ctx->fbank);
+    int rc = tinyasr_fbank_init(&ctx->fbank);
     if (rc != Q4_AUD_OK) {
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return rc;
     }
@@ -2895,6 +2909,7 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
                                   &ctx->pieces, &ctx->n_pieces);
     if (rc != Q4_AUD_OK) {
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: invalid vocab JSON");
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return rc;
     }
@@ -2903,6 +2918,7 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
     uint32_t d0 = 0u;
     if (!q4_aud_meta_get_u32(mj, "s0.dim", &d0) || d0 < 4u || d0 > 4096u) {
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: invalid s0.dim");
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -2912,6 +2928,7 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
         tinyasr_get_lin(ctx, "emb.cn.pw1.w", "emb.cn.pw1.b", 0u, TINYASR_C3, &ctx->emb_cn_pw1, err_buf, err_cap) != Q4_AUD_OK ||
         tinyasr_get_lin(ctx, "emb.cn.pw2.w", "emb.cn.pw2.b", TINYASR_C3, ctx->emb_cn_pw1.N, &ctx->emb_cn_pw2, err_buf, err_cap) != Q4_AUD_OK ||
         tinyasr_get_lin(ctx, "emb.out.w", "emb.out.b", d0, TINYASR_FW * TINYASR_C3, &ctx->emb_out, err_buf, err_cap) != Q4_AUD_OK) {
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -2921,6 +2938,7 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
     const float *emb_ls = tinyasr_get_f32(ctx, "emb.norm.ls", 1u, err_buf, err_cap);
     ctx->lang_enc_w  = tinyasr_get_f32(ctx, "lang.enc.w",  (size_t)ctx->n_langs * d0, err_buf, err_cap);
     if (!ctx->emb_cn_dw_w || !ctx->emb_cn_dw_b || !ctx->emb_norm_b || !emb_ls || !ctx->lang_enc_w) {
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -2954,17 +2972,17 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
         if (st->ds > 1u) {
             snprintf(kbuf, sizeof(kbuf), "enc.s%u.down.b", s);
             const float *db = tinyasr_get_f32(ctx, kbuf, st->ds, err_buf, err_cap);
-            if (!db) { q4_asr_tinyasr_close(ctx); return Q4_AUD_ERR_FORMAT; }
+            if (!db) { ctx->file = NULL; q4_asr_tinyasr_close(ctx); return Q4_AUD_ERR_FORMAT; }
             memcpy(st->down_w, db, (size_t)st->ds * sizeof(float));
             tinyasr_softmax_inplace(st->down_w, st->ds);
 
             snprintf(kbuf, sizeof(kbuf), "enc.s%u.comb", s);
             st->combine = tinyasr_get_f32(ctx, kbuf, st->dim, err_buf, err_cap);
-            if (!st->combine) { q4_asr_tinyasr_close(ctx); return Q4_AUD_ERR_FORMAT; }
+            if (!st->combine) { ctx->file = NULL; q4_asr_tinyasr_close(ctx); return Q4_AUD_ERR_FORMAT; }
         }
 
         st->layers = (tinyasr_layer_t *)tinyasr_calloc_checked(st->n_layers, sizeof(tinyasr_layer_t));
-        if (!st->layers) { q4_asr_tinyasr_close(ctx); return Q4_AUD_ERR_OOM; }
+        if (!st->layers) { ctx->file = NULL; q4_asr_tinyasr_close(ctx); return Q4_AUD_ERR_OOM; }
 
         const uint32_t dim = st->dim;
         const uint32_t hid = (3u * dim) / 4u;
@@ -3041,6 +3059,7 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
 
     if (max_stack_dim != ctx->enc_out_dim) {
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: enc_out_dim mismatch with max stack dim");
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -3055,6 +3074,7 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
     if (!ctx->dec_emb_te || ctx->dec_emb_te->n_dims != 2u ||
         ctx->dec_emb_te->dims[0] != ctx->vocab_size || ctx->dec_emb_te->dims[1] != ctx->dec_dim) {
         tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: missing/bad dec.emb.w");
+        ctx->file = NULL;
         q4_asr_tinyasr_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -3094,8 +3114,32 @@ int q4_asr_tinyasr_open(const char *q4aud_path,
 bad_cfg:
     tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: invalid stack geometry in meta_json");
 bad_tensor:
+    ctx->file = NULL;
     q4_asr_tinyasr_close(ctx);
     return Q4_AUD_ERR_FORMAT;
+}
+
+int q4_asr_tinyasr_open(const char *q4aud_path,
+                        bool verify_sha256,
+                        int n_threads,
+                        q4_asr_tinyasr_ctx_t **out_ctx,
+                        char *err_buf,
+                        size_t err_cap) {
+    if (out_ctx) *out_ctx = NULL;
+    if (!q4aud_path || !out_ctx) {
+        tinyasr_set_err(err_buf, err_cap, "q4_asr_tinyasr_open: invalid arguments");
+        return Q4_AUD_ERR_ARG;
+    }
+
+    q4_audio_file_t *f = NULL;
+    int rc = q4_aud_file_open(q4aud_path, verify_sha256, &f, err_buf, err_cap);
+    if (rc != Q4_AUD_OK) return rc;
+
+    rc = q4_asr_tinyasr_open_from_file(f, n_threads, out_ctx, err_buf, err_cap);
+    if (rc != Q4_AUD_OK) {
+        q4_aud_file_close(f);
+    }
+    return rc;
 }
 
 void q4_asr_tinyasr_close(q4_asr_tinyasr_ctx_t *ctx) {
@@ -3197,7 +3241,7 @@ int q4_asr_tinyasr_transcribe_f32(q4_asr_tinyasr_ctx_t *ctx,
     tinyasr_ac_t *ctx_ac_snap = NULL;
     const tinyasr_ac_t *active_ac = NULL;
     {
-        char hw_buf[512];
+        char hw_buf[2048];
         float hw_score = TINYASR_AC_DEFAULT_BOOST;
         if (tinyasr_extract_hint_hotwords(lang_hint_opt, hw_buf, sizeof(hw_buf), &hw_score)) {
             if (tinyasr_ac_build(ctx->pieces, ctx->n_pieces, hw_buf, hw_score, &hint_ac) == Q4_AUD_OK && hint_ac) {

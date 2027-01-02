@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -123,7 +124,11 @@ int q4_asr_transcribe_pcm16(q4_asr_ctx_t *ctx, const int16_t *pcm16,
     (void)lang_hint_opt; (void)out_res;
     return Q4_AUD_ERR_ARG;
 }
-void q4_asr_result_free(q4_asr_result_t *res) { (void)res; }
+void q4_asr_result_free(q4_asr_result_t *res) {
+    if (!res) return;
+    free(res->text);
+    res->text = NULL;
+}
 int q4_smart_turn_open(const char *q4st_path, bool verify_sha256, int n_threads,
                        q4_smart_turn_ctx_t **out_ctx, char *err_buf, size_t err_cap) {
     (void)q4st_path; (void)verify_sha256; (void)n_threads;
@@ -152,10 +157,255 @@ int q4_smart_turn_score_pcm16(q4_smart_turn_ctx_t *ctx, const int16_t *pcm16_16k
     (void)ctx; (void)pcm16_16k; (void)n_samples; (void)threshold; (void)out_res;
     return Q4_DUPLEX_ERR_ARG;
 }
+size_t q4_smart_turn_trim_trailing_silence_f32(const float *pcm_16k,
+                                               size_t n_samples,
+                                               uint32_t keep_tail_ms,
+                                               float rms_thr) {
+    (void)pcm_16k; (void)keep_tail_ms; (void)rms_thr;
+    return n_samples;
+}
 int q4_aud_resample_linear(const float *in, size_t n_in, uint32_t sr_in,
                            uint32_t sr_out, float **out_pcm, size_t *out_len) {
     (void)in; (void)n_in; (void)sr_in; (void)sr_out; (void)out_pcm; (void)out_len;
     return Q4_AUD_ERR_ARG;
+}
+
+/* Mock ASR streaming state for nativeTranscribePcm16Streaming regression tests */
+typedef struct mock_asr_stream_s {
+    q4_asr_stream_cfg_t cfg;
+    size_t              fed_samples;
+} mock_asr_stream_t;
+
+static _Atomic int g_stream_begin_calls   = 0;
+static _Atomic int g_stream_feed_calls    = 0;
+static _Atomic int g_stream_finish_calls  = 0;
+static _Atomic int g_stream_destroy_calls = 0;
+
+void q4_asr_stream_cfg_default(q4_asr_stream_cfg_t *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->sample_rate = 16000u;
+    cfg->mode        = Q4_ASR_STREAM_MODE_CHUNKED;
+}
+int q4_asr_stream_begin(q4_asr_ctx_t *ctx, const q4_asr_stream_cfg_t *cfg_opt,
+                        q4_asr_stream_t **out_stream) {
+    (void)ctx;
+    if (!out_stream) return Q4_AUD_ERR_ARG;
+    mock_asr_stream_t *ms = (mock_asr_stream_t *)calloc(1u, sizeof(*ms));
+    if (!ms) return Q4_AUD_ERR_OOM;
+    if (cfg_opt) ms->cfg = *cfg_opt;
+    atomic_fetch_add_explicit(&g_stream_begin_calls, 1, memory_order_acq_rel);
+    *out_stream = (q4_asr_stream_t *)ms;
+    return Q4_AUD_OK;
+}
+int q4_asr_stream_feed_pcm16(q4_asr_stream_t *st, const int16_t *pcm16, size_t n_samples) {
+    (void)pcm16;
+    mock_asr_stream_t *ms = (mock_asr_stream_t *)st;
+    if (!ms) return Q4_AUD_ERR_ARG;
+    ms->fed_samples += n_samples;
+    atomic_fetch_add_explicit(&g_stream_feed_calls, 1, memory_order_acq_rel);
+    if (ms->cfg.partial_cb) {
+        ms->cfg.partial_cb("partial_chunk", (uint32_t)((ms->fed_samples * 1000u) / 16000u),
+                           ms->cfg.partial_user);
+    }
+    return Q4_AUD_OK;
+}
+int q4_asr_stream_finish(q4_asr_stream_t *st, q4_asr_result_t *out_res,
+                         q4_asr_stream_stats_t *out_stats_opt) {
+    (void)st; (void)out_stats_opt;
+    atomic_fetch_add_explicit(&g_stream_finish_calls, 1, memory_order_acq_rel);
+    if (out_res) {
+        memset(out_res, 0, sizeof(*out_res));
+        out_res->text = strdup("final_ok");
+        snprintf(out_res->language, sizeof(out_res->language), "ar");
+    }
+    return Q4_AUD_OK;
+}
+void q4_asr_stream_destroy(q4_asr_stream_t *st) {
+    if (!st) return;
+    atomic_fetch_add_explicit(&g_stream_destroy_calls, 1, memory_order_acq_rel);
+    free(st);
+}
+
+/* Minimal mock JNIEnv for nativeTranscribePcm16Streaming callback-cancellation tests */
+typedef struct mock_jstr_s {
+    char  *utf8;
+    jchar *utf16;
+    jsize  len16;
+} mock_jstr_t;
+
+typedef struct mock_short_arr_s {
+    jshort *data;
+    jsize   len;
+} mock_short_arr_t;
+
+static jboolean g_mock_cb_return = JNI_TRUE;
+static int      g_mock_cb_calls  = 0;
+static int      g_mock_cb_finals = 0;
+
+static jboolean JNICALL mock_ExceptionCheck(JNIEnv *env) { (void)env; return JNI_FALSE; }
+static void JNICALL mock_ExceptionClear(JNIEnv *env) { (void)env; }
+static jstring JNICALL mock_NewString(JNIEnv *env, const jchar *unicode, jsize len) {
+    (void)env;
+    mock_jstr_t *s = (mock_jstr_t *)calloc(1u, sizeof(*s));
+    if (!s) return NULL;
+    s->len16 = len;
+    s->utf16 = (jchar *)malloc(((size_t)len + 1u) * sizeof(jchar));
+    s->utf8  = (char *)malloc((size_t)len + 1u);
+    if (!s->utf16 || !s->utf8) { free(s->utf16); free(s->utf8); free(s); return NULL; }
+    for (jsize i = 0; i < len; i++) {
+        s->utf16[i] = unicode[i];
+        s->utf8[i]  = (unicode[i] < 128u) ? (char)unicode[i] : '?';
+    }
+    s->utf16[len] = 0u;
+    s->utf8[len]  = '\0';
+    return (jstring)s;
+}
+static jsize JNICALL mock_GetStringLength(JNIEnv *env, jstring str) {
+    (void)env;
+    return str ? ((mock_jstr_t *)str)->len16 : 0;
+}
+static const jchar *JNICALL mock_GetStringChars(JNIEnv *env, jstring str, jboolean *isCopy) {
+    (void)env;
+    if (isCopy) *isCopy = JNI_FALSE;
+    return str ? ((mock_jstr_t *)str)->utf16 : NULL;
+}
+static void JNICALL mock_ReleaseStringChars(JNIEnv *env, jstring str, const jchar *chars) {
+    (void)env; (void)str; (void)chars;
+}
+static jsize JNICALL mock_GetArrayLength(JNIEnv *env, jarray arr) {
+    (void)env;
+    return arr ? ((mock_short_arr_t *)arr)->len : 0;
+}
+static jshort *JNICALL mock_GetShortArrayElements(JNIEnv *env, jshortArray arr, jboolean *isCopy) {
+    (void)env;
+    if (isCopy) *isCopy = JNI_FALSE;
+    return arr ? ((mock_short_arr_t *)arr)->data : NULL;
+}
+static void JNICALL mock_ReleaseShortArrayElements(JNIEnv *env, jshortArray arr, jshort *elems, jint mode) {
+    (void)env; (void)arr; (void)elems; (void)mode;
+}
+static jclass JNICALL mock_GetObjectClass(JNIEnv *env, jobject obj) {
+    (void)env;
+    return (jclass)obj;
+}
+static jmethodID JNICALL mock_GetMethodID(JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env; (void)cls; (void)name; (void)sig;
+    return (jmethodID)(uintptr_t)0x1u;
+}
+static void JNICALL mock_DeleteLocalRef(JNIEnv *env, jobject ref) {
+    (void)env;
+    /* Only free heap-allocated mock_jstr_t objects (not stack-allocated dummy cb objects). */
+    if (ref && ref != (jobject)(uintptr_t)0xCAFEu) {
+        mock_jstr_t *s = (mock_jstr_t *)ref;
+        free(s->utf16);
+        free(s->utf8);
+        free(s);
+    }
+}
+static jboolean JNICALL mock_CallBooleanMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env; (void)obj; (void)mid;
+    va_list ap;
+    va_start(ap, mid);
+    jstring jtxt = va_arg(ap, jstring);
+    int is_final = va_arg(ap, int);
+    va_end(ap);
+    (void)jtxt;
+    g_mock_cb_calls++;
+    if (is_final) g_mock_cb_finals++;
+    return g_mock_cb_return;
+}
+
+static void free_mock_jstr(jstring s) {
+    if (!s) return;
+    mock_jstr_t *ms = (mock_jstr_t *)s;
+    free(ms->utf16);
+    free(ms->utf8);
+    free(ms);
+}
+
+static void test_native_transcribe_pcm16_streaming_cancel(void) {
+    printf("--- [Audio JNI Lane R2 #1] nativeTranscribePcm16Streaming callback cancellation ---\n");
+    struct JNINativeInterface_ vtbl;
+    memset(&vtbl, 0, sizeof(vtbl));
+    vtbl.ExceptionCheck           = mock_ExceptionCheck;
+    vtbl.ExceptionClear           = mock_ExceptionClear;
+    vtbl.NewString                = mock_NewString;
+    vtbl.GetStringLength          = mock_GetStringLength;
+    vtbl.GetStringChars           = mock_GetStringChars;
+    vtbl.ReleaseStringChars       = mock_ReleaseStringChars;
+    vtbl.GetArrayLength           = mock_GetArrayLength;
+    vtbl.GetShortArrayElements    = mock_GetShortArrayElements;
+    vtbl.ReleaseShortArrayElements= mock_ReleaseShortArrayElements;
+    vtbl.GetObjectClass           = mock_GetObjectClass;
+    vtbl.GetMethodID              = mock_GetMethodID;
+    vtbl.DeleteLocalRef           = mock_DeleteLocalRef;
+    vtbl.CallBooleanMethod        = mock_CallBooleanMethod;
+    JNIEnv env_val = &vtbl;
+    JNIEnv *env = &env_val;
+
+    /* Prepare engine with non-NULL asr pointer & 1.0s PCM16 array (4 x 250ms chunks) */
+    int dummy_asr = 1;
+    g_dummy_audio_eng.asr = (q4_asr_ctx_t *)&dummy_asr;
+    jlong h = aud_jni_register(&g_dummy_audio_eng, false);
+    CHECK(h > 0, "register handle for streaming cancel test");
+
+    jshort pcm[16000];
+    memset(pcm, 0, sizeof(pcm));
+    mock_short_arr_t arr = { pcm, 16000 };
+    jobject dummy_cb = (jobject)(uintptr_t)0xCAFEu;
+
+    /* Case 1: Callback returns JNI_FALSE -> MUST stop feeding, skip finish(), return cancelled JSON */
+    atomic_store(&g_stream_begin_calls, 0);
+    atomic_store(&g_stream_feed_calls, 0);
+    atomic_store(&g_stream_finish_calls, 0);
+    atomic_store(&g_stream_destroy_calls, 0);
+    g_mock_cb_return = JNI_FALSE;
+    g_mock_cb_calls  = 0;
+    g_mock_cb_finals = 0;
+
+    jstring jcancel = Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16Streaming(
+        env, NULL, h, (jshortArray)&arr, 16000, NULL, 250, dummy_cb);
+    mock_jstr_t *rc = (mock_jstr_t *)jcancel;
+    CHECK(rc != NULL && rc->utf8 != NULL &&
+          strstr(rc->utf8, "\"ok\":false") != NULL &&
+          strstr(rc->utf8, "\"error\":\"cancelled\"") != NULL &&
+          strstr(rc->utf8, "\"cancelled\":true") != NULL,
+          "cancelled streaming ASR returns ok:false + error:cancelled + cancelled:true");
+    CHECK(atomic_load(&g_stream_begin_calls) == 1 &&
+          atomic_load(&g_stream_feed_calls) == 1 &&
+          atomic_load(&g_stream_finish_calls) == 0 &&
+          atomic_load(&g_stream_destroy_calls) == 1 &&
+          g_mock_cb_finals == 0,
+          "cancelled streaming ASR stops after 1st chunk, skips finish(), emits no final cb, and destroys stream");
+    free_mock_jstr(jcancel);
+
+    /* Case 2: Callback returns JNI_TRUE -> completes all chunks, runs finish(), returns ok:true */
+    atomic_store(&g_stream_begin_calls, 0);
+    atomic_store(&g_stream_feed_calls, 0);
+    atomic_store(&g_stream_finish_calls, 0);
+    atomic_store(&g_stream_destroy_calls, 0);
+    g_mock_cb_return = JNI_TRUE;
+    g_mock_cb_calls  = 0;
+    g_mock_cb_finals = 0;
+
+    jstring jok = Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16Streaming(
+        env, NULL, h, (jshortArray)&arr, 16000, NULL, 250, dummy_cb);
+    mock_jstr_t *ro = (mock_jstr_t *)jok;
+    CHECK(ro != NULL && ro->utf8 != NULL &&
+          strstr(ro->utf8, "\"ok\":true") != NULL &&
+          strstr(ro->utf8, "final_ok") != NULL &&
+          atomic_load(&g_stream_feed_calls) == 4 &&
+          atomic_load(&g_stream_finish_calls) == 1 &&
+          atomic_load(&g_stream_destroy_calls) == 1 &&
+          g_mock_cb_finals == 1,
+          "non-cancelled streaming ASR feeds all chunks, runs finish(), emits final cb, and returns ok:true");
+    free_mock_jstr(jok);
+
+    /* Cleanly close handle (disable delay for fast test teardown) */
+    atomic_store(&g_close_delay_ms, 0);
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeClose(NULL, NULL, h);
+    g_dummy_audio_eng.asr = NULL;
 }
 
 typedef struct close_race_arg_s {
@@ -310,6 +560,7 @@ int main(void) {
     test_aud_jni_concurrent_close();
     test_st_jni_concurrent_close();
     test_jbuf_append_overflow();
+    test_native_transcribe_pcm16_streaming_cancel();
     printf("\n=== test_v422_e4_jni_close (AUDIO): %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

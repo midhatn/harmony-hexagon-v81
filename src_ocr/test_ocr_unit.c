@@ -5604,6 +5604,50 @@ static void test_v422_e6_ocr_hardening(void) {
         CHECK(r_dir == Q4_OCR_ERR_FORMAT && r_lnk == Q4_OCR_ERR_IO && lm == NULL,
               "#368[10] q4_ocr_charlm6_load_file rejects directories (!S_ISREG) & symlinks (O_NOFOLLOW)");
     }
+    /* 4m-11. R2 #12: Small JPEG whose byte length == 4*w*h MUST still embed as /DCTDecode (NOT raw RGBA!) */
+    {
+        char p_mod[256], p_pdf[256];
+        snprintf(p_mod, sizeof(p_mod), "/tmp/q4ocr_r2_jpg256_%ld.q4ocr", (long)getpid());
+        snprintf(p_pdf, sizeof(p_pdf), "/tmp/q4ocr_r2_jpg256_%ld.pdf",   (long)getpid());
+        synth_q4ocr_cfg_t cfg = { false, 4u, 1u, 1.0f, false, 0 };
+        q4_ocr_engine_t *eng = NULL;
+        bool ok_setup = write_synth_q4ocr(p_mod, &cfg) && (q4_ocr_init(p_mod, 1, &eng) == Q4_OCR_OK) && eng;
+
+        uint8_t base_jpg[256];
+        const uint8_t sof_ids[3] = { 1u, 2u, 3u };
+        const uint8_t hv[3]      = { 0x11u, 0x11u, 0x11u };
+        const int32_t dcs[3]     = { 0, 0, 0 };
+        const size_t base_len = build_test_jpeg_8x8(base_jpg, 0xC0u, 3u, sof_ids, hv, sof_ids, dcs);
+
+        /* Pad 8x8 JPEG with a valid COM (0xFF 0xFE) marker so exact length == 8 * 8 * 4 == 256 bytes! */
+        uint8_t jpg256[256];
+        bool ok_pad = (base_len >= 4u && base_len + 4u <= 256u);
+        if (ok_pad) {
+            const size_t pad_bytes = 256u - base_len; /* >= 4 */
+            const uint16_t com_len = (uint16_t)(pad_bytes - 2u);
+            jpg256[0] = base_jpg[0];
+            jpg256[1] = base_jpg[1];
+            jpg256[2] = 0xFFu;
+            jpg256[3] = 0xFEu;
+            jpg256[4] = (uint8_t)(com_len >> 8);
+            jpg256[5] = (uint8_t)(com_len & 0xFFu);
+            memset(jpg256 + 6u, 0, pad_bytes - 4u);
+            memcpy(jpg256 + 2u + pad_bytes, base_jpg + 2u, base_len - 2u);
+        }
+
+        int rc_pdf = (ok_setup && ok_pad)
+                   ? q4_ocr_recognize_and_export_pdf(eng, jpg256, sizeof(jpg256), false, p_pdf)
+                   : Q4_OCR_ERR_FORMAT;
+        size_t pdf_len = 0u;
+        uint8_t *pdf = (rc_pdf == Q4_OCR_OK) ? read_file_all_bytes(p_pdf, &pdf_len) : NULL;
+        const bool is_dct = (pdf != NULL && mem_find_str(pdf, pdf_len, "/Filter /DCTDecode", NULL));
+        free(pdf);
+        if (eng) q4_ocr_destroy(eng);
+        (void)unlink(p_pdf);
+        (void)unlink(p_mod);
+        CHECK(ok_setup && ok_pad && rc_pdf == Q4_OCR_OK && is_dct,
+              "R2 #12: small 8x8 JPEG with exact 256B == 4*w*h embeds verbatim via /DCTDecode (not raw RGBA)");
+    }
 }
 
 int main(void) {

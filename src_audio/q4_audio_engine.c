@@ -75,11 +75,12 @@ int q4_asr_open(const char *q4aud_path, bool verify_sha256, int n_threads,
     ctx->n_threads   = (n_threads > 0) ? n_threads : 4;
 
     if (ctx->model_kind == (uint32_t)Q4_AUD_MODEL_TINYASR) {
-        /* Header & payload SHA-256 already verified by q4_aud_file_open above. */
-        q4_aud_file_close(f);
-        f = NULL;
-        rc = q4_asr_tinyasr_open(q4aud_path, false, ctx->n_threads, &ctx->tinyasr, err_buf, err_cap);
+        /* Transfer ownership of already-verified file handle directly (zero TOCTOU re-open). */
+        ctx->file = f;
+        rc = q4_asr_tinyasr_open_from_file(f, ctx->n_threads, &ctx->tinyasr, err_buf, err_cap);
         if (rc != Q4_AUD_OK) {
+            ctx->file = NULL;
+            q4_aud_file_close(f);
             free(ctx);
             return rc;
         }
@@ -428,7 +429,7 @@ struct q4_asr_stream_s {
     q4_asr_ctx_t            *ctx;
     q4_asr_cohere2_stream_t *coh2_stream;
     q4_asr_stream_cfg_t      cfg;
-    char                     lang_hint_buf[512];
+    char                     lang_hint_buf[2048];
     bool                     has_lang_hint;
     int16_t                 *pcm16_buf;
     size_t                   pcm16_len;
@@ -749,7 +750,7 @@ int q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
                      "\"native_loaded\":true,\"backend\":\"%s\",\"abi\":\"%s\","
                      "\"neon\":%s,\"sdot\":%s,\"i8mm\":%s,\"svei8mm\":%s,\"q5_0_4x4\":true,\"fitq4_fwht64\":true,\"threads\":%d,"
                      "\"asr_ready\":%s,\"tts_ready\":false,"
-                     "\"full_duplex_vad\":true,\"jni_exports\":14,"
+                     "\"full_duplex_vad\":true,\"jni_exports\":15,"
                      "\"supertonic3\":false,\"smart_turn_v3\":true,\"eager_duplex\":true,"
                      "\"streaming_asr\":true,\"timestamped_segments\":true,"
                      "\"sample_rate_asr\":16000,\"aec_matched_rate\":16000,"

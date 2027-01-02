@@ -31,6 +31,15 @@ int  q4_asr_tinyasr_open(const char *q4aud_path,
                          char *err_buf,
                          size_t err_cap);
 
+/* Open TinyASR from an already-opened (and SHA-256 verified) Q4AU file handle,
+ * eliminating TOCTOU re-open windows. On Q4_AUD_OK, *out_ctx takes ownership of f
+ * (closed by q4_asr_tinyasr_close); on error, caller retains ownership of f. */
+int  q4_asr_tinyasr_open_from_file(q4_audio_file_t *f,
+                                   int n_threads,
+                                   q4_asr_tinyasr_ctx_t **out_ctx,
+                                   char *err_buf,
+                                   size_t err_cap);
+
 void q4_asr_tinyasr_close(q4_asr_tinyasr_ctx_t *ctx);
 
 /* Configure persistent Aho-Corasick context-phrase / hotword biasing (#208).
