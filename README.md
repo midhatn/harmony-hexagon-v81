@@ -438,7 +438,8 @@ python3 .agents/skills/inference-optimisation/scripts/ceiling.py \
 
 ## Research & References
 
-- **NDGuard:** Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal, Aryama V Murthy, Priyesh Shukla. *NDGuard: Detecting and Fixing LLM Inference Nondeterminism on Edge NPUs.* `arXiv:2612.40881` (2026). [`https://github.com/Shub-amG-upta/ndguard`](https://github.com/Shub-amG-upta/ndguard) (`MIT`) — cited for Harmony's clean-room single-owner Hexagon NPU lease guard (`NdGuardNpuLease.kt`) and thermal/contention isolation.
+- **FITQ 2.0 (`Morrowmake/fitq`):** [`https://github.com/Morrowmake/fitq`](https://github.com/Morrowmake/fitq) (commit `06529180b5362799fbd9252a6b619152e55c26aa`, `Apache-2.0` code & CUDA encoders / `CC-BY-4.0` `FORMAT.md`; upstream `NOTICE` acknowledges `mattbelli/ds41-flash-3x80gb`) — foundational quantization codec and `FORMAT.md v2.0.7` specification powering Harmony's Hexagon `v85`/`v81`/`v79` `FITQ 2.0` kernels and `hw_quant/v7/` toolchain.
+- **NDGuard:** Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal, Aryama V Murthy, Priyesh Shukla. *NDGuard: Detecting and Fixing LLM Inference Nondeterminism on Edge NPUs.* `arXiv:2612.40881` (2026). [`https://github.com/Shub-amG-upta/ndguard`](https://github.com/Shub-amG-upta/ndguard) (`MIT`) — cited for Harmony's clean-room Hexagon NPU thermal/contention isolation and single-model HMX repeatability verification (zero vendored code).
 
 ---
 

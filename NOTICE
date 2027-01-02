@@ -220,8 +220,8 @@ zero copied third-party code, zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code):
   exponent-bias auditing (https://github.com/midhatn/voltasm)
 - NDGuard (Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal,
   Aryama V Murthy, Priyesh Shukla, arXiv:2612.40881, 2026,
-  https://github.com/Shub-amG-upta/ndguard, MIT) — clean-room single-owner
-  Hexagon NPU lease guard (NdGuardNpuLease.kt) & thermal/contention isolation
+  https://github.com/Shub-amG-upta/ndguard, MIT) — clean-room Hexagon NPU
+  thermal/contention isolation & single-model HMX repeatability verification
   inspiration (zero vendored code)
 - Snapdragon 8 Elite Gen 5 (SM8850) Hexagon v81 HVX / Deep-HMX public SDK
   interfaces (Hexagon SDK 6.7.0.0)
