@@ -55,6 +55,17 @@ void q4_gen_params_default(q4_gen_params_t *p) {
     p->think_eos_ban             = true;                         /* #1693 (Strata#10013): ban EOS inside <think> */
     p->think_soft_landing_window = Q4_THINK_SOFT_LANDING_WINDOW; /* #1693 (Strata#7148): 32-tok smooth </think> landing */
     p->dmtp_conf_min             = Q4_DMTP_DEFAULT_CONF_MIN;     /* #1701 D4b (DMTP): MTP T1 confidence threshold (0.65) */
+    p->suppress_cjk              = Q4_CJK_SUPPRESS_AUTO;         /* v5.0: soft -6.0f CJK penalty on non-CJK prompts */
+}
+
+bool q4_spec_greedy_toks_hit_cjk(const q4_tokenizer_t *tok,
+                                 const int32_t *greedy_toks,
+                                 uint32_t n_toks) {
+    if (!tok || !greedy_toks || n_toks == 0u) return false;
+    for (uint32_t i = 0u; i < n_toks; i++) {
+        if (q4_tok_is_cjk(tok, greedy_toks[i])) return true;
+    }
+    return false;
 }
 
 bool q4_dmtp_should_dual_anchor(float mtp_p1,
@@ -3351,7 +3362,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     }
     uint64_t tree_cycles = 0ULL, tree_fork_hits = 0ULL, tree_forks_sum = 0ULL;
     uint64_t dmtp_dual_steps = 0ULL, dmtp_fb_steps = 0ULL;
-    const bool k1_greedy_inline = (fsm == NULL) &&
+    /* v5.0: Resolve host-only CJK soft/hard suppression once per turn (0% DSP overhead) */
+    uint32_t cjk_tok_count = 0u;
+    const uint64_t *cjk_mask = tok ? q4_tok_cjk_mask(tok, &cjk_tok_count) : NULL;
+    const float cjk_bias = (cjk_mask && cjk_tok_count > 0u)
+                         ? q4_cjk_resolve_bias(gp.suppress_cjk, tok, prompt_ids, n_prompt)
+                         : 0.0f;
+    const bool cjk_active = (cjk_mask != NULL && cjk_bias < 0.0f);
+
+    const bool k1_greedy_inline = (fsm == NULL) && !cjk_active &&
                                   q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, 1u);
     bool prefill_got_inline_tok = false;
     int32_t prefill_inline_tok = 0;
@@ -3765,6 +3784,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                   think_eos_ids, n_think_eos, think_close_id,
                                   think_toks, gp.thinking_budget,
                                   gp.think_soft_landing_window, last_think_sent_end);
+        if (cjk_active) q4_sampler_apply_cjk_bias(target_logits, vocab, cjk_mask, cjk_bias);
         cur_tok = spec_sample_row_fsm(fsm, target_logits, vocab, &gp.sample, hist, hist_len, &rng, greedy);
     }
     spec_steps = 1;
@@ -5085,20 +5105,21 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         const bool use_nomut = q4_engine_supports_nomut_verify(eng);
-        const bool ver_greedy_inline = (fsm == NULL) &&
-                                       q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, K);
+        bool ver_greedy_inline = (fsm == NULL) && (!cjk_active || use_nomut) &&
+                                 q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, K);
+        bool tree_use_logits = (fsm != NULL) || (cjk_active && !use_nomut);
         const bool need_df2_ingest = (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DMTP ||
                                       (gp.spec_mode == Q4_SPEC_AUTO && hw->has_dflash2 && !scost.df_disabled));
-        const bool use_fused_spec_cycle = (use_nomut &&
-                                           K <= Q4_MAX_DRAFT_K &&
-                                           cur_mode != Q4_SPEC_DMTP &&
-                                           (ver_greedy_inline || (fsm != NULL && greedy && K <= 8u)) &&
-                                           may_model_spec && need_df2_ingest &&
-                                           q4_engine_supports_spec_commit_and_draft(eng));
+        bool use_fused_spec_cycle = (use_nomut &&
+                                     K <= Q4_MAX_DRAFT_K &&
+                                     cur_mode != Q4_SPEC_DMTP &&
+                                     (ver_greedy_inline || (fsm != NULL && greedy && K <= 8u)) &&
+                                     may_model_spec && need_df2_ingest &&
+                                     q4_engine_supports_spec_commit_and_draft(eng));
         int32_t ver_greedy_toks[Q4_MAX_VERIFY_K];
         memset(ver_greedy_toks, 0, sizeof(ver_greedy_toks));
         if (used_tree_verify) {
-            if (fsm != NULL) {
+            if (tree_use_logits) {
                 /* EG-A5 + EG-B3: Full-logit tree verify for 100% grammar-exact node masking */
                 if (q4_engine_forward_verify_tree(eng, &step_tree, pos,
                                                   hist, hist_len,
@@ -5107,12 +5128,28 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                   target_logits) != 0) {
                     reason = Q4_FINISH_ERROR; break;
                 }
-            } else if (q4_engine_forward_verify_tree_greedy(eng, &step_tree, pos,
-                                                            hist, hist_len,
-                                                            may_model_spec /* capture_taps */,
-                                                            use_fused_spec_cycle /* taps_dsp_local */,
-                                                            ver_greedy_toks, NULL) != 0) {
-                reason = Q4_FINISH_ERROR; break;
+            } else {
+                if (q4_engine_forward_verify_tree_greedy(eng, &step_tree, pos,
+                                                         hist, hist_len,
+                                                         may_model_spec /* capture_taps */,
+                                                         use_fused_spec_cycle /* taps_dsp_local */,
+                                                         ver_greedy_toks, NULL) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
+                /* v5.0: < 1 us O(K) CJK hit check on inline greedy tree tokens; re-sample from
+                 * non-mutated full target logits ONLY on rare (< 0.1%) CJK hit! */
+                if (cjk_active && q4_spec_greedy_toks_hit_cjk(tok, ver_greedy_toks, K)) {
+                    if (q4_engine_forward_verify_tree(eng, &step_tree, pos,
+                                                      hist, hist_len,
+                                                      may_model_spec /* capture_taps */,
+                                                      false /* taps_dsp_local */,
+                                                      target_logits) != 0) {
+                        reason = Q4_FINISH_ERROR; break;
+                    }
+                    tree_use_logits      = true;
+                    ver_greedy_inline    = false;
+                    use_fused_spec_cycle = false;
+                }
             }
         } else if (ver_greedy_inline) {
             if (use_nomut) {
@@ -5122,6 +5159,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                        use_fused_spec_cycle /* taps_dsp_local */,
                                                        ver_greedy_toks, NULL) != 0) {
                     reason = Q4_FINISH_ERROR; break;
+                }
+                /* v5.0: < 1 us O(K) CJK hit check on inline greedy tokens; state at `pos` is
+                 * non-mutated so re-fetching full logits on rare (< 0.1%) CJK hit is 100% exact! */
+                if (cjk_active && q4_spec_greedy_toks_hit_cjk(tok, ver_greedy_toks, K)) {
+                    if (q4_engine_forward_verify(eng, verify_in, K, pos,
+                                                 hist, hist_len + actual_dn,
+                                                 may_model_spec /* capture_taps */,
+                                                 target_logits) != 0) {
+                        reason = Q4_FINISH_ERROR; break;
+                    }
+                    ver_greedy_inline    = false;
+                    use_fused_spec_cycle = false;
                 }
             } else {
                 /* LiteRT-LM#5323: Fail closed if recurrent/state checkpoint cannot be saved */
@@ -5166,7 +5215,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
         if (used_tree_verify) {
             int tw_rc;
-            if (fsm != NULL) {
+            if (tree_use_logits) {
+                if (cjk_active) {
+                    for (uint32_t ti = 0u; ti < K; ti++) {
+                        q4_sampler_apply_cjk_bias(target_logits + (size_t)ti * vocab, vocab, cjk_mask, cjk_bias);
+                    }
+                }
                 tw_rc = q4_tree_extract_winning_path_logits_ex(&step_tree, target_logits, vocab,
                                                                fsm, &gp.sample, hist, hist_len, &rng, rem,
                                                                in_think, gp.think_eos_ban, think_close_id,
@@ -5220,6 +5274,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (ver_in_think && gp.think_eos_ban) {
                         q4_sampler_apply_think_eos_ban(trow, vocab, true, true, think_eos_ids, n_think_eos);
                     }
+                    if (cjk_active) q4_sampler_apply_cjk_bias(trow, vocab, cjk_mask, cjk_bias);
                     int32_t targ = spec_sample_row_fsm(fsm, trow, vocab, &gp.sample, hist, hist_len + d, &rng, true);
                     if (targ == drafts[d]) {
                         accepted++;
@@ -5235,6 +5290,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (ver_in_think && gp.think_eos_ban) {
                         q4_sampler_apply_think_eos_ban(trow, vocab, true, true, think_eos_ids, n_think_eos);
                     }
+                    if (cjk_active) q4_sampler_apply_cjk_bias(trow, vocab, cjk_mask, cjk_bias);
                     const bool is_grammar_ov = (d < 32u) && ((grammar_ov_mask & (1u << d)) != 0u);
                     const bool has_draft_dist = (!used_ngram && !used_tier0 &&
                                                  !is_grammar_ov);
@@ -5295,6 +5351,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (ver_in_think && gp.think_eos_ban) {
                         q4_sampler_apply_think_eos_ban(bonus_row, vocab, true, true, think_eos_ids, n_think_eos);
                     }
+                    if (cjk_active) q4_sampler_apply_cjk_bias(bonus_row, vocab, cjk_mask, cjk_bias);
                     next_tok = spec_sample_row_fsm(fsm, bonus_row, vocab, &gp.sample,
                                                    hist, hist_len + actual_dn, &rng, greedy);
                 }

@@ -2054,6 +2054,17 @@ static bool parse_chat_req_ex(const char *body, size_t len,
             } else {
                 j_skip_value(&c, 1);
             }
+        } else if (strcmp(key, "suppress_cjk") == 0) {
+            char *v = j_parse_string(&c);
+            if (v) {
+                q4_cjk_suppress_mode_t cm = Q4_CJK_SUPPRESS_AUTO;
+                if (q4_cjk_suppress_mode_from_str(v, &cm)) r->gp.suppress_cjk = cm;
+                else req_set_err(r, "Invalid suppress_cjk (use auto|soft|hard|off)");
+                free(v);
+            } else {
+                req_set_err(r, "suppress_cjk must be a string (auto|soft|hard|off)");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "response_format") == 0) {
             /* Nexa#1784 / #1767: Fail closed on unsupported response_format types */
             if (j_try_consume_null(&c)) {
@@ -7705,7 +7716,8 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     out->think_eos_ban         = req.gp.think_eos_ban;
     out->has_think_open_newline = req.has_think_open_newline;
     out->think_open_newline     = req.think_open_newline;
-    out->parse_error           = (!ok || req.img_error || req.parse_oom);
+    out->suppress_cjk           = req.gp.suppress_cjk;
+    out->parse_error            = (!ok || req.img_error || req.parse_oom);
     chat_req_free(&req);
     return ok ? 0 : -1;
 }
