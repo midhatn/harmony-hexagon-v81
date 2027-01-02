@@ -477,6 +477,8 @@ def merge_degrade_one_into_sensitivity(
     units = merged.setdefault("units", {})
     dom_units = merged.setdefault("domain_units", {})
     existing_domains = list(merged.get("domains") or [])
+    existing_domain_set = set(existing_domains)
+    extra_dom_units = merged.setdefault("degrade_one_domain_units", {})
 
     for rec in (probe_report.get("unit_results") or {}).values():
         s_key = str(rec["sens_key"])
@@ -492,9 +494,8 @@ def merge_degrade_one_into_sensitivity(
         per_dom = rec.get("per_domain") or {}
         for pdom, km in per_dom.items():
             plan_dom = PROBE_TO_PLANNER_DOMAIN.get(pdom, pdom)
-            if existing_domains and plan_dom not in existing_domains:
-                existing_domains.append(plan_dom)
-            dmap = dom_units.setdefault(plan_dom, {})
+            target_root = dom_units if (not existing_domain_set or plan_dom in existing_domain_set) else extra_dom_units
+            dmap = target_root.setdefault(plan_dom, {})
             dkl_val = float(km["fwd_kl"])
             for key_alias in (s_key, u_id):
                 entry = dict(dmap.get(key_alias) or {})

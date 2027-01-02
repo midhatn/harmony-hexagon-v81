@@ -295,12 +295,17 @@ static char *j_parse_string(jcur_t *c) {
                     if (!j_parse_u4(c, &cp)) { sbuf_free(&b); return NULL; }
                     if (cp >= 0xD800 && cp <= 0xDBFF && c->end - c->p >= 6 &&
                         c->p[0] == '\\' && c->p[1] == 'u') {
+                        const char *saved = c->p;
                         c->p += 2;
                         uint32_t lo = 0;
-                        if (j_parse_u4(c, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        if (!j_parse_u4(c, &lo)) { sbuf_free(&b); return NULL; }
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
                             cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        } else {
+                            c->p = saved;
                         }
                     }
+                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
                     sbuf_append_utf8(&b, cp);
                     break;
                 }
@@ -2531,6 +2536,9 @@ struct q4_http_server {
     q4_kv_aead_box_t         *kv_aead_box;
     /* Wave-2 W2-3: Sticky Landmark Context Folder (guarded by gen_mu) */
     q4_sticky_landmark_t     *sticky_landmark;
+    char                     *cors_origins_copy;
+    bool                      sticky_landmark_fold_enabled;
+    bool                      started_ok;
 };
 
 static bool http_chat_req_is_sacred_quran(const chat_req_t *req) {
@@ -4687,7 +4695,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     if (max_ctx_cap >= 512u && (uint32_t)n_prompt >= max_ctx_cap &&
         n_vis_spans == 0u && srv->sticky_landmark &&
         req.n_msgs >= 3u &&
-        v42_parse_bool_env(getenv("Q4_STICKY_LANDMARK_FOLD"), true)) {
+        srv->sticky_landmark_fold_enabled) {
         q4_landmark_stats_t lm_st;
         q4_landmark_get_stats(srv->sticky_landmark, &lm_st);
         uint32_t lm_end = 0u;
@@ -6072,8 +6080,8 @@ static bool http_origin_allowed(const q4_http_server_t *srv, const char *orig, s
     for (size_t i = 0u; i < olen; i++) {
         if ((unsigned char)orig[i] < 0x20u || orig[i] == '\r' || orig[i] == '\n') return false;
     }
-    /* Check explicit opt-in HARMONY_CORS_ORIGINS comma-separated allowlist (never '*') */
-    const char *env_cors = getenv("HARMONY_CORS_ORIGINS");
+    /* Check explicit opt-in HARMONY_CORS_ORIGINS allowlist cached once at server startup (never '*') */
+    const char *env_cors = srv ? srv->cors_origins_copy : NULL;
     if (env_cors && env_cors[0]) {
         const char *p = env_cors;
         while (*p) {
@@ -7807,30 +7815,12 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
 
     if (cfg) srv->cfg = *cfg;
     {
-        q4_http_v42_bridge_cfg_t bcfg;
-        q4_http_v42_bridge_cfg_from_env(&bcfg);
-        bcfg.no_dmabuf_sync = q4_engine_no_dmabuf_sync(eng);
-        /* Preserve explicit engine HKV policy when Q4_HKV_* env overrides are unset. */
-        const char *e_ri = getenv("Q4_HKV_REFRESH_INTERVAL");
-        const char *e_st = getenv("Q4_HKV_STAGGER");
-        const char *e_dt = getenv("Q4_HKV_DRIFT_TAU");
-        const char *e_16 = getenv("Q4_HKV_ALLOW_RI16");
-        if ((!e_ri || !e_ri[0]) && (!e_st || !e_st[0]) &&
-            (!e_dt || !e_dt[0]) && (!e_16 || !e_16[0])) {
-            q4_engine_get_hkv_policy(eng,
-                                     &bcfg.hkv_refresh_interval,
-                                     &bcfg.hkv_stagger,
-                                     &bcfg.hkv_drift_tau,
-                                     &bcfg.hkv_allow_ri16);
+        const char *env_cors = getenv("HARMONY_CORS_ORIGINS");
+        if (env_cors && env_cors[0]) {
+            srv->cors_origins_copy = strdup(env_cors);
         }
-        /* Share any AEAD box already created on eng (retained atomically under flashkv_mu). */
-        q4_kv_aead_box_t *eng_box = q4_engine_retain_kv_aead_box(eng);
-        if (eng_box) {
-            srv->kv_aead_box = eng_box;
-        } else {
-            srv->kv_aead_box = q4_kv_aead_box_create(bcfg.kv_aead_enabled);
-        }
-        q4_http_apply_v42_bridge_cfg(srv, &bcfg);
+        srv->sticky_landmark_fold_enabled =
+            v42_parse_bool_env(getenv("Q4_STICKY_LANDMARK_FOLD"), true);
     }
     snprintf(srv->host_copy, sizeof(srv->host_copy), "%s",
              (cfg && cfg->host && cfg->host[0]) ? cfg->host : "127.0.0.1");
@@ -7895,7 +7885,34 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     if (getsockname(fd, (struct sockaddr *)&addr, &alen) == 0) {
         srv->bound_port = ntohs(addr.sin_port);
     }
-    srv->listen_fd = fd;
+    srv->listen_fd  = fd;
+    srv->started_ok = true;
+    {
+        q4_http_v42_bridge_cfg_t bcfg;
+        q4_http_v42_bridge_cfg_from_env(&bcfg);
+        bcfg.no_dmabuf_sync = q4_engine_no_dmabuf_sync(eng);
+        /* Preserve explicit engine HKV policy when Q4_HKV_* env overrides are unset. */
+        const char *e_ri = getenv("Q4_HKV_REFRESH_INTERVAL");
+        const char *e_st = getenv("Q4_HKV_STAGGER");
+        const char *e_dt = getenv("Q4_HKV_DRIFT_TAU");
+        const char *e_16 = getenv("Q4_HKV_ALLOW_RI16");
+        if ((!e_ri || !e_ri[0]) && (!e_st || !e_st[0]) &&
+            (!e_dt || !e_dt[0]) && (!e_16 || !e_16[0])) {
+            q4_engine_get_hkv_policy(eng,
+                                     &bcfg.hkv_refresh_interval,
+                                     &bcfg.hkv_stagger,
+                                     &bcfg.hkv_drift_tau,
+                                     &bcfg.hkv_allow_ri16);
+        }
+        /* Retain shared AEAD box AFTER bind()/listen() succeed so startup failure never shreds eng's live key. */
+        q4_kv_aead_box_t *eng_box = q4_engine_retain_kv_aead_box(eng);
+        if (eng_box) {
+            srv->kv_aead_box = eng_box;
+        } else {
+            srv->kv_aead_box = q4_kv_aead_box_create(bcfg.kv_aead_enabled);
+        }
+        q4_http_apply_v42_bridge_cfg(srv, &bcfg);
+    }
     {
         q4_sys_info_t si;
         q4_read_sys_info(&si);
@@ -8782,13 +8799,17 @@ static void http_server_finalize_free(q4_http_server_t *srv) {
     q4_agent_pool_destroy(srv->agent_pool);
     srv->agent_pool = NULL;
     if (srv->kv_aead_box) {
-        (void)q4_http_shred_kv_aead(srv, "http_destroy", false, NULL);
+        if (srv->started_ok) {
+            (void)q4_http_shred_kv_aead(srv, "http_destroy", false, NULL);
+        }
         pthread_mutex_lock(&srv->aead_mu);
         q4_kv_aead_box_t *b = srv->kv_aead_box;
         srv->kv_aead_box = NULL;
         pthread_mutex_unlock(&srv->aead_mu);
         q4_kv_aead_box_release(b);
     }
+    free(srv->cors_origins_copy);
+    srv->cors_origins_copy = NULL;
     {
         volatile unsigned char *kp = (volatile unsigned char *)srv->api_key_copy;
         for (size_t i = 0u; i < sizeof(srv->api_key_copy); i++) kp[i] = 0u;
@@ -8825,7 +8846,7 @@ static void http_conn_cv_wait_ms_locked(q4_http_server_t *srv, uint32_t wait_ms)
 void q4_http_destroy(q4_http_server_t *srv) {
     if (!srv) return;
     /* #306: Crypto-shred KV AEAD immediately (0 ms) BEFORE waiting on any stalled client socket. */
-    if (srv->kv_aead_box) {
+    if (srv->kv_aead_box && srv->started_ok) {
         (void)q4_http_shred_kv_aead(srv, "http_destroy", false, NULL);
     }
     atomic_store_explicit(&srv->stop, true, memory_order_release);
@@ -8868,16 +8889,20 @@ void q4_http_destroy(q4_http_server_t *srv) {
 
     if (stragglers > 0u) {
         fprintf(stderr,
-                "[http] WARN: q4_http_destroy drain timed out with %u active conn(s); detaching safely\n",
+                "[http] WARN: q4_http_destroy drain timed out with %u active conn(s); quiescing eng/adpf under canonical lock order\n",
                 stragglers);
-        /* Best-effort non-blocking detach so caller teardown never blocks indefinitely. */
-        if (pthread_rwlock_trywrlock(&srv->eng_rwlock) == 0) {
-            if (srv->eng && srv->v8_orch && q4_engine_v8_orchestrator(srv->eng) == srv->v8_orch) {
-                q4_engine_set_v8_orchestrator(srv->eng, NULL);
-            }
-            srv->eng = NULL;
-            pthread_rwlock_unlock(&srv->eng_rwlock);
+        /* Canonical lock order (gen_mu -> eng_rwlock): wait for any in-flight generation
+         * or eng_rwlock reader (already signalled to abort) to release eng & adpf BEFORE
+         * returning to caller teardown (which frees eng and adpf). */
+        pthread_mutex_lock(&srv->gen_mu);
+        pthread_rwlock_wrlock(&srv->eng_rwlock);
+        if (srv->eng && srv->v8_orch && q4_engine_v8_orchestrator(srv->eng) == srv->v8_orch) {
+            q4_engine_set_v8_orchestrator(srv->eng, NULL);
         }
+        srv->eng  = NULL;
+        srv->adpf = NULL;
+        pthread_rwlock_unlock(&srv->eng_rwlock);
+        pthread_mutex_unlock(&srv->gen_mu);
     }
 
     if (should_free_now) {

@@ -468,6 +468,19 @@ def write_q4aud(
     and FIPS 180-4 SHA-256 over `[128 .. EOF)`.
     """
     out_path = Path(out_path)
+    if model_kind not in (
+        MODEL_KIND_QWEN3_ASR_06B,
+        MODEL_KIND_SILMA_TTS_V1_VOCOS,
+        MODEL_KIND_COHERE_ASR2,
+        MODEL_KIND_AUDAR_TTS_NEUCODEC,
+        MODEL_KIND_SUPERTONIC3,
+        MODEL_KIND_AV_CED_TINY,
+        MODEL_KIND_AV_CAMPP,
+        MODEL_KIND_AV_LRASD,
+        MODEL_KIND_AV_FACEDET,
+        MODEL_KIND_TINYASR,
+    ):
+        raise ValueError(f"Unsupported or retired model_kind {model_kind}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
 
@@ -697,12 +710,11 @@ def read_and_verify_q4aud(
         MODEL_KIND_SUPERTONIC3,
         MODEL_KIND_AV_CED_TINY,
         MODEL_KIND_AV_CAMPP,
-        MODEL_KIND_AV_YUNET,
         MODEL_KIND_AV_LRASD,
         MODEL_KIND_AV_FACEDET,
         MODEL_KIND_TINYASR,
     ):
-        raise ValueError(f"Unknown model_kind {hdr.model_kind}")
+        raise ValueError(f"Unknown or retired model_kind {hdr.model_kind}")
     if unp[9] != 0:
         raise ValueError(f"Non-zero reserved0={unp[9]}")
 

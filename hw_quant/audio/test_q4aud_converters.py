@@ -665,6 +665,43 @@ class TestQ4AudConverters(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_09_reject_retired_yunet_and_unknown_model_kind(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="q4aud_kind_guard_"))
+        try:
+            t_seq = [("w", np.ones((4, 32), dtype=np.float32), qio.QT_F32)]
+            for bad_kind in (qio.MODEL_KIND_AV_YUNET, 0, 999):
+                with self.assertRaises(ValueError):
+                    qio.write_q4aud(
+                        tmp / f"bad_{bad_kind}.q4aud",
+                        model_kind=bad_kind,
+                        sample_rate=16000,
+                        n_mel_bins=80,
+                        n_fft=512,
+                        hop_length=160,
+                        tensors=t_seq,
+                        meta_dict={"test": True},
+                    )
+            good_p = tmp / "good_facedet.q4aud"
+            qio.write_q4aud(
+                good_p,
+                model_kind=qio.MODEL_KIND_AV_FACEDET,
+                sample_rate=16000,
+                n_mel_bins=80,
+                n_fft=512,
+                hop_length=160,
+                tensors=t_seq,
+                meta_dict={"test": True},
+            )
+            # Patch header model_kind to retired MODEL_KIND_AV_YUNET (8) -> read_and_verify MUST fail closed!
+            raw = bytearray(good_p.read_bytes())
+            struct.pack_into("<I", raw, 8, qio.MODEL_KIND_AV_YUNET)
+            bad_read = tmp / "tampered_yunet.q4aud"
+            bad_read.write_bytes(bytes(raw))
+            with self.assertRaises(ValueError):
+                qio.read_and_verify_q4aud(bad_read, verify_sha256=False)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

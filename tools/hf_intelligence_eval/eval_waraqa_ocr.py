@@ -140,11 +140,11 @@ def score_pairs(ref_list, hyp_list):
     pb = [(norm_ar_base(a), norm_ar_base(b)) for a, b in zip(ref_list, hyp_list) if norm_ar_base(a)]
     return {
         "n": len(ps),
-        "strict_cer_pct": round(jiwer.cer([x[0] for x in ps], [x[1] for x in ps]) * 100.0, 3),
-        "strict_wer_pct": round(jiwer.wer([x[0] for x in ps], [x[1] for x in ps]) * 100.0, 3),
-        "base_cer_pct": round(jiwer.cer([x[0] for x in pb], [x[1] for x in pb]) * 100.0, 3),
-        "base_wer_pct": round(jiwer.wer([x[0] for x in pb], [x[1] for x in pb]) * 100.0, 3),
-        "exact_base_pct": round(100.0 * sum(1 for a, b in pb if a == b) / max(1, len(pb)), 2),
+        "strict_cer_pct": round(jiwer.cer([x[0] for x in ps], [x[1] for x in ps]) * 100.0, 3) if ps else 0.0,
+        "strict_wer_pct": round(jiwer.wer([x[0] for x in ps], [x[1] for x in ps]) * 100.0, 3) if ps else 0.0,
+        "base_cer_pct": round(jiwer.cer([x[0] for x in pb], [x[1] for x in pb]) * 100.0, 3) if pb else 0.0,
+        "base_wer_pct": round(jiwer.wer([x[0] for x in pb], [x[1] for x in pb]) * 100.0, 3) if pb else 0.0,
+        "exact_base_pct": round(100.0 * sum(1 for a, b in pb if a == b) / max(1, len(pb)), 2) if pb else 0.0,
     }
 
 
@@ -169,6 +169,7 @@ def main():
     tmp_dir = Path(tempfile.mkdtemp(prefix="ocr_lines_"))
     page_refs, page_c11_full, page_onnx_joined, page_c11_lines_joined = [], [], [], []
     all_line_onnx, all_line_c11 = [], []
+    page_errors, line_errors = 0, 0
     t0, n_pages = time.time(), 0
 
     try:
@@ -182,11 +183,18 @@ def main():
             page_p = tmp_dir / f"page_{n_pages:03d}.png"
             rgb.save(page_p)
 
-            p = subprocess.run(
-                [args.ocr_bin, "--model", args.q4ocr, "--image", str(page_p), "--no-dsp", "--no-orient", "--threads", "4", "--json"],
-                capture_output=True, text=True, timeout=60,
-            )
-            pg = json.loads(p.stdout) if p.returncode == 0 else {"text": "", "lines": []}
+            pg = {"text": "", "lines": []}
+            try:
+                p = subprocess.run(
+                    [args.ocr_bin, "--model", args.q4ocr, "--image", str(page_p), "--no-dsp", "--no-orient", "--threads", "4", "--json"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if p.returncode == 0:
+                    pg = json.loads(p.stdout)
+                else:
+                    page_errors += 1
+            except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+                page_errors += 1
             lines = pg.get("lines") or [{"box": [0, 0, W, H], "text": pg.get("text", "")}]
 
             onnx_page_lines, c11_page_lines = [], []
@@ -210,11 +218,18 @@ def main():
                 out = sess.run(None, feed)[0]
                 logits = out[0] if (out.ndim == 3 and out.shape[0] == 1) else out.reshape(-1, out.shape[-1])
                 onnx_txt = ctc_greedy_visual_to_logical(logits[: min(valid_t, logits.shape[0])], alphabet, oob_ids)
-                p2 = subprocess.run(
-                    [args.ocr_bin, "--model", args.q4ocr, "--image", str(crop_p), "--line", "--no-dsp", "--threads", "2", "--json"],
-                    capture_output=True, text=True, timeout=60,
-                )
-                c11_txt = str(json.loads(p2.stdout).get("text", "")).strip() if p2.returncode == 0 else ""
+                c11_txt = ""
+                try:
+                    p2 = subprocess.run(
+                        [args.ocr_bin, "--model", args.q4ocr, "--image", str(crop_p), "--line", "--no-dsp", "--threads", "2", "--json"],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    if p2.returncode == 0:
+                        c11_txt = str(json.loads(p2.stdout).get("text", "")).strip()
+                    else:
+                        line_errors += 1
+                except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+                    line_errors += 1
                 onnx_page_lines.append(onnx_txt)
                 c11_page_lines.append(c11_txt)
                 all_line_onnx.append(onnx_txt)
@@ -237,6 +252,8 @@ def main():
         "dataset": f"ahmedheakl/arocrbench_arabicocr ({n_pages} real pages)",
         "n_pages": n_pages,
         "n_cropped_lines": len(all_line_onnx),
+        "page_errors": page_errors,
+        "line_errors": line_errors,
         "ref_alphabet_source": alphabet_source,
         "oob_ctc_ids": oob_ids[0],
         "elapsed_s": round(time.time() - t0, 1),

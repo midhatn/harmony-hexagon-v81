@@ -501,7 +501,16 @@ static q4_kv_snapshot_store_t *kvs_open_common(const char *dir_path,
                 continue;
             }
             q4_ks_hdr_t h;
-            bool ok = (kvs_read_all(fd, &h, sizeof(h)) == 0) &&
+            const bool hdr_read = (kvs_read_all(fd, &h, sizeof(h)) == 0);
+            if (hdr_read && kvs_rd_u32_le((const uint8_t *)&h) == Q4_AEAD_MAGIC_LE) {
+                /* Prior-session ephemeral AEAD container is permanently unrecoverable across
+                 * reopen; unlink so orphaned 60-128 MiB blobs cannot leak past max_disk_bytes. */
+                close(fd);
+                (void)unlink(full);
+                s->stat_corrupt_rejected++;
+                continue;
+            }
+            bool ok = hdr_read &&
                       kvs_validate_hdr(&h, (uint64_t)st.st_size, s->model_fp,
                                        s->has_identity ? &s->identity : NULL,
                                        NULL);
@@ -797,6 +806,9 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
     int irc = kvs_index_upsert_locked(store, &ie);
     if (irc == 0) store->stat_saves++;
     pthread_mutex_unlock(&store->mu);
+    if (irc != 0) {
+        (void)unlink(final_path);
+    }
     return irc;
 }
 

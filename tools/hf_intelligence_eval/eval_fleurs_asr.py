@@ -64,12 +64,17 @@ def main():
     t0 = time.time()
 
     def _run_one(row):
-        p = subprocess.run(
-            [args.audio_bin, "--asr", args.q4aud, "--wav", row["wav"], "--lang", lang_code, "--threads", str(args.threads)],
-            capture_output=True, text=True, timeout=180,
-        )
+        try:
+            p = subprocess.run(
+                [args.audio_bin, "--asr", args.q4aud, "--wav", row["wav"], "--lang", lang_code, "--threads", str(args.threads)],
+                capture_output=True, text=True, timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            return "", -1
+        if p.returncode != 0:
+            return "", p.returncode
         lines = [l.strip() for l in p.stdout.splitlines() if l.strip() and not l.strip().startswith("language=")]
-        return " ".join(lines).strip(), p.returncode
+        return " ".join(lines).strip(), 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
         outs = list(ex.map(_run_one, rows))

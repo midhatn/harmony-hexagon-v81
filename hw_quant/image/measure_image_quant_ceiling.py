@@ -79,7 +79,7 @@ except Exception:  # pragma: no cover
 
 Q4_GROUP_SIZE = 64
 Q4_TILE32_EXP_BIAS = 7                       # Diamond-v2 canonical scale shift (2^7 = 128x)
-Q4_FWHT_SIGN_LO = 0xD2A96C53B4E1782D         # Canonical Harmony FWHT-64 sign bitmask
+Q4_FWHT_SIGN_LO = 0x9D36C6A3596AC534         # Canonical Harmony FWHT-64 sign bitmask (include/q4_format.h)
 FP16_MIN_NORMAL = float(2.0 ** -14)          # 6.103515625e-5 (subnormal-free scale audit)
 FP16_MAX_NORMAL = 65504.0
 

@@ -244,6 +244,16 @@ def evaluate_v30_dsp_report(
         failures.append(f"banned_sf_ops={extra['banned_sf_count']}")
     if is_image_skel and extra["hmx_cb_hvx_count"] > 0:
         failures.append(f"hmx_cb_hvx={extra['hmx_cb_hvx_count']}: {extra['hmx_cb_hvx'][:5]}")
+    if not is_image_skel and extra["hot_l2fetch_count"] > 0:
+        failures.append(f"hot_l2fetch={extra['hot_l2fetch_count']}: {extra['hot_l2fetch'][:5]}")
+    if not is_image_skel:
+        for fn in (report.get("hot_functions") or []):
+            for lkey in ("hw_loops", "sw_loops"):
+                for lp in (fn.get(lkey) or []):
+                    if int(lp.get("l2fetch_count", 0)) > 0:
+                        failures.append(
+                            f"hot_loop_l2fetch:{fn.get('name', '?')}:{lkey}={lp.get('l2fetch_count')}"
+                        )
 
     hz_str = "/".join(str(v) for v in hz_vals)
     name = f"dsp_static:{report.get('target', expected_arch)}"
@@ -811,6 +821,22 @@ def run_selftest() -> int:
     expect(
         not evaluate_v30_dsp_report(bad_v85, clean_dis, "v85", "0x85", False).passed,
         "DSP v85 non-zero hazard caught",
+    )
+    bad_l2f_dis = (
+        "00001000 <q4_hvx_hot_loop>:\n"
+        "  1000: 00 00 00 00 { loop0(0x1008, r1) }\n"
+        "  1008: 00 00 00 00 { l2fetch(r0, r3:2) }\n"
+        "  100c: 00 00 00 00 { v0 = vmem(r0++#1) }:endloop0\n"
+    )
+    expect(
+        not evaluate_v30_dsp_report(rep_v85, bad_l2f_dis, "v85", "0x85", False).passed,
+        "DSP v85 NG-HW-08 hot-loop l2fetch caught",
+    )
+    bad_l2f_rep = dict(rep_v85)
+    bad_l2f_rep["hot_functions"] = [{"name": "q4_hot", "hw_loops": [{"l2fetch_count": 1}]}]
+    expect(
+        not evaluate_v30_dsp_report(bad_l2f_rep, clean_dis, "v85", "0x85", False).passed,
+        "DSP v85 NG-HW-08 JSON hot_functions l2fetch_count caught",
     )
 
     # 2. Audio JNI (JNI=11 exact), Image JNI (7 exact), and OCR JNI (9 exact)

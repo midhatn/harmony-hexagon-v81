@@ -1137,6 +1137,21 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             with self.assertRaisesRegex(f2r.Fitq2FormatError, "incompatible with rot_out=64"):
                 p2q.pack_fitq2_to_q4rm(ckpt_badhalf, tdp / "badhalf.q4rm", allow_experts_only=True)
 
+            # 5. #472 #11: rot_in <= 1 with in_signs or rot_out <= 1 with out_signs MUST fail closed!
+            q_z = np.zeros((64, 64), dtype=np.uint8)
+            s_z = np.ones((64,), dtype=np.float32)
+            sg = np.ones((64,), dtype=np.int8)
+            with self.assertRaisesRegex(f2r.Fitq2FormatError, "rot_in=1 <= 1 forbids in_signs"):
+                p2q.build_ftq2_blob(
+                    code_name="plain8", streams_or_u8=q_z, s_row_f32=s_z,
+                    n_rows=64, n_cols=64, unit_f32=1.0, rot_in=1, rot_out=1, in_signs=sg,
+                )
+            with self.assertRaisesRegex(f2r.Fitq2FormatError, "rot_out=1 <= 1 forbids out_signs"):
+                p2q.build_ftq2_blob(
+                    code_name="plain8", streams_or_u8=q_z, s_row_f32=s_z,
+                    n_rows=64, n_cols=64, unit_f32=1.0, rot_in=1, rot_out=1, out_signs=sg,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

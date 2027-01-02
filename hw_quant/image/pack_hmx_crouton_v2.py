@@ -763,6 +763,10 @@ def pack_crouton_v2_w4_g64_svd(
         validate_etn2_dims(n_rows)
     if svd_rank not in (0, 32, 64, 128):
         raise ValueError(f"svd_rank must be 0/32/64/128, got {svd_rank}")
+    if svd_rank > min(n_rows, k_cols):
+        raise ValueError(
+            f"svd_rank={svd_rank} exceeds matrix min dim {min(n_rows, k_cols)} for shape {(n_rows, k_cols)}"
+        )
     if svd_rank > 0 and svd_qtype not in (Q4_QT_F16, Q4_QT_BF16):
         raise ValueError(f"Unsupported svd_qtype={svd_qtype}")
 

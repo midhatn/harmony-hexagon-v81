@@ -2221,6 +2221,152 @@ static void test_325_3_agent_pool_p0_livelock_and_prio_theft(void) {
     }
 }
 
+/* =========================================================================
+ * #472 Regressions: HTTP startup AEAD preservation, Q4AE .q4ks reopen unlink,
+ * cached HARMONY_CORS_ORIGINS, and JSON surrogate-pair parser hardening
+ * ========================================================================= */
+static void test_472_http_aead_surrogates_cors_and_q4ks_unlink(void) {
+    printf("[#472] HTTP startup AEAD preserve, Q4AE .q4ks unlink, cached CORS & surrogate JSON...\n");
+
+    char root_dir[256];
+    snprintf(root_dir, sizeof(root_dir), "/tmp/harmony_472_test_%d_%lu",
+             (int)getpid(), (unsigned long)(now_ns() & 0xFFFFFFULL));
+    CHECK(mkdir(root_dir, 0700) == 0, "#472 create temp dir");
+
+    char ks_dir[320];
+    snprintf(ks_dir, sizeof(ks_dir), "%s/ks", root_dir);
+
+    /* 1) #472 #8: Failed q4_http_start (oversized api_key) MUST NOT shred caller's live eng->kv_aead_box */
+    q4_kv_aead_box_t *box = q4_kv_aead_box_create(true);
+    CHECK(box != NULL && q4_kv_aead_box_is_active(box), "#472 create active AEAD box");
+
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode     = true;
+    ecfg.kv_aead_box      = box;
+    ecfg.kv_snapshot_dir  = ks_dir;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL, "#472 open cpu-ref engine with shared AEAD box + kv_snapshot_dir");
+    if (eng && box) {
+        char long_key[300];
+        memset(long_key, 'k', sizeof(long_key) - 1u);
+        long_key[sizeof(long_key) - 1u] = '\0';
+        q4_http_config_t bad_hcfg;
+        memset(&bad_hcfg, 0, sizeof(bad_hcfg));
+        bad_hcfg.host    = "127.0.0.1";
+        bad_hcfg.port    = 0;
+        bad_hcfg.api_key = long_key;
+        q4_http_server_t *bad_srv = q4_http_start(eng, &bad_hcfg);
+        CHECK(bad_srv == NULL, "#472 #8 oversized api_key fails q4_http_start closed");
+        CHECK(q4_kv_aead_box_is_active(box),
+              "#472 #8 failed q4_http_start MUST NOT crypto-shred caller's live shared eng->kv_aead_box");
+
+        /* 2) #472 #6: Save an ephemeral Q4AE .q4ks snapshot, then reopen the directory -> must unlink! */
+        const int32_t toks[4] = { 11, 22, 33, 44 };
+        q4_prefix_state_t ps_save;
+        test_make_dummy_prefix_state(&ps_save, 4u, 256u, 0u);
+        CHECK(q4_kv_snapshot_save(q4_engine_kv_snapshot(eng), toks, 4u, Q4_PC_ANCHOR_EXACT, &ps_save) == 0,
+              "#472 #6 save ephemeral Q4AE .q4ks snapshot");
+        q4_prefix_state_free(&ps_save);
+
+        char ks_file[512];
+        uint32_t magic = 0u;
+        CHECK(test_find_first_file_with_ext(ks_dir, ".q4ks", ks_file, sizeof(ks_file)) &&
+              test_read_file_magic(ks_file, &magic) && magic == Q4_AEAD_MAGIC_LE,
+              "#472 #6 .q4ks file on disk carries Q4AE magic");
+
+        uint8_t dummy_fp[32];
+        memset(dummy_fp, 0x5A, sizeof(dummy_fp));
+        q4_kv_snapshot_store_t *reopened = q4_kv_snapshot_open(ks_dir, dummy_fp, 16ULL * 1024ULL * 1024ULL);
+        CHECK(reopened != NULL, "#472 #6 reopen kv_snapshot dir");
+        if (reopened) {
+            q4_kv_snapshot_stats_t kst;
+            q4_kv_snapshot_get_stats(reopened, &kst);
+            CHECK(access(ks_file, F_OK) != 0 && kst.corrupt_rejected >= 1ULL && kst.total_disk_bytes == 0ULL,
+                  "#472 #6 reopen unlinks unrecoverable prior-session Q4AE .q4ks (0 leaked disk bytes)");
+            q4_kv_snapshot_close(reopened);
+        }
+
+        /* 3) #472 #4 & #7: Cached HARMONY_CORS_ORIGINS + JSON surrogate pair parser hardening */
+        setenv("HARMONY_CORS_ORIGINS", "https://allowed.example", 1);
+        q4_http_config_t hcfg;
+        memset(&hcfg, 0, sizeof(hcfg));
+        hcfg.host          = "127.0.0.1";
+        hcfg.port          = 0;
+        hcfg.default_think = Q4_THINK_OFF;
+        hcfg.default_spec  = Q4_SPEC_OFF;
+        q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+        CHECK(srv != NULL, "#472 start HTTP server with cached HARMONY_CORS_ORIGINS");
+        if (srv) {
+            /* Mutate env AFTER startup: cached allowlist MUST NOT change! */
+            setenv("HARMONY_CORS_ORIGINS", "https://mutated.example", 1);
+            srv_thread_arg_t sa = { srv };
+            pthread_t sth;
+            pthread_create(&sth, NULL, srv_run_fn, &sa);
+            const uint16_t port = q4_http_port(srv);
+            struct timespec ts = { 0, 20000000 };
+            nanosleep(&ts, NULL);
+
+            char resp[8192];
+            const char *opt_ok =
+                "OPTIONS /health HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                "Origin: https://allowed.example\r\n"
+                "Connection: close\r\n\r\n";
+            int n1 = http_raw_exchange(port, opt_ok, strlen(opt_ok), resp, sizeof(resp));
+            CHECK(n1 > 0 && strstr(resp, "Access-Control-Allow-Origin: https://allowed.example") != NULL,
+                  "#472 #4 startup-cached HARMONY_CORS_ORIGINS stays allowed after post-start setenv()");
+
+            const char *opt_mut =
+                "OPTIONS /health HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                "Origin: https://mutated.example\r\n"
+                "Connection: close\r\n\r\n";
+            int n2 = http_raw_exchange(port, opt_mut, strlen(opt_mut), resp, sizeof(resp));
+            CHECK(n2 > 0 && strstr(resp, "Access-Control-Allow-Origin: https://mutated.example") == NULL,
+                  "#472 #4 post-start HARMONY_CORS_ORIGINS mutation is NOT read by worker threads");
+
+            /* Malformed surrogate escape \uD83D\uZZZZ MUST fail closed with HTTP 400! */
+            const char *bad_json =
+                "{\"model\":\"q\",\"messages\":[{\"role\":\"user\",\"content\":\"\\uD83D\\uZZZZ\"}],\"max_tokens\":1}";
+            char req_bad[1024];
+            int blen = snprintf(req_bad, sizeof(req_bad),
+                                "POST /v1/chat/completions HTTP/1.1\r\n"
+                                "Host: 127.0.0.1\r\n"
+                                "Content-Type: application/json\r\n"
+                                "Content-Length: %zu\r\n"
+                                "Connection: close\r\n\r\n%s",
+                                strlen(bad_json), bad_json);
+            int n3 = http_raw_exchange(port, req_bad, (size_t)blen, resp, sizeof(resp));
+            CHECK(n3 > 0 && strstr(resp, "HTTP/1.1 400") != NULL,
+                  "#472 #7 malformed second surrogate \\uD83D\\uZZZZ fails closed with HTTP 400");
+
+            /* High surrogate followed by BMP (\uD83D\u0041) & valid pair (\uD83D\uDE00) parse cleanly (non-400)! */
+            const char *ok_json =
+                "{\"model\":\"q\",\"messages\":[{\"role\":\"user\",\"content\":\"\\uD83D\\u0041\\uD83D\\uDE00\\uDC00\"}],\"max_tokens\":1,\"stream\":false}";
+            char req_ok[1024];
+            int olen = snprintf(req_ok, sizeof(req_ok),
+                                "POST /v1/chat/completions HTTP/1.1\r\n"
+                                "Host: 127.0.0.1\r\n"
+                                "Content-Type: application/json\r\n"
+                                "Content-Length: %zu\r\n"
+                                "Connection: close\r\n\r\n%s",
+                                strlen(ok_json), ok_json);
+            int n4 = http_raw_exchange(port, req_ok, (size_t)olen, resp, sizeof(resp));
+            CHECK(n4 > 0 && strstr(resp, "HTTP/1.1 400") == NULL,
+                  "#472 #7 surrogate rewind (\\uD83D\\u0041), valid pair & lone low surrogate parse cleanly");
+
+            q4_http_stop(srv);
+            pthread_join(sth, NULL);
+            q4_http_destroy(srv);
+        }
+        unsetenv("HARMONY_CORS_ORIGINS");
+    }
+    if (eng) q4_engine_close(eng);
+    if (box) q4_kv_aead_box_release(box);
+    test_rm_tree(root_dir);
+}
+
 int main(void) {
     printf("=== Harmony v4.2 Server/Parsers/Scripts (#300/#304/#326) & Track 4.2-9A Guardrails Suite ===\n");
     test_300_2_agent_pool_shared_slot_races();
@@ -2238,6 +2384,7 @@ int main(void) {
     test_326_6_p2_hardening_and_bug7_telemetry();
     test_v42_http_spec_upstream_hardening();
     test_325_3_agent_pool_p0_livelock_and_prio_theft();
+    test_472_http_aead_surrogates_cors_and_q4ks_unlink();
 
     printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
