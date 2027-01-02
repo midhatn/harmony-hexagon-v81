@@ -80,6 +80,8 @@ static void print_usage(const char *prog) {
             "  --dit-cache-mb <N>        DiT mmap RAM cache MiB (0=auto lmkd-safe, -1=off, >0=cap)\n"
             "  --fbcache <F>             First-Block Cache rel_L1 thresh (default 0=off)\n"
             "  --no-gpu-vae              Disable Adreno OpenCL VAE offload (use Hexagon/CPU)\n"
+            "  --taef2 <taef2.q4img>     Optional TAEF2 live step-preview decoder (or HARMONY_IMG_TAEF2_PATH)\n"
+            "  --upscale <sr.q4img>      Optional 4x post-generation upscaler (or HARMONY_IMG_UPSCALE_PATH)\n"
             "  --rgba                    Force 4-channel RGBA PNG output (color_type=6)\n"
             "  --layer-count <N>         Multi-layer RGBA output count (1..8, default 1)\n"
             "  --dsp-lib-dir <dir>       Directory containing libq4_img_skel*.so\n"
@@ -133,6 +135,9 @@ int main(int argc, char **argv) {
     greq.steps       = 0u;
     greq.seed        = 0LL;
     greq.progress_cb = cli_progress_cb;
+    /* Honor HARMONY_IMG_* env overrides (incl. HARMONY_IMG_TAEF2_PATH & HARMONY_IMG_UPSCALE_PATH)
+     * in parity with q4_img_jni.c; explicit CLI flags below override env defaults. */
+    q4_img_gen_req_apply_env_overrides(&greq);
 
     const char *vae_only_in  = NULL;
     const char *vae_only_out = NULL;
@@ -205,6 +210,10 @@ int main(int argc, char **argv) {
             greq.fbcache_thresh = (ft <= 0.0f) ? -1.0f : ft;
         } else if (strcmp(argv[i], "--no-gpu-vae") == 0) {
             greq.disable_gpu_vae = true;
+        } else if (strcmp(argv[i], "--taef2") == 0 && i + 1 < argc) {
+            greq.taef2_path = argv[++i];
+        } else if (strcmp(argv[i], "--upscale") == 0 && i + 1 < argc) {
+            greq.upscale_path = argv[++i];
         } else if (strcmp(argv[i], "--rgba") == 0) {
             greq.output_rgba = true;
         } else if (strcmp(argv[i], "--layer-count") == 0 && i + 1 < argc) {
