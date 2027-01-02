@@ -433,15 +433,21 @@ bool q4_va_ledger_record_map(q4_fastrpc_va_ledger_t *ledger,
         if (out_reason) *out_reason = why;
         return false;
     }
-    if (ledger->active_slots_total >= Q4_FASTRPC_HW_MAX_SLOTS) {
+    /* llama.cpp #36343/#36494: Enforce 64-mapping cap AND full [dsp_va, dsp_va + aligned)
+     * interval non-overlap check (not just exact start-VA equality) before recording! */
+    if (!q4_va_ledger_check_64_mapping_cap(ledger, dsp_va, size_bytes, &why)) {
         ledger->map_refused_count++;
-        ledger->last_deny_reason = Q4_VA_DENY_SLOTS_EXHAUSTED;
-        if (out_reason) *out_reason = Q4_VA_DENY_SLOTS_EXHAUSTED;
+        ledger->last_deny_reason = why;
+        if (out_reason) *out_reason = why;
         return false;
     }
     if (dsp_va != 0ULL) {
+        const uint64_t new_aligned = va_align_up_4k(size_bytes);
+        const uint64_t new_hash = q4_va_hash_key_u64(dsp_va, new_aligned);
         for (uint32_t i = 0u; i < Q4_VA_LEDGER_MAX_ENTRIES; i++) {
-            if (ledger->entries[i].active && ledger->entries[i].dsp_va == dsp_va) {
+            if (ledger->entries[i].active &&
+                ledger->entries[i].dsp_va == dsp_va &&
+                q4_va_hash_key_u64(ledger->entries[i].dsp_va, ledger->entries[i].size_bytes) == new_hash) {
                 ledger->map_refused_count++;
                 ledger->last_deny_reason = Q4_VA_DENY_VA_COLLISION;
                 if (out_reason) *out_reason = Q4_VA_DENY_VA_COLLISION;

@@ -183,8 +183,10 @@ bool q4_tlb_push_piece(q4_think_loop_breaker_t *lb,
 
     if (stream_kind != 1 && stream_kind != 2) return lb->wrap_triggered;
 
-    /* Count UTF-8 whitespace-delimited words for Edge0 #237 300-word wrap threshold */
-    if (piece_utf8 && piece_len > 0u) {
+    /* Count UTF-8 whitespace-delimited words for Edge0 #237 300-word wrap threshold.
+     * Zero-length pieces (piece_utf8 != NULL && piece_len == 0, e.g. incomplete multi-byte
+     * Arabic/CJK UTF-8 BPE chunks) must NOT falsely inflate wrap_words_seen! */
+    if (piece_utf8) {
         for (size_t i = 0u; i < piece_len; ++i) {
             unsigned char c = (unsigned char)piece_utf8[i];
             bool is_ws = (c == ' ' || c == '\t' || c == '\n' || c == '\r');

@@ -103,6 +103,7 @@ def _posix_bash_argv(bash_cmd: str) -> List[str]:
 
 V30_FROZEN_IMAGE_JNI_EXPORTS: Set[str] = FROZEN_IMAGE_JNI_EXPORTS | {
     "Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerateLayered",
+    "Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageUpscale",
 }
 
 V30_FROZEN_OCR_JNI_EXPORTS: Set[str] = FROZEN_OCR_JNI_EXPORTS | {
@@ -131,12 +132,25 @@ V8_ADDITIVE_AUDIO_JAVA_EXPORTS: Set[str] = {
     "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnUnload",
 }
 
+V50_ADDITIVE_AUDIO_JAVA_EXPORTS: Set[str] = {
+    "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16Streaming",
+}
+
+V50_FROZEN_AV_VIDEO_JNI_EXPORTS: Set[str] = {
+    "Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeOpen",
+    "Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeClose",
+    "Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeGetCapabilities",
+    "Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson",
+    "Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson",
+}
+
 V30_DSP_TARGETS: Tuple[Tuple[str, str, str, str, str, bool], ...] = (
     ("dsp_v81", "dsp/build/libq4_dsp_skel.so", "v81", "0x81", "dsp/asm", False),
     ("dsp_v79", "dsp/build/libq4_dsp_skel_v79.so", "v79", "0x79", "dsp/asm", False),
     ("dsp_v85", "dsp/build/libq4_dsp_skel_v85.so", "v85", "0x85", "dsp/asm", False),
     ("dsp_img_v81", "dsp_img/build/libq4_img_skel.so", "v81", "0x81", "dsp_img/asm", True),
     ("dsp_img_v79", "dsp_img/build/libq4_img_skel_v79.so", "v79", "0x79", "dsp_img/asm", True),
+    ("dsp_img_v85", "dsp_img/build/libq4_img_skel_v85.so", "v85", "0x85", "dsp_img/asm", True),
 )
 
 V30_SPDX_PREFIXES: Tuple[str, ...] = (
@@ -409,7 +423,7 @@ def audit_audio_jni_elf_bytes(
     except Exception:
         exports = set()
     java_exports = {s for s in exports if s.startswith("Java_")}
-    allowed_java = FROZEN_AUDIO_JAVA_EXPORTS | V8_ADDITIVE_AUDIO_JAVA_EXPORTS
+    allowed_java = FROZEN_AUDIO_JAVA_EXPORTS | V8_ADDITIVE_AUDIO_JAVA_EXPORTS | V50_ADDITIVE_AUDIO_JAVA_EXPORTS
     allowed_all = allowed_java | {"JNI_OnLoad", "JNI_OnUnload"}
     missing = sorted(FROZEN_AUDIO_JAVA_EXPORTS - java_exports)
     extra_java = sorted(java_exports - allowed_java)
@@ -501,7 +515,7 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
             )
         )
 
-    # 5th Play JNI lib: libharmony_audio_engine.so (exact 11 Java_* symbols)
+    # 5th Play JNI lib: libharmony_audio_engine.so (11 legacy + 3 V8 SmartTurn + 1 V50 Streaming ASR)
     aud_rel = "src_audio/build/libharmony_audio_engine.so"
     aud_p = repo_root / aud_rel
     if not aud_p.is_file():
@@ -519,12 +533,28 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
         r_aud.details["sha256"] = sha256_file(aud_p)
         results.append(r_aud)
 
+    # 6th Play JNI lib: libharmony_av_video_engine.so (exact 5 HarmonyAvVideoNative_* symbols)
+    av_rel = "src_audio/build/libharmony_av_video_engine.so"
+    results.append(
+        _audit_elf_file(
+            path=repo_root / av_rel,
+            label=av_rel,
+            allowed_needed=NDK_SYSTEM_NEEDED,
+            forbid_runpath=True,
+            expected_soname="libharmony_av_video_engine.so",
+            frozen_jni_exports=V50_FROZEN_AV_VIDEO_JNI_EXPORTS,
+            allowed_jni_prefix="Java_com_harmony_qwen4_service_HarmonyAvVideoNative_",
+            require_stack_protector=True,
+        )
+    )
+
     # 5 standalone ARM64 CLIs
     clis = [
         ("src/build/q4-npu", CLI_Q4_NPU_ALLOWED_NEEDED, False),
         ("src_img/build/q4-img", NDK_SYSTEM_NEEDED, True),
         ("src_ocr/build/q4-ocr", NDK_SYSTEM_NEEDED, True),
         ("src_audio/build/q4-audio", NDK_SYSTEM_NEEDED, True),
+        ("src_audio/build/q4-av-video", NDK_SYSTEM_NEEDED, True),
     ]
     for rel, allowed_need, forbid_rp in clis:
         results.append(
@@ -805,6 +835,42 @@ def run_selftest() -> int:
         "Audio V8 JNI=14 (11 legacy + 3 additive Smart Turn) clean PASS",
     )
 
+    good_aud_v50 = v20._make_synthetic_elf64(
+        needed=("libc.so", "libm.so", "liblog.so"),
+        soname="libharmony_audio_engine.so",
+        exports=sorted(
+            FROZEN_AUDIO_JAVA_EXPORTS | V8_ADDITIVE_AUDIO_JAVA_EXPORTS | V50_ADDITIVE_AUDIO_JAVA_EXPORTS
+        ),
+    )
+    ra1_v50 = audit_audio_jni_elf_bytes("libharmony_audio_engine.so", good_aud_v50)
+    expect(
+        ra1_v50.passed
+        and ra1_v50.details["audio_java_jni_count"] == 15
+        and ra1_v50.details["legacy_audio_jni_missing"] == 0,
+        "Audio V50 JNI=15 (11 legacy + 3 SmartTurn + 1 streaming ASR) clean PASS",
+    )
+
+    good_av = v20._make_synthetic_elf64(
+        needed=("libc.so", "libm.so", "liblog.so"),
+        soname="libharmony_av_video_engine.so",
+        exports=sorted(V50_FROZEN_AV_VIDEO_JNI_EXPORTS),
+    )
+    rav1 = audit_arm64_elf_bytes(
+        "libharmony_av_video_engine.so",
+        good_av,
+        NDK_SYSTEM_NEEDED,
+        True,
+        "libharmony_av_video_engine.so",
+        V50_FROZEN_AV_VIDEO_JNI_EXPORTS,
+        "Java_com_harmony_qwen4_service_HarmonyAvVideoNative_",
+    )
+    expect(rav1.passed and len(V50_FROZEN_AV_VIDEO_JNI_EXPORTS) == 5, "AV-Video JNI=5 clean PASS")
+
+    expect(
+        any(k == "dsp_img_v85" for k, *_ in V30_DSP_TARGETS) and len(V30_DSP_TARGETS) == 6,
+        "V30_DSP_TARGETS includes all 6 DSP ELFs (incl. dsp_img_v85)",
+    )
+
     bad_aud = v20._make_synthetic_elf64(
         needed=("libc.so", "libm.so", "liblog.so"),
         soname="libharmony_audio_engine.so",
@@ -827,7 +893,7 @@ def run_selftest() -> int:
         V30_FROZEN_IMAGE_JNI_EXPORTS,
         "Java_com_harmony_qwen4_service_HarmonyImageNative_",
     )
-    expect(ri1.passed and len(V30_FROZEN_IMAGE_JNI_EXPORTS) == 7, "Image JNI=7 clean PASS")
+    expect(ri1.passed and len(V30_FROZEN_IMAGE_JNI_EXPORTS) == 8, "Image JNI=8 (incl. nativeImageUpscale) clean PASS")
 
     good_ocr = v20._make_synthetic_elf64(
         needed=("libc.so", "libm.so", "liblog.so", "libdl.so"),

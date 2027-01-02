@@ -697,7 +697,7 @@ int q4_fitq207_verify_config_json_file(const q4_fitq207_meta_info_t *info,
     }
     f207_sha256_ctx_t sha;
     f207_sha256_init(&sha);
-    uint8_t chunk[16384];
+    uint8_t chunk[4096];
     uint64_t total = 0ULL;
     for (;;) {
         ssize_t n = read(fd, chunk, sizeof(chunk));
@@ -1056,6 +1056,12 @@ int q4_exact_bf_validate_hdr(const q4_exact_bf_mat_hdr_t *hdr,
         (uint64_t)hdr->scale_off > cap || req_scale_bytes > cap - (uint64_t)hdr->scale_off) {
         return Q4_FITQ207_ERR_BAD_EBF_HDR;
     }
+    /* Reject overlapping [elem_off, elem_end) and [scale_off, scale_end) payload spans. */
+    const uint64_t elem_end  = (uint64_t)hdr->elem_off + req_elem_bytes;
+    const uint64_t scale_end = (uint64_t)hdr->scale_off + req_scale_bytes;
+    if ((uint64_t)hdr->elem_off < scale_end && (uint64_t)hdr->scale_off < elem_end) {
+        return Q4_FITQ207_ERR_BAD_EBF_HDR;
+    }
     return Q4_FITQ207_OK;
 }
 
@@ -1076,7 +1082,7 @@ static int ebf_eval_common(const uint8_t *blob,
 
     const uint8_t *elems  = blob + hdr.elem_off;
     const uint8_t *scales = blob + hdr.scale_off;
-    const uint32_t sc_cols = (hdr.n_cols + hdr.block_c - 1u) / hdr.block_c;
+    const uint64_t sc_cols = ((uint64_t)hdr.n_cols + (uint64_t)hdr.block_c - 1ULL) / (uint64_t)hdr.block_c;
     const uint32_t stored_cols = (hdr.elem_fmt == Q4_EBF_FMT_FP4_E2M1)
                                ? (hdr.n_cols >> 1) : hdr.n_cols;
 

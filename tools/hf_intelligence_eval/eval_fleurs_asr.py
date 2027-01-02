@@ -77,17 +77,23 @@ def main():
     errs = sum(1 for _, rc in outs if rc != 0)
     refs_norm = [norm_text(r["raw_ref"], lang_code) for r in rows]
     hyps_norm = [norm_text(h, lang_code) for h in hyps]
-    pairs = [(r, h) for r, h in zip(refs_norm, hyps_norm) if r]
+    # Issue #438: Score raw and normalized WER/CER over the exact same valid non-empty row subset.
+    valid_rows = [
+        (r["raw_ref"].strip(), h, rn, hn)
+        for r, h, rn, hn in zip(rows, hyps, refs_norm, hyps_norm)
+        if rn and r["raw_ref"].strip()
+    ]
     summary = {
         "pack": Path(args.q4aud).name,
         "dataset": f"google/fleurs:{args.lang_dir}:test",
         "n_utterances": len(rows),
+        "n_scored": len(valid_rows),
         "errors": errs,
         "elapsed_s": round(time.time() - t0, 2),
-        "wer_norm_pct": round(jiwer.wer([p[0] for p in pairs], [p[1] for p in pairs]) * 100.0, 3),
-        "cer_norm_pct": round(jiwer.cer([p[0] for p in pairs], [p[1] for p in pairs]) * 100.0, 3),
-        "wer_raw_pct": round(jiwer.wer([r["raw_ref"].strip() for r in rows], hyps) * 100.0, 3),
-        "cer_raw_pct": round(jiwer.cer([r["raw_ref"].strip() for r in rows], hyps) * 100.0, 3),
+        "wer_norm_pct": round(jiwer.wer([p[2] for p in valid_rows], [p[3] for p in valid_rows]) * 100.0, 3) if valid_rows else 0.0,
+        "cer_norm_pct": round(jiwer.cer([p[2] for p in valid_rows], [p[3] for p in valid_rows]) * 100.0, 3) if valid_rows else 0.0,
+        "wer_raw_pct": round(jiwer.wer([p[0] for p in valid_rows], [p[1] for p in valid_rows]) * 100.0, 3) if valid_rows else 0.0,
+        "cer_raw_pct": round(jiwer.cer([p[0] for p in valid_rows], [p[1] for p in valid_rows]) * 100.0, 3) if valid_rows else 0.0,
     }
     Path(args.out).write_text(json.dumps({"summary": summary}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))

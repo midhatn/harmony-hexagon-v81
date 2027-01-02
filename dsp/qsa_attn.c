@@ -11864,6 +11864,7 @@ static int q4_qsa_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 memcpy(ix->snap_tail_pos3d, ix->ix_tail_pos3d, sizeof(ix->ix_tail_pos3d));
                 ix->snap_tail_pos3d_valid = ix->ix_tail_pos3d_valid;
                 ix->snap_len = ix->ix_len;
+                qsa_c4_pending_reset(&ix->c4_pending, ix->snap_len);
                 if (ctx->shadow.qsa_pos3d) {
                     ctx->shadow.qsa_is_mr = (uint8_t)(is_mr ? 1u : 0u);
                     if (is_mr && batch_k <= ctx->shadow.max_k) {
@@ -12347,15 +12348,37 @@ qsa_idx_done: ;
         ctx->loop_qsa_batch_k = 0u;
     }
 
-    /* Restore indexer snapshot on non-mutating verify */
+    /* Restore indexer snapshot on non-mutating verify.
+     * Harmony v5.0 (qsa-hisparse #11): Use ix->c4_pending to detect any speculative
+     * partial/dual-pending C4 block overwritten during nomut verify and restore the
+     * sentinel ix_dead block at snap_blk so stale speculative C4 groups never leak! */
     if (nomut && !ctx->loop_extra_pass && has_idx_k) {
+        const uint32_t snap_blk = ix->snap_len >> 2;
+        const int had_dual_c4 = (ix->c4_pending.active_dual_count > 0u ||
+                                 ix->c4_pending.committed_prefix_len > ix->snap_len) ? 1 : 0;
         memcpy(ix->ix_tail, ix->snap_tail, sizeof(ix->ix_tail));
         memcpy(ix->ix_dead, ix->snap_dead, sizeof(ix->ix_dead));
         memcpy(ix->ix_dead_bf16, ix->snap_dead_bf16, sizeof(ix->ix_dead_bf16));
         memcpy(ix->ix_tail_pos3d, ix->snap_tail_pos3d, sizeof(ix->ix_tail_pos3d));
         ix->ix_tail_pos3d_valid = ix->snap_tail_pos3d_valid;
         ix->ix_len = ix->snap_len;
-        qsa_quest_invalidate_ix(ix, ix->snap_len >> 2);
+        if (had_dual_c4 && ix->snap_len > 0u) {
+            if (ix->ix_pooled && snap_blk < ix->ix_cap_blocks) {
+                memcpy(ix->ix_pooled + (size_t)snap_blk * Q4_QSA_IDX_DIM,
+                       ix->ix_dead, Q4_QSA_IDX_DIM * sizeof(float));
+            }
+            if (ix->ix_pooled_bf16 && snap_blk < ix->ix_bf16_cap_blocks) {
+                memcpy(ix->ix_pooled_bf16 + (size_t)snap_blk * Q4_QSA_IDX_DIM,
+                       ix->ix_dead_bf16, Q4_QSA_IDX_DIM * sizeof(uint16_t));
+            }
+            for (uint32_t r = 0u; r < 4u; r++) {
+                if (ix->ext40_rec_blk[r] != 0xFFFFFFFFu && ix->ext40_rec_blk[r] >= snap_blk) {
+                    ix->ext40_rec_blk[r] = 0xFFFFFFFFu;
+                }
+            }
+        }
+        qsa_c4_pending_reset(&ix->c4_pending, ix->snap_len);
+        qsa_quest_invalidate_ix(ix, snap_blk);
     }
 
     /* Wave-9 Pillar 1: Evict oldest 64-tok ring pages strictly on committed (!nomut) steps! */

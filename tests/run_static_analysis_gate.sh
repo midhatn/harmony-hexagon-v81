@@ -452,7 +452,15 @@ PYEOF
 
         if module_enabled "audio"; then
             mapfile -t AUDIO_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_audio/build_audio.sh" "${ROOT_DIR}/src_audio")
-            [[ -f "${ROOT_DIR}/src_audio/q4_audio_cli.c" ]] && AUDIO_SRCS+=("${ROOT_DIR}/src_audio/q4_audio_cli.c")
+            for avf in \
+                "${ROOT_DIR}/src_audio/q4_audio_cli.c" \
+                "${ROOT_DIR}/src_audio/q4_av_ced_tiny.c" \
+                "${ROOT_DIR}/src_audio/q4_av_campp.c" \
+                "${ROOT_DIR}/src_audio/q4_av_diarize.c" \
+                "${ROOT_DIR}/src_audio/q4_av_visual_asd.c" \
+                "${ROOT_DIR}/src_audio/q4_av_video_cli.c"; do
+                [[ -f "${avf}" ]] && AUDIO_SRCS+=("${avf}")
+            done
             AUDIO_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_audio"
             append_module_tus "audio" "${AUDIO_FLAGS}" "${AUDIO_SRCS[@]}"
         fi

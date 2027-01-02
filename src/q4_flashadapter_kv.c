@@ -796,8 +796,8 @@ int q4_fa_attend_pages_gqa_ex(const float *q_post_rope_qhx256,
         }
         for (uint32_t s = 0u; s < n_sidecar_toks; ++s) {
             if (sidecar_pos[s] >= max_visible_tok) continue;
-            const uint16_t *ks = sidecar_k_f16 + ((size_t)s * Q4_FA_KV_HEADS + kvh) * Q4_FA_HEAD_DIM;
-            const uint16_t *vs = sidecar_v_f16 + ((size_t)s * Q4_FA_KV_HEADS + kvh) * Q4_FA_HEAD_DIM;
+            const uint16_t *ks = sidecar_k_f16 + ((size_t)s * (size_t)kv_heads + (size_t)kvh) * Q4_FA_HEAD_DIM;
+            const uint16_t *vs = sidecar_v_f16 + ((size_t)s * (size_t)kv_heads + (size_t)kvh) * Q4_FA_HEAD_DIM;
             double dot = 0.0;
             for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
                 const float kf = q4_tq_f16_to_f32(ks[d]);
@@ -5259,6 +5259,23 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         }
     }
 
+    /* Heap-allocate per-call verify scratch (~24 KiB) to keep host/Android worker pthread stacks < 2 KiB. */
+    typedef struct fa_d0_verify_scratch {
+        q4_fa_ufs_page_t        open_packed;
+        uint32_t                exact_pages[Q4_FA_MAX_PREFETCH_PAGES];
+        const q4_fa_ufs_page_t *page_ptrs[Q4_FA_MAX_PREFETCH_PAGES];
+        uint32_t                pinned_slots[Q4_FA_MAX_PREFETCH_PAGES];
+        fa_cold_miss_req_t      cold_reqs[Q4_FA_MAX_PREFETCH_PAGES];
+    } fa_d0_verify_scratch_t;
+    fa_d0_verify_scratch_t *d0_scr = (fa_d0_verify_scratch_t *)calloc(1u, sizeof(*d0_scr));
+    if (!d0_scr) {
+        free(temp_sync_pages);
+        free(side_pos_snap);
+        free(side_k_snap);
+        free(side_v_snap);
+        return Q4_FA_ERR_OOM;
+    }
+
     pthread_mutex_lock(&fa->mu);
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
     const uint32_t n_kv = ls->seq_len;
@@ -5266,6 +5283,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
         if (out_verify_opt) *out_verify_opt = vr;
         pthread_mutex_unlock(&fa->mu);
+        free(d0_scr);
         free(temp_sync_pages);
         free(side_pos_snap);
         free(side_k_snap);
@@ -5276,7 +5294,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
     /* 1. Compute EXACT d=0 QSA top-k pages (or Guarded HKV Working-Set Reuse when R in [2..8]
      *    and query cosine >= drift_cos_tau >= 0.55!). */
     const uint32_t cur_n_pages_init = ((n_kv - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
-    uint32_t exact_pages[Q4_FA_MAX_PREFETCH_PAGES];
+    uint32_t *exact_pages = d0_scr->exact_pages;
     uint32_t n_exact   = 0u;
     uint32_t pd_misses = 0u;
     bool reused_ws = false;
@@ -5331,6 +5349,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             r4_sc = (float *)calloc((size_t)n_r4, sizeof(float));
             if (!r4_sc) {
                 pthread_mutex_unlock(&fa->mu);
+                free(d0_scr);
                 free(temp_sync_pages);
                 free(side_pos_snap);
                 free(side_k_snap);
@@ -5341,6 +5360,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             if (src != Q4_FA_OK) {
                 free(r4_sc);
                 pthread_mutex_unlock(&fa->mu);
+                free(d0_scr);
                 free(temp_sync_pages);
                 free(side_pos_snap);
                 free(side_k_snap);
@@ -5375,6 +5395,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         free(r4_sc);
         if (trc != Q4_FA_OK) {
             pthread_mutex_unlock(&fa->mu);
+            free(d0_scr);
             free(temp_sync_pages);
             free(side_pos_snap);
             free(side_k_snap);
@@ -5434,25 +5455,24 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
 
     /* Pack currently open partial page if present and freeze its snapshotted page_id
      * across subsequent fa->mu unlocks (cv_slot wait / cold-miss pread). */
-    q4_fa_ufs_page_t open_packed;
+    q4_fa_ufs_page_t *open_packed_p = &d0_scr->open_packed;
     bool has_open = false;
     uint32_t open_pid_snap = Q4_FA_INVALID_U32;
     if (ls->open_page_id != Q4_FA_INVALID_U32 && ls->open_valid_toks > 0u) {
         if (q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, ls->open_page_id,
                                       fa->next_write_seq,
                                       ls->open_k, ls->open_v, ls->open_valid_toks,
-                                      &open_packed) == Q4_FA_OK) {
+                                      open_packed_p) == Q4_FA_OK) {
             has_open      = true;
-            open_pid_snap = open_packed.hdr.page_id;
+            open_pid_snap = open_packed_p->hdr.page_id;
         }
     }
 
     const bool has_spilled = (fa->spill_fd >= 0 && fa->next_disk_off > 0ULL && ls->inram_pages == NULL);
     const bool use_inram_fb = (!fa->cfg.enable_spill ||
                                (n_kv < fa->cfg.min_spill_ctx_toks && !has_spilled));
-    const q4_fa_ufs_page_t *page_ptrs[Q4_FA_MAX_PREFETCH_PAGES];
-    memset(page_ptrs, 0, sizeof(page_ptrs));
-    uint32_t pinned_slots[Q4_FA_MAX_PREFETCH_PAGES];
+    const q4_fa_ufs_page_t **page_ptrs = d0_scr->page_ptrs;
+    uint32_t *pinned_slots = d0_scr->pinned_slots;
     uint32_t n_pinned = 0u;
     uint32_t n_temp_sync = 0u;
     uint32_t n_ptrs = 0u;
@@ -5467,8 +5487,8 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         for (uint32_t i = 0u; i < n_exact; ++i) {
             const uint32_t pid = exact_pages[i];
             if (has_open && pid == open_pid_snap) {
-                page_ptrs[n_ptrs++] = &open_packed;
-                vr.n_inram_fallback_tokens += open_packed.hdr.valid_tokens;
+                page_ptrs[n_ptrs++] = open_packed_p;
+                vr.n_inram_fallback_tokens += open_packed_p->hdr.valid_tokens;
             } else if (ls->inram_pages && ls->inram_valid &&
                        pid < ls->inram_cap_pages && ls->inram_valid[pid] &&
                        temp_sync_pages && n_temp_sync < fa->topk_pages) {
@@ -5507,13 +5527,13 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
 
         /* Phase 1b: Pin all ready cache hits & reserve single-flight FA_SLOT_LOADING
          * slots for cold misses WITHOUT ever calling pthread_cond_wait! */
-        fa_cold_miss_req_t cold_reqs[Q4_FA_MAX_PREFETCH_PAGES];
+        fa_cold_miss_req_t *cold_reqs = d0_scr->cold_reqs;
         uint32_t n_cold = 0u;
 
         for (uint32_t i = 0u; rc == Q4_FA_OK && i < n_exact; ++i) {
             const uint32_t pid = exact_pages[i];
             if (has_open && pid == open_pid_snap) {
-                page_ptrs[i] = &open_packed;
+                page_ptrs[i] = open_packed_p;
                 vr.n_prefetch_hits++;
                 fa->stats.d0_prefetch_hits++;
                 continue;
@@ -5758,7 +5778,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                             if (pid >= ls->pages_cap || (pid / grp_pgs) != g) continue;
                             if (!fa_bitmap_get(ls->res_page_in_moments, pid)) continue;
                             const q4_fa_ufs_page_t *sub_pg = pg;
-                            if (pg == &open_packed) {
+                            if (pg == open_packed_p) {
                                 /* Open partial page (mid-rewrite or concurrently flushed while
                                  * unlocked): subtract the exact committed page from moments! */
                                 sub_pg = NULL;
@@ -5799,7 +5819,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                     !fa_bitmap_get(unf_bm, open_pid_snap) &&
                     !fa_bitmap_get(ls->res_page_in_moments, open_pid_snap) &&
                     (size_t)n_res_snap < snap_cap) {
-                    if (q4_fa_res_moment_from_page4k(&open_packed, n_kv, &res_snap[n_res_snap]) == Q4_FA_OK &&
+                    if (q4_fa_res_moment_from_page4k(open_packed_p, n_kv, &res_snap[n_res_snap]) == Q4_FA_OK &&
                         res_snap[n_res_snap].count > 0u) {
                         n_res_snap++;
                     }
@@ -5852,6 +5872,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         pthread_mutex_unlock(&fa->mu);
     }
 
+    free(d0_scr);
     free(temp_sync_pages);
     free(side_pos_snap);
     free(side_k_snap);

@@ -163,6 +163,11 @@ static void test_dflash2_hardening_guards(void) {
     CHECK(q4_v50_df2_decoupled_verify_width(8u, 0u, 256u) == 4u, "default 256E MoE n_max=4");
     CHECK(q4_v50_df2_decoupled_verify_width(8u, 7u, 256u) == 5u, "256E MoE clamps 7 -> 5");
     CHECK(q4_v50_df2_decoupled_verify_width(8u, 1u, 256u) == 3u, "256E MoE clamps 1 -> 3");
+    /* Red-team P1 regression: dn=4 (draft_b=5) with n_max=4 returns exact draft count 4 (no double -1u!) */
+    CHECK(q4_v50_df2_decoupled_verify_width(5u, 4u, 256u) == 4u &&
+          q4_v50_df2_decoupled_verify_width(8u, 3u, 256u) == 3u &&
+          q4_v50_df2_decoupled_verify_width(8u, 7u, 16u)  == 7u,
+          "P1 regression: decoupled verify width returns exact draft count & respects n_experts");
 
     /* llama.cpp#33537 inp_out_ids compact shrink */
     q4_v50_inp_out_plan_t ioplan;

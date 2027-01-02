@@ -36,9 +36,13 @@ static void vasd_set_err(char *buf, size_t cap, const char *msg) {
 #define LRASD_MAX_GRU_HID      1024u
 
 static bool av_mul_size_ok(size_t a, size_t b, size_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a != 0u && b > SIZE_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 static bool av_mul_size4_ok(size_t a, size_t b, size_t c, size_t d, size_t *out) {
@@ -49,9 +53,13 @@ static bool av_mul_size4_ok(size_t a, size_t b, size_t c, size_t d, size_t *out)
 }
 
 static bool av_mul_u32_ok(uint32_t a, uint32_t b, uint32_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a != 0u && b > UINT32_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 typedef struct av_conv_w_s {
@@ -357,10 +365,11 @@ static int yn_run_sep(const q4_av_yunet_ctx_t *ctx,
     const uint32_t Co = sep->c;
     size_t pw_elems = 0u, pw_bytes = 0u;
     const uint8_t *w_ptr = q4_aud_tensor_data(ctx->file, sep->pw.w);
-    if (!w_ptr ||
+    if (!w_ptr || H == 0u || W == 0u || Co == 0u ||
         !av_mul_u32_ok(H, W, &M) ||
         !av_mul_size_ok((size_t)M, (size_t)Co, &pw_elems) ||
-        !av_mul_size_ok(pw_elems, sizeof(float), &pw_bytes)) {
+        !av_mul_size_ok(pw_elems, sizeof(float), &pw_bytes) ||
+        pw_bytes == 0u) {
         return Q4_AUD_ERR_FORMAT;
     }
 
@@ -1348,6 +1357,9 @@ static int lrasd_run_bigru(const q4_audio_file_t *f,
                            int n_threads,
                            float *out_fw,
                            float *out_bw) {
+    if (!g_fw || !g_bw || g_fw->hid == 0u || g_bw->hid != g_fw->hid || T == 0u) {
+        return Q4_AUD_ERR_FORMAT;
+    }
     const uint32_t H = g_fw->hid;
     uint32_t h3 = 0u;
     size_t ih_e = 0u, ih_b = 0u, hh_b = 0u;

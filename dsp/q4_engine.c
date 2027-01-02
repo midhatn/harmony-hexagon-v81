@@ -3266,7 +3266,8 @@ void q4_engine_destroy(q4_engine_ctx_t *ctx) {
 
 static int q4_ensure_shadow(q4_engine_ctx_t *ctx, uint32_t batch_k) {
     if (ctx->shadow.max_k >= batch_k) return Q4_OK;
-    (void)q4_deltanet_flush_deferred(ctx);
+    int frc = q4_deltanet_flush_deferred(ctx);
+    if (frc != Q4_OK) return frc;
     uint32_t cap = (batch_k < 8u) ? 8u : batch_k;
     free(ctx->shadow.gdn_qkv);
     free(ctx->shadow.gdn_kv_norm);
@@ -10099,7 +10100,8 @@ static __attribute__((noinline)) int q4_agent_bind_slot_desc(
 
     q4_tp_flush_pending(ctx, 0, NULL);
     q4_vtcm_preload_drain(ctx);
-    (void)q4_deltanet_flush_deferred(ctx);
+    int frc = q4_deltanet_flush_deferred(ctx);
+    if (frc != Q4_OK) return frc;
     q4_state_desc_t *st = ctx->state;
 
     if (!ctx->agent_rt.slot_qsa_idx) {
@@ -10238,8 +10240,11 @@ static __attribute__((noinline)) int q4_agent_bind_slot_desc(
 
 static __attribute__((noinline)) void q4_agent_unbind_slot(q4_engine_ctx_t *ctx) {
     if (!ctx) return;
-    (void)q4_deltanet_flush_deferred(ctx);
+    const int frc = q4_deltanet_flush_deferred(ctx);
     const uint32_t prev_id = ctx->agent_rt.active_slot_id;
+    if (frc != Q4_OK) {
+        q4_deltanet_drop_deferred(ctx);
+    }
     if (prev_id < Q4_AGENT_MAX_SLOTS && ctx->agent_rt.slot_qsa_idx) {
         memcpy(ctx->agent_rt.slot_qsa_idx[prev_id], ctx->qsa_idx, sizeof(ctx->qsa_idx));
         memcpy(ctx->agent_rt.slot_qsa_evicted[prev_id], ctx->qsa_evicted_pages,

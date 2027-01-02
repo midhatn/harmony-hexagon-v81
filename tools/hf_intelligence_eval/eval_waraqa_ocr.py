@@ -76,12 +76,54 @@ def preprocess_line_waraqa_h96(img: Image.Image, line_height: int = 96, max_widt
     return buf, scaled_w, max(1, (scaled_w + 3) // 4)
 
 
-def ctc_greedy_visual_to_logical(logits: np.ndarray, alphabet: list[str]) -> str:
+def load_reference_alphabet(pack_path: str, alphabet_json: str | None = None) -> tuple[list[str], str]:
+    """Load the ONNX reference alphabet from an explicit standalone alphabet JSON/text file
+    (or upstream HF repo artifact) rather than blindly trusting the quantized .q4ocr pack (#439)."""
+    if alphabet_json:
+        ap = Path(alphabet_json)
+        raw = json.loads(ap.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw = raw.get("alphabet") or raw.get("vocab") or raw.get("chars") or []
+        if not isinstance(raw, list) or not raw:
+            raise ValueError(f"Invalid --ref-alphabet JSON: {alphabet_json}")
+        return [str(x) for x in raw], f"explicit:{ap.name}"
+
+    try:
+        from huggingface_hub import hf_hub_download as _dl
+        for cand in ("alphabet.json", "charset.json", "vocab.json"):
+            try:
+                p = _dl("Manny8777/waraqa-turath-h96", cand)
+                raw = json.loads(Path(p).read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    raw = raw.get("alphabet") or raw.get("vocab") or raw.get("chars") or []
+                if isinstance(raw, list) and raw:
+                    return [str(x) for x in raw], f"hf:{cand}"
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    print(
+        "[WARN] #439: No standalone upstream alphabet file found; falling back to .q4ocr pack alphabet "
+        "(pass --ref-alphabet to decouple ONNX reference from quantized pack).",
+        file=sys.stderr,
+    )
+    return load_q4ocr_alphabet(pack_path), "fallback:q4ocr_pack"
+
+
+def ctc_greedy_visual_to_logical(logits: np.ndarray, alphabet: list[str], oob_counter: list[int] | None = None) -> str:
     ids = np.argmax(logits, axis=-1).tolist()
     chars, prev = [], 0
     for k in ids:
-        if k != 0 and k != prev and (k - 1) < len(alphabet):
-            chars.append(alphabet[k - 1])
+        if k != 0 and k != prev:
+            if (k - 1) < len(alphabet):
+                chars.append(alphabet[k - 1])
+            else:
+                if oob_counter is not None:
+                    oob_counter[0] += 1
+                raise ValueError(
+                    f"CTC argmax id {k} out of range for alphabet len={len(alphabet)} (#439 fail-closed)"
+                )
         prev = k
     vis = "".join(chars).strip()
     try:
@@ -110,12 +152,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ocr-bin", required=True, help="Path to built src_ocr/build/q4-ocr-cpu")
     ap.add_argument("--q4ocr", required=True, help="Path to shipped waraqa_turath_h96_q8.q4ocr")
+    ap.add_argument("--ref-alphabet", default=None, help="Standalone ONNX reference alphabet JSON (#439)")
     ap.add_argument("--n-pages", type=int, default=50)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     onnx_p = hf_hub_download("Manny8777/waraqa-turath-h96", "waraqa-turath-h96-fp32.onnx")
-    alphabet = load_q4ocr_alphabet(args.q4ocr)
+    alphabet, alphabet_source = load_reference_alphabet(args.q4ocr, args.ref_alphabet)
+    oob_ids = [0]
     so = ort.SessionOptions()
     so.intra_op_num_threads = 8
     sess = ort.InferenceSession(onnx_p, sess_options=so, providers=["CPUExecutionProvider"])
@@ -165,7 +209,7 @@ def main():
                         feed["widths"] = np.array([scaled_w], dtype=np.int64)
                 out = sess.run(None, feed)[0]
                 logits = out[0] if (out.ndim == 3 and out.shape[0] == 1) else out.reshape(-1, out.shape[-1])
-                onnx_txt = ctc_greedy_visual_to_logical(logits[: min(valid_t, logits.shape[0])], alphabet)
+                onnx_txt = ctc_greedy_visual_to_logical(logits[: min(valid_t, logits.shape[0])], alphabet, oob_ids)
                 p2 = subprocess.run(
                     [args.ocr_bin, "--model", args.q4ocr, "--image", str(crop_p), "--line", "--no-dsp", "--threads", "2", "--json"],
                     capture_output=True, text=True, timeout=60,
@@ -193,6 +237,8 @@ def main():
         "dataset": f"ahmedheakl/arocrbench_arabicocr ({n_pages} real pages)",
         "n_pages": n_pages,
         "n_cropped_lines": len(all_line_onnx),
+        "ref_alphabet_source": alphabet_source,
+        "oob_ctc_ids": oob_ids[0],
         "elapsed_s": round(time.time() - t0, 1),
         "page_metrics_vs_gt": {
             "original_fp32_onnx_cropped_lines": score_pairs(page_refs, page_onnx_joined),

@@ -189,12 +189,8 @@ jobs:
                       ["gh", "release", "download", tag, "--dir", str(rel_dir)],
                       check=True,
                   )
-                  PINNED_NON_COMPILED_WEIGHTS = {
-                      "waraqa_v1_q8.q4ocr": (
-                          13498272,
-                          "764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a",
-                      ),
-                  }
+                  # Harmony v5.0: Waraqa OCR weights are on-demand Hub downloads (not compiled release assets).
+                  PINNED_NON_COMPILED_WEIGHTS: dict[str, tuple[int, str]] = {}
                   for asset in assets:
                       name = asset["name"]
                       if name == "SHA256SUMS.txt":

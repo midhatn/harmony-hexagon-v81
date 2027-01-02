@@ -222,6 +222,44 @@ static void test_exact_block_float_131(void) {
           "SM8750/v79 HVX FP8 strictly banned");
     CHECK(q4_arch_allows_hvx_fp8(81u) == 1u && q4_arch_allows_hvx_fp8(0x8081u) == 1u,
           "SM8850/v81 HVX FP8 allowed");
+
+    /* 6. Red-team P1 regression: 32-bit sc_cols overflow (n_cols=2, block_c=0xFFFFFFFFu)
+     *    and overlapping [elem_off, scale_off] spans MUST be handled/rejected fail-closed! */
+    {
+        uint8_t crafted[512];
+        memset(crafted, 0, sizeof(crafted));
+        q4_exact_bf_mat_hdr_t ch;
+        memset(&ch, 0, sizeof(ch));
+        ch.magic       = Q4_EXACT_BF_MAT_MAGIC;
+        ch.version     = Q4_EXACT_BF_MAT_VERSION;
+        ch.elem_fmt    = Q4_EBF_FMT_FP8_E4M3;
+        ch.scale_dtype = Q4_EBF_SCALE_F32;
+        ch.n_rows      = 4u;
+        ch.n_cols      = 2u;
+        ch.block_r     = 1u;
+        ch.block_c     = 0xFFFFFFFFu; /* 2u + 0xFFFFFFFFu - 1u overflows uint32_t -> 0u if not widened! */
+        ch.elem_off    = 128u;
+        ch.elem_bytes  = 8u;
+        ch.scale_off   = 256u;
+        ch.scale_bytes = 16u; /* 4 rows * 1 col * 4 bytes */
+        ch.total_bytes = 384u;
+        memcpy(crafted, &ch, sizeof(ch));
+        /* All 8 FP8 elements = +1.0 (0x38), row scales = {1, 2, 3, 4} */
+        memset(crafted + 128u, 0x38, 8u);
+        const float row_sc[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        memcpy(crafted + 256u, row_sc, sizeof(row_sc));
+
+        float dw[8] = { 0 };
+        CHECK(q4_exact_bf_dequant_blob_f32(crafted, 384u, dw, 8u) == Q4_FITQ207_OK &&
+              fabsf(dw[0] - 1.0f) < 1e-6f && fabsf(dw[2] - 2.0f) < 1e-6f &&
+              fabsf(dw[4] - 3.0f) < 1e-6f && fabsf(dw[6] - 4.0f) < 1e-6f,
+              "P1 regression: 64-bit sc_cols prevents 32-bit wrap when block_c=0xFFFFFFFFu");
+
+        /* Overlapping scale_off == elem_off MUST be refused! */
+        ch.scale_off = 128u;
+        CHECK(q4_exact_bf_validate_hdr(&ch, 384u, Q4_QT_EXACT_BF_FP8_E4M3, 4u, 2u) == Q4_FITQ207_ERR_BAD_EBF_HDR,
+              "P1 regression: overlapping elem_off & scale_off refused fail-closed");
+    }
 }
 
 int main(void) {
