@@ -5349,6 +5349,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             r4_sc = (float *)calloc((size_t)n_r4, sizeof(float));
             if (!r4_sc) {
                 pthread_mutex_unlock(&fa->mu);
+                free(d0_scr);
                 free(temp_sync_pages);
                 free(side_pos_snap);
                 free(side_k_snap);
@@ -5359,6 +5360,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             if (src != Q4_FA_OK) {
                 free(r4_sc);
                 pthread_mutex_unlock(&fa->mu);
+                free(d0_scr);
                 free(temp_sync_pages);
                 free(side_pos_snap);
                 free(side_k_snap);
@@ -5393,6 +5395,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         free(r4_sc);
         if (trc != Q4_FA_OK) {
             pthread_mutex_unlock(&fa->mu);
+            free(d0_scr);
             free(temp_sync_pages);
             free(side_pos_snap);
             free(side_k_snap);

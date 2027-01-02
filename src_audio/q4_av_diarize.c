@@ -22,9 +22,13 @@
 #define DIAR_MAX_CLUSTER_ITEMS 4096u
 
 static bool diar_mul_size_ok(size_t a, size_t b, size_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a != 0u && b > SIZE_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 void q4_av_diarize_cfg_default(q4_av_diarize_cfg_t *cfg) {
@@ -728,7 +732,6 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
                 }
                 if (sp_prob >= cfg.speech_prob_thr) {
                     if (n_act >= DIAR_MAX_CLUSTER_ITEMS) {
-                        last_in_seg = true;
                         break;
                     }
                     if (n_act == cap_act) {

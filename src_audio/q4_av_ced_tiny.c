@@ -142,15 +142,23 @@ static bool ced_ensure_f32(float **ptr, size_t *cap, size_t needed) {
 #define CED_MAX_WINDOWS 65536u
 
 static bool ced_mul_size_ok(size_t a, size_t b, size_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a != 0u && b > SIZE_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 static bool ced_mul_u32_ok(uint32_t a, uint32_t b, uint32_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a != 0u && b > UINT32_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 static void ced_set_err(char *buf, size_t cap, const char *msg) {
@@ -160,14 +168,14 @@ static void ced_set_err(char *buf, size_t cap, const char *msg) {
 static bool ced_load_f32(const q4_audio_file_t *f, const char *name,
                          size_t expected_elems, float **out_ptr) {
     const q4_audio_tensor_entry_t *te = q4_aud_find_tensor(f, name);
-    if (!te) return false;
+    if (!te || te->n_dims == 0u || expected_elems == 0u) return false;
     size_t n = 1u;
     for (uint32_t i = 0u; i < te->n_dims; i++) {
         if (te->dims[i] == 0u || n > SIZE_MAX / (size_t)te->dims[i]) return false;
         n *= (size_t)te->dims[i];
     }
     if (n != expected_elems) return false;
-    float *buf = (float *)malloc(n * sizeof(float));
+    float *buf = (float *)malloc(expected_elems * sizeof(float));
     if (!buf) return false;
     if (q4_aud_tensor_to_f32(f, te, buf, n) != Q4_AUD_OK) {
         free(buf);

@@ -93,15 +93,23 @@ struct q4_av_campp_ctx_s {
 #define CAM_MAX_FRAMES 65536u
 
 static bool cam_mul_size_ok(size_t a, size_t b, size_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a != 0u && b > SIZE_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 static bool cam_mul_u32_ok(uint32_t a, uint32_t b, uint32_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
     if (a != 0u && b > UINT32_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 static void cam_set_err(char *buf, size_t cap, const char *msg) {
@@ -900,6 +908,7 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
 
         /* Hoist reusable per-block scratch across all blk->depth dense layers
          * (eliminates 7 * depth inner-loop malloc/calloc/free calls per block). */
+        if (blk->depth > 0u) {
         uint32_t max_bn_c = 0u, max_out_c = 0u, max_mid_c = 0u;
         for (uint32_t j = 0u; j < blk->depth; j++) {
             if (blk->layers[j].l1.co  > max_bn_c)  max_bn_c  = blk->layers[j].l1.co;
@@ -909,7 +918,9 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
         uint32_t max_bn_c3 = 0u;
         size_t max_z_e = 0u, max_z_b = 0u, max_col3_e = 0u, max_col3_b = 0u;
         size_t max_loc_e = 0u, max_loc_b = 0u, max_ctx_e = 0u, max_c1_e = 0u, max_mask_e = 0u;
-        if (!cam_mul_u32_ok(max_bn_c, 3u, &max_bn_c3) ||
+        size_t max_ctx_b = 0u, max_c1_b = 0u, max_mask_b = 0u, max_gmean_b = 0u;
+        if (max_bn_c == 0u || max_out_c == 0u || max_mid_c == 0u ||
+            !cam_mul_u32_ok(max_bn_c, 3u, &max_bn_c3) ||
             !cam_mul_size_ok((size_t)T2, (size_t)max_bn_c, &max_z_e) ||
             !cam_mul_size_ok(max_z_e, sizeof(float), &max_z_b) ||
             !cam_mul_size_ok((size_t)T2, (size_t)max_bn_c3, &max_col3_e) ||
@@ -917,18 +928,22 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
             !cam_mul_size_ok((size_t)T2, (size_t)max_out_c, &max_loc_e) ||
             !cam_mul_size_ok(max_loc_e, sizeof(float), &max_loc_b) ||
             !cam_mul_size_ok((size_t)n_segs, (size_t)max_bn_c, &max_ctx_e) ||
+            !cam_mul_size_ok(max_ctx_e, sizeof(float), &max_ctx_b) ||
             !cam_mul_size_ok((size_t)n_segs, (size_t)max_mid_c, &max_c1_e) ||
-            !cam_mul_size_ok((size_t)n_segs, (size_t)max_out_c, &max_mask_e)) {
+            !cam_mul_size_ok(max_c1_e, sizeof(float), &max_c1_b) ||
+            !cam_mul_size_ok((size_t)n_segs, (size_t)max_out_c, &max_mask_e) ||
+            !cam_mul_size_ok(max_mask_e, sizeof(float), &max_mask_b) ||
+            !cam_mul_size_ok((size_t)max_bn_c, sizeof(float), &max_gmean_b)) {
             free(dense_buf); free(bn_tmp);
             return Q4_AUD_ERR_OOM;
         }
-        float *z_tc   = (float *)malloc(max_z_b ? max_z_b : sizeof(float));
-        float *col3   = (float *)malloc(max_col3_b ? max_col3_b : sizeof(float));
-        float *loc_tc = (float *)malloc(max_loc_b ? max_loc_b : sizeof(float));
-        float *ctx_s  = (float *)malloc((max_ctx_e ? max_ctx_e : 1u) * sizeof(float));
-        float *c1_s   = (float *)malloc((max_c1_e ? max_c1_e : 1u) * sizeof(float));
-        float *mask_s = (float *)malloc((max_mask_e ? max_mask_e : 1u) * sizeof(float));
-        float *g_mean = (float *)malloc((max_bn_c ? (size_t)max_bn_c : 1u) * sizeof(float));
+        float *z_tc   = (float *)malloc(max_z_b);
+        float *col3   = (float *)malloc(max_col3_b);
+        float *loc_tc = (float *)malloc(max_loc_b);
+        float *ctx_s  = (float *)malloc(max_ctx_b);
+        float *c1_s   = (float *)malloc(max_c1_b);
+        float *mask_s = (float *)malloc(max_mask_b);
+        float *g_mean = (float *)malloc(max_gmean_b);
         if (!z_tc || !col3 || !loc_tc || !ctx_s || !c1_s || !mask_s || !g_mean) {
             free(dense_buf); free(bn_tmp); free(z_tc); free(col3);
             free(loc_tc); free(ctx_s); free(c1_s); free(mask_s); free(g_mean);
@@ -942,7 +957,8 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
             const uint32_t out_c  = ly->loc.co;
             const uint32_t mid_c  = ly->c1.co;
             const uint32_t dil    = blk->dilation;
-            if (ly->bn.c > c_final || c_pos > c_final || out_c > c_final - c_pos) {
+            if (bn_c == 0u || bn_c > max_bn_c || out_c > max_out_c || mid_c > max_mid_c ||
+                ly->bn.c > c_final || c_pos > c_final || out_c > c_final - c_pos) {
                 free(dense_buf); free(bn_tmp); free(z_tc); free(col3);
                 free(loc_tc); free(ctx_s); free(c1_s); free(mask_s); free(g_mean);
                 return Q4_AUD_ERR_FORMAT;
@@ -1034,6 +1050,7 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
         }
         free(z_tc); free(col3); free(loc_tc);
         free(ctx_s); free(c1_s); free(mask_s); free(g_mean);
+        }
 
         /* Transition: BN + ReLU + 1x1 Conv1D (+ ReLU on block 3 out_nonlinear) */
         bn_relu_tc(dense_buf, &blk->tr_bn, T2, c_final, bn_tmp);
