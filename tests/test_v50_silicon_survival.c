@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "q4_cdsp_health_guard.h"
 #include "q4_fastrpc_va_ledger.h"
@@ -138,6 +139,13 @@ static void test_03_fastrpc_va_bit56_and_64_cap(void) {
     CHECK(!q4_va_ledger_check_64_mapping_cap(&ledger, 0x900000000ULL, 4096ULL, &reason) &&
           reason == Q4_VA_DENY_SLOTS_EXHAUSTED,
           "65th mapping rejected by 64-mapping cap");
+
+    /* #469.9: wrapping dsp_va + aligned range MUST fail closed with Q4_VA_DENY_VA_COLLISION */
+    CHECK(q4_va_ledger_init(&ledger, 0x8081u, 8u, true, 0ULL),
+          "re-init FastRPC VA ledger for #469.9");
+    CHECK(!q4_va_ledger_check_64_mapping_cap(&ledger, UINT64_MAX - 4095ULL, 8192ULL, &reason) &&
+          reason == Q4_VA_DENY_VA_COLLISION,
+          "#469.9: wrapping dsp_va + aligned rejected with Q4_VA_DENY_VA_COLLISION");
 }
 
 /* 4. Mobiinfer #351/#465/#377/#379 + IRIDIS 60% LMK */
@@ -581,6 +589,85 @@ static void test_08_redteam_p1_p2_p3_regressions(void) {
         }
         q4_engine_close(e1);
         q4_engine_close(e2);
+    }
+
+    /* 6. Issue #469 regressions: HKV SBOX unclamped width / NULL boxes, tier overflow,
+     *    thermal probe symlink/header fail-closed, CDSP sentinel symlink guard. */
+    {
+        /* #469.3: sbox_width_blks clamped <= n_r4_blocks & NULL boxes refused */
+        float bk[8u * Q4_FA_IDX_DIM];
+        memset(bk, 0, sizeof(bk));
+        q4_hkv_sbox_index_t sidx;
+        CHECK(q4_hkv_sbox_index_build_f32(&sidx, bk, 8u, 0x40000001u) == Q4_HKV_OK &&
+              sidx.sbox_width_blks == 8u && sidx.n_sboxes == 1u,
+              "#469.3: sbox_index_build_f32 clamps oversized sbox_width_blks to n_r4_blocks");
+        q4_hkv_sbox_index_destroy(&sidx);
+
+        q4_hkv_sbox_index_t bad_idx;
+        memset(&bad_idx, 0, sizeof(bad_idx));
+        bad_idx.n_sboxes = 1u;
+        bad_idx.total_r4_blocks = 8u;
+        bad_idx.sbox_width_blks = 8u;
+        bad_idx.boxes = NULL;
+        float qix[Q4_FA_IDX_Q_FLOATS];
+        memset(qix, 0, sizeof(qix));
+        uint32_t out_b[4] = { 0 }, out_n = 0u;
+        CHECK(q4_hkv_sbox_stage1a_topk(&bad_idx, qix, 4u, 0.0f, Q4_HKV_SBOX_RANK_UB_ONLY,
+                                       0u, NULL, NULL, out_b, NULL, &out_n, NULL) == Q4_HKV_ERR_INVALID_ARG,
+              "#469.3: sbox_stage1a_topk refuses NULL idx->boxes");
+
+        /* #469.11: HKV tier_evaluate rejects uint64_t overflow & handles UINT32_MAX sbox_w safely */
+        q4_hkv_tier_controller_t tctrl;
+        q4_hkv_tier_controller_init(&tctrl);
+        q4_hkv_tier_input_t tin;
+        memset(&tin, 0, sizeof(tin));
+        tin.requested_mode      = Q4_HKV_TIER_AUTO;
+        tin.total_device_ram_mb = 16384.0;
+        tin.mem_avail_mb        = 8192.0;
+        tin.n_qsa_layers        = 10u;
+        tin.context_len_toks    = 32768u;
+        tin.sbox_width_blks     = UINT32_MAX;
+        tin.moe_budget_bytes    = UINT64_MAX - 1024ULL;
+        tin.engram_budget_bytes = 2048ULL;
+        q4_hkv_tier_decision_t tdec;
+        CHECK(q4_hkv_tier_evaluate(&tctrl, &tin, 1000ULL, &tdec) == Q4_HKV_ERR_OVERFLOW,
+              "#469.11: q4_hkv_tier_evaluate fails closed on uint64_t RAM budget overflow");
+
+        /* #469.13 & #469.15: symlink refusal in q4_rm_probe_exact_dense_bytes & sentinel loader */
+        char tmpl[] = "/tmp/q4_i469_XXXXXX";
+        char *td = mkdtemp(tmpl);
+        CHECK(td != NULL, "#469 tmpdir created");
+        if (td) {
+            char real_f[256], link_f[256];
+            snprintf(real_f, sizeof(real_f), "%s/real.bin", td);
+            snprintf(link_f, sizeof(link_f), "%s/link.bin", td);
+            FILE *fp = fopen(real_f, "wb");
+            if (fp) {
+                uint8_t zeros[256];
+                memset(zeros, 0, sizeof(zeros));
+                fwrite(zeros, 1u, sizeof(zeros), fp);
+                fclose(fp);
+            }
+            if (symlink(real_f, link_f) == 0) {
+                q4_rm_dense_probe_t probe;
+                CHECK(q4_rm_probe_exact_dense_bytes(link_f, &probe) != 0,
+                      "#469.13: q4_rm_probe_exact_dense_bytes rejects symlink via O_NOFOLLOW");
+                /* Write a valid crash sentinel into real_f so following symlink would set prior_fail_count=5 */
+                FILE *sfp = fopen(real_f, "wb");
+                if (sfp) {
+                    const char *sbody = "version=1\nin_progress=1\nfail_count=5\nlast_ts_ms=900\nlast_pid=42\nfingerprint=fp-test\n";
+                    fwrite(sbody, 1u, strlen(sbody), sfp);
+                    fclose(sfp);
+                }
+                q4_cdsp_sentinel_decision_t sdec;
+                CHECK(q4_cdsp_sentinel_begin_probe(link_f, "fp-test", 1000ULL, 2u, 10000ULL, &sdec) == 0 &&
+                      sdec.recovered_from_corrupt == 1u && sdec.prior_fail_count == 0u,
+                      "#469.15: load_sentinel_file refuses symlink via O_NOFOLLOW (recovered_from_corrupt=1, target ignored)");
+                unlink(link_f);
+            }
+            unlink(real_f);
+            rmdir(td);
+        }
     }
 }
 

@@ -8972,6 +8972,27 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
     eng->rm_is_freq_tiered  = false;
     eng->rm_has_perm_sha256 = false;
     memset(eng->rm_perm_sha256, 0, sizeof(eng->rm_perm_sha256));
+    bool has_exact_bf = false;
+    if (eng->rm_tensors) {
+        for (uint64_t ti = 0ULL; ti < eng->rm_hdr.tensor_count; ti++) {
+            const uint16_t qt = eng->rm_tensors[ti].qtype;
+            if (qt == Q4_QT_EXACT_BF_FP8_E4M3 ||
+                qt == Q4_QT_EXACT_BF_FP8_E5M2 ||
+                qt == Q4_QT_EXACT_BF_FP4_E2M1) {
+                has_exact_bf = true;
+                break;
+            }
+        }
+    }
+    if (eng->rm_hdr.meta_json_bytes > 0ULL && eng->rm_hdr.meta_json_off == 0ULL) {
+        free(eng->rm_experts); eng->rm_experts = NULL;
+        free(eng->rm_tensors); eng->rm_tensors = NULL;
+        (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+        fclose(f);
+        fprintf(stderr, "[q4-npu] ERROR: invalid .q4rm meta_json_off==0 with non-zero bytes=%llu\n",
+                (unsigned long long)eng->rm_hdr.meta_json_bytes);
+        return -1;
+    }
     if (eng->rm_hdr.meta_json_off > 0ULL && eng->rm_hdr.meta_json_bytes > 0ULL) {
         /* Red-team P1 fix: Fail closed on oversized/corrupt meta_json bounds, OOM, or short read;
          * validate ALL non-empty meta_json unconditionally (catching partial/trim/a8_block_size),
@@ -9010,22 +9031,30 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             }
         }
         /* Derive model directory from path so meta.source_files['config.json'].sha256 is verified. */
-        char model_dir_buf[512];
+        char model_dir_buf[4096];
         const char *model_dir_opt = NULL;
         if (path && path[0]) {
             const char *sl = strrchr(path, '/');
-            if (sl && sl > path && (size_t)(sl - path) < sizeof(model_dir_buf)) {
-                memcpy(model_dir_buf, path, (size_t)(sl - path));
-                model_dir_buf[sl - path] = '\0';
+            if (!sl) {
+                model_dir_buf[0] = '.';
+                model_dir_buf[1] = '\0';
                 model_dir_opt = model_dir_buf;
             } else if (sl == path) {
                 model_dir_buf[0] = '/';
                 model_dir_buf[1] = '\0';
                 model_dir_opt = model_dir_buf;
-            } else {
-                model_dir_buf[0] = '.';
-                model_dir_buf[1] = '\0';
+            } else if ((size_t)(sl - path) < sizeof(model_dir_buf)) {
+                memcpy(model_dir_buf, path, (size_t)(sl - path));
+                model_dir_buf[sl - path] = '\0';
                 model_dir_opt = model_dir_buf;
+            } else {
+                free(jbuf);
+                free(eng->rm_experts); eng->rm_experts = NULL;
+                free(eng->rm_tensors); eng->rm_tensors = NULL;
+                (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+                fclose(f);
+                fprintf(stderr, "[q4-npu] ERROR: .q4rm model directory path exceeds 4095 bytes\n");
+                return -1;
             }
         }
         q4_fitq207_meta_info_t minfo;
@@ -9040,18 +9069,6 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             fprintf(stderr, "[q4-npu] ERROR: FORMAT.md v2.0.7 manifest rejected: %s\n", merr);
             return -1;
         }
-        bool has_exact_bf = false;
-        if (eng->rm_tensors) {
-            for (uint64_t ti = 0ULL; ti < eng->rm_hdr.tensor_count; ti++) {
-                const uint16_t qt = eng->rm_tensors[ti].qtype;
-                if (qt == Q4_QT_EXACT_BF_FP8_E4M3 ||
-                    qt == Q4_QT_EXACT_BF_FP8_E5M2 ||
-                    qt == Q4_QT_EXACT_BF_FP4_E2M1) {
-                    has_exact_bf = true;
-                    break;
-                }
-            }
-        }
         if (q4_fitq207_validate_feature_consistency(&minfo, has_exact_bf,
                                                     merr, sizeof(merr)) != Q4_FITQ207_OK) {
             free(jbuf);
@@ -9063,6 +9080,13 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             return -1;
         }
         free(jbuf);
+    } else if (has_exact_bf) {
+        free(eng->rm_experts); eng->rm_experts = NULL;
+        free(eng->rm_tensors); eng->rm_tensors = NULL;
+        (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+        fclose(f);
+        fprintf(stderr, "[q4-npu] ERROR: .q4rm contains exact_block_float tensors without FORMAT.md v2.0.7 meta_json\n");
+        return -1;
     }
     if (eng->rm_experts && eng->rm_hdr.expert_count > 0ULL && eng->rm_hdr.n_experts > 0u) {
         const uint32_t E    = eng->rm_hdr.n_experts;

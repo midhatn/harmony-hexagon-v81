@@ -4642,10 +4642,12 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
                 }
                 if (ctx->hmx_i8_verified > 0) {
                     hmx_arena = vtcm->moe.x_moe; /* disjoint from vslot[0..1], 4 MiB TLB safe! */
-                    if (ab_w6) {
-                        wgt_crot_2 = q4_vtcm_bump_hmx(hmx_arena + mlay.total_bytes,
-                                                      hmx_arena + moe_hmx_budget,
-                                                      1024u * 1024u, Q4_HMX_CROUTON_BYTES);
+                    if (ab_w6 && moe_hmx_budget > Q4_VTCM_HMX_TAIL_GUARD &&
+                        mlay.total_bytes <= moe_hmx_budget - Q4_VTCM_HMX_TAIL_GUARD) {
+                        wgt_crot_2 = q4_vtcm_bump_hmx(
+                            hmx_arena + mlay.total_bytes,
+                            hmx_arena + moe_hmx_budget - Q4_VTCM_HMX_TAIL_GUARD,
+                            1024u * 1024u, Q4_HMX_CROUTON_BYTES);
                     }
                 }
             }

@@ -2514,7 +2514,9 @@ int q4_img_attn_run_xattn(q4_img_session_t *sess, const q4_img_attn_params_t *p,
     if (__builtin_expect(q4_img_session_is_yielded(sess) != 0, 0)) {
         return Q4_ERR_OOM_VTCM;
     }
-    const uint32_t min_o_str = p->n_heads * p->head_dim;
+    const uint64_t min_o_str64 = (uint64_t)p->n_heads * (uint64_t)p->head_dim;
+    if (min_o_str64 > (uint64_t)UINT32_MAX) return Q4_ERR_INVALID_ARG;
+    const uint32_t min_o_str = (uint32_t)min_o_str64;
     const uint32_t eff_o_str = (o_tok_stride != 0u) ? o_tok_stride : min_o_str;
     if (eff_o_str < min_o_str) return Q4_ERR_INVALID_ARG;
     if (p->n_kv > 0u && (p->k_va == 0ULL || p->v_va == 0ULL)) return Q4_ERR_INVALID_ARG;
@@ -2523,6 +2525,11 @@ int q4_img_attn_run_xattn(q4_img_session_t *sess, const q4_img_attn_params_t *p,
         return Q4_ERR_INVALID_ARG;
     }
     if (p->mode > Q4_IMG_ATTN_PREFIX_KV) return Q4_ERR_INVALID_ARG;
+    const uint32_t np = (p->mode == Q4_IMG_ATTN_PREFIX_KV) ? p->n_prefix : 0u;
+    if (p->n_q > UINT32_MAX - 63u || np > UINT32_MAX - p->n_kv ||
+        (np + p->n_kv) > UINT32_MAX - 63u) {
+        return Q4_ERR_INVALID_ARG;
+    }
 
     const float scale = (p->attn_scale != 0.0f) ? p->attn_scale
                                                : (1.0f / sqrtf((float)p->head_dim));
@@ -2563,8 +2570,17 @@ int q4_img_attn_run_xattn(q4_img_session_t *sess, const q4_img_attn_params_t *p,
     rj.scale         = scale;
     rj.kv_mask       = kv_mask;
     q4_img_pool_dispatch(sess, img_attn_ref_worker, &rj);
-    const uint32_t np = (p->mode == Q4_IMG_ATTN_PREFIX_KV) ? p->n_prefix : 0u;
-    const uint32_t tot_blks = p->n_heads * ((p->n_q + 63u) >> 6) * (((np + p->n_kv) + 63u) >> 6);
+    const uint64_t q_blks  = ((uint64_t)p->n_q + 63ULL) >> 6;
+    const uint64_t kv_blks = ((uint64_t)np + (uint64_t)p->n_kv + 63ULL) >> 6;
+    uint64_t tot_blks64 = 0ULL;
+    if (kv_blks > 0ULL && q_blks > UINT64_MAX / kv_blks) {
+        tot_blks64 = (uint64_t)UINT32_MAX;
+    } else {
+        const uint64_t qk_blks = q_blks * kv_blks;
+        tot_blks64 = (qk_blks > 0ULL && (uint64_t)p->n_heads > (uint64_t)UINT32_MAX / qk_blks)
+                   ? (uint64_t)UINT32_MAX : ((uint64_t)p->n_heads * qk_blks);
+    }
+    const uint32_t tot_blks = (uint32_t)tot_blks64;
     if (out_blocks_kept)  *out_blocks_kept  = tot_blks;
     if (out_blocks_total) *out_blocks_total = tot_blks;
     return Q4_OK;

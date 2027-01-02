@@ -4875,6 +4875,15 @@ int q4_img_gemm_run_multi(q4_img_session_t *sess, const float *X, uint32_t M,
     if (__builtin_expect(q4_img_session_is_yielded(sess) != 0, 0)) return Q4_ERR_OOM_VTCM;
 #ifdef __hexagon__
     const int use_ref = (op_flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+    if (!use_ref) {
+        for (uint32_t oi = 0u; oi < n_outs; oi++) {
+            if (outs[oi].w.qtype == Q4_IMG_QT_FP8_E4M3) {
+                return Q4_ERR_INVALID_ARG;
+            }
+        }
+    }
+#endif
     if (!use_ref && n_outs >= 2u && n_outs <= Q4_IMG_GEMM_MAX_MULTI_OUTS &&
         q4_img_session_hmx_available(sess)) {
         const uint32_t K0    = outs[0].w.k_cols;

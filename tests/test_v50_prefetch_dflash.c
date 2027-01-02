@@ -221,6 +221,52 @@ static void test_dflash2_hardening_guards(void) {
           "GDN rollback hash drift refused");
     CHECK(q4_v50_gdn_verify_lossless_check(0x1234ULL, 0x1234ULL, true, false) == -1,
           "lossy Q8 GDN verify compaction refused");
+
+    /* Issue #469 regressions: ring-snap overflow, inp_out_ids SIZE_MAX guard, strict nmax parse */
+    {
+        q4_v50_df2_ring_snap_hdr_t ov_hdr;
+        memset(&ov_hdr, 0, sizeof(ov_hdr));
+        ov_hdr.magic          = Q4_V50_DF2_RING_SNAP_MAGIC;
+        ov_hdr.version        = Q4_V50_DF2_RING_SNAP_VERSION;
+        ov_hdr.n_layers       = 0x10000u;
+        ov_hdr.sliding_window = 2048u;
+        ov_hdr.ring_capacity  = 0x10000u;
+        ov_hdr.n_heads_kv     = 0x10000u;
+        ov_hdr.head_dim       = 0x10000u; /* 2 * 2^64 wraps naive u64 product to 0! */
+        uint16_t dummy_ring[4] = { 0 };
+        uint8_t  out_small[128] = { 0 };
+        size_t   out_w = 0u;
+        CHECK(q4_v50_df2_ring_snap_encode(&ov_hdr, dummy_ring, out_small, sizeof(out_small), &out_w) == -1,
+              "#469.1: ring_snap_encode refuses 64-bit overflowing geometry");
+        /* Compute valid header CRC32 so decode passes magic/CRC/bounds checks and hits -4 overflow check */
+        ov_hdr.header_crc32 = 0u;
+        {
+            const uint8_t *bp = (const uint8_t *)&ov_hdr;
+            uint32_t crc = 0xFFFFFFFFu;
+            for (size_t i = 0u; i < sizeof(ov_hdr); ++i) {
+                crc ^= (uint32_t)bp[i];
+                for (int b = 0; b < 8; ++b) {
+                    crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+                }
+            }
+            ov_hdr.header_crc32 = ~crc;
+        }
+        memcpy(out_small, &ov_hdr, sizeof(ov_hdr));
+        q4_v50_df2_ring_snap_hdr_t dec_hdr;
+        CHECK(q4_v50_df2_ring_snap_decode(out_small, sizeof(ov_hdr), &dec_hdr, dummy_ring, 4u) == -4,
+              "#469.1: ring_snap_decode refuses 64-bit overflowing geometry");
+
+        q4_v50_inp_out_plan_t ov_plan;
+        CHECK(q4_v50_inp_out_ids_build(16u, 0u, 4u, SIZE_MAX / 2u, &ov_plan) == -1,
+              "#469.14: inp_out_ids_build refuses SIZE_MAX row-byte overflow");
+
+        CHECK(q4_v50_parse_df2_verify_nmax("-1") == Q4_V50_DF2_NMAX_DEFAULT &&
+              q4_v50_parse_df2_verify_nmax(" 4") == Q4_V50_DF2_NMAX_DEFAULT &&
+              q4_v50_parse_df2_verify_nmax("99999999999999999999999999999") == Q4_V50_DF2_NMAX_DEFAULT &&
+              q4_v50_parse_df2_verify_nmax("3") == 3u &&
+              q4_v50_parse_df2_verify_nmax("5") == 5u,
+              "#469.16: parse_df2_verify_nmax rejects negative/leading-ws/ERANGE inputs");
+    }
 }
 
 int main(void) {

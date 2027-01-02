@@ -1237,13 +1237,19 @@ bool q4_va_ledger_check_64_mapping_cap(const q4_fastrpc_va_ledger_t *ledger,
         return false;
     }
     const uint64_t aligned = va_align_up_4k(size_bytes);
-    if (dsp_va != 0ULL && aligned > 0ULL && aligned != UINT64_MAX &&
-        dsp_va <= UINT64_MAX - aligned) {
+    if (aligned == UINT64_MAX || (dsp_va != 0ULL && aligned > 0ULL && dsp_va > UINT64_MAX - aligned)) {
+        if (out_reason) *out_reason = Q4_VA_DENY_VA_COLLISION;
+        return false;
+    }
+    if (dsp_va != 0ULL && aligned > 0ULL) {
         const uint64_t new_end = dsp_va + aligned;
         for (uint32_t i = 0u; i < Q4_VA_LEDGER_MAX_ENTRIES; ++i) {
             const q4_va_ledger_entry_t *e = &ledger->entries[i];
             if (!e->active || e->dsp_va == 0ULL || e->size_bytes == 0ULL) continue;
-            if (e->dsp_va > UINT64_MAX - e->size_bytes) continue;
+            if (e->dsp_va > UINT64_MAX - e->size_bytes) {
+                if (out_reason) *out_reason = Q4_VA_DENY_VA_COLLISION;
+                return false;
+            }
             const uint64_t e_end = e->dsp_va + e->size_bytes;
             if (dsp_va < e_end && e->dsp_va < new_end) {
                 if (out_reason) *out_reason = Q4_VA_DENY_VA_COLLISION;

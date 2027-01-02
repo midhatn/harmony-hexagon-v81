@@ -1235,6 +1235,10 @@ static int sbox_index_build_common(q4_hkv_sbox_index_t *idx,
     if (n_r4_blocks > max_sbox_r4_blocks) {
         return Q4_HKV_ERR_OVERFLOW;
     }
+    if (sbox_width_blks > n_r4_blocks) {
+        sbox_width_blks = n_r4_blocks;
+        idx->sbox_width_blks = sbox_width_blks;
+    }
     const uint32_t n_boxes = ((n_r4_blocks - 1u) / sbox_width_blks) + 1u;
     uint64_t alloc_b = 0ULL;
     if (!hkv_mul_u64((uint64_t)n_boxes, (uint64_t)sizeof(q4_hkv_sbox_t), &alloc_b) ||
@@ -1369,11 +1373,33 @@ int q4_hkv_sbox_stage1a_topk(const q4_hkv_sbox_index_t *idx,
     if (idx->n_sboxes == 0u || idx->total_r4_blocks == 0u) {
         return Q4_HKV_OK;
     }
+    if (!idx->boxes) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    uint32_t max_box_blks = 0u;
+    for (uint32_t bi = 0u; bi < idx->n_sboxes; ++bi) {
+        if (idx->boxes[bi].n_blocks > max_box_blks) {
+            max_box_blks = idx->boxes[bi].n_blocks;
+        }
+    }
+    if (max_box_blks == 0u) {
+        return Q4_HKV_OK;
+    }
 
     const uint32_t k = (topk_blocks < idx->total_r4_blocks) ? topk_blocks : idx->total_r4_blocks;
-    sbox_cand_t *cands = (sbox_cand_t *)malloc((size_t)idx->n_sboxes * sizeof(sbox_cand_t));
-    blk_score_t *heap  = (blk_score_t *)malloc((size_t)k * sizeof(blk_score_t));
-    float       *b_sc  = (float *)malloc((size_t)idx->sbox_width_blks * sizeof(float));
+    uint64_t cands_b = 0ULL, heap_b = 0ULL, bsc_b = 0ULL;
+    if (!hkv_mul_u64((uint64_t)idx->n_sboxes, (uint64_t)sizeof(sbox_cand_t), &cands_b) ||
+        !hkv_u64_fits_size(cands_b) ||
+        !hkv_mul_u64((uint64_t)k, (uint64_t)sizeof(blk_score_t), &heap_b) ||
+        !hkv_u64_fits_size(heap_b) ||
+        !hkv_mul_u64((uint64_t)max_box_blks, (uint64_t)sizeof(float), &bsc_b) ||
+        !hkv_u64_fits_size(bsc_b)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+    sbox_cand_t *cands = (sbox_cand_t *)malloc((size_t)cands_b);
+    blk_score_t *heap  = (blk_score_t *)malloc((size_t)heap_b);
+    float       *b_sc  = (float *)malloc((size_t)bsc_b);
     if (!cands || !heap || !b_sc) {
         free(cands);
         free(heap);
@@ -1868,7 +1894,7 @@ int q4_hkv_tier_evaluate(q4_hkv_tier_controller_t *ctrl,
     const uint32_t sbox_w   = (in->sbox_width_blks > 0u) ? in->sbox_width_blks : Q4_HKV_SBOX_DEFAULT_WIDTH;
 
     const uint32_t total_r4_blks = (ctx_toks + Q4_FA_IDX_R_BLOCK - 1u) / Q4_FA_IDX_R_BLOCK;
-    const uint32_t n_sboxes_per_l = (total_r4_blks + sbox_w - 1u) / sbox_w;
+    const uint32_t n_sboxes_per_l = ((total_r4_blks - 1u) / sbox_w) + 1u;
     const uint64_t full_sbox_bytes = (uint64_t)n_layers * (uint64_t)n_sboxes_per_l * (uint64_t)sizeof(q4_hkv_sbox_t);
     /* Exact FP16 cold index footprint in Host RAM vs 128K XNOR1B hot cap */
     const uint64_t full_fp16_idx_bytes = (uint64_t)n_layers * (uint64_t)total_r4_blks * (uint64_t)Q4_FA_IDX_SPILL_FP16_BYTES;
@@ -1911,7 +1937,8 @@ int q4_hkv_tier_evaluate(q4_hkv_tier_controller_t *ctrl,
             uint64_t warm_kv = 2ULL * 384ULL * (uint64_t)Q4_FA_PAGE_BYTES; /* 3 MiB ring */
             cand_kv = full_sbox_bytes + hot_xnor_idx_bytes + warm_kv;
         }
-        if (base_other + cand_kv <= app_cap) break;
+        uint64_t total_cand = 0ULL;
+        if (hkv_add_u64(base_other, cand_kv, &total_cand) && total_cand <= app_cap) break;
         target = (q4_hkv_tier_mode_t)((uint32_t)target + 1u);
     }
 
@@ -1982,8 +2009,15 @@ int q4_hkv_tier_evaluate(q4_hkv_tier_controller_t *ctrl,
         out_dec->kv_ring_ram_bytes          = (uint64_t)out_dec->warm_kv_cache_pages * (uint64_t)Q4_FA_PAGE_BYTES;
     }
 
-    out_dec->kv_total_ram_bytes      = out_dec->sbox_ram_bytes + out_dec->cold_idx_ram_bytes + out_dec->kv_ring_ram_bytes;
-    out_dec->unified_total_ram_bytes = base_other + out_dec->kv_total_ram_bytes;
+    uint64_t kv_tot = 0ULL;
+    uint64_t uni_tot = 0ULL;
+    if (!hkv_add_u64(out_dec->sbox_ram_bytes, out_dec->cold_idx_ram_bytes, &kv_tot) ||
+        !hkv_add_u64(kv_tot, out_dec->kv_ring_ram_bytes, &kv_tot) ||
+        !hkv_add_u64(base_other, kv_tot, &uni_tot)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+    out_dec->kv_total_ram_bytes      = kv_tot;
+    out_dec->unified_total_ram_bytes = uni_tot;
     out_dec->within_unified_cap      = (out_dec->unified_total_ram_bytes <= app_cap);
     return Q4_HKV_OK;
 }
@@ -2065,8 +2099,8 @@ static int dlog_pwrite_all(int fd, uint64_t off, const uint8_t *buf, size_t len)
     size_t done = 0u;
     while (done < len) {
         ssize_t w = pwrite(fd, buf + done, len - done, (off_t)(off + done));
-        if (w < 0) {
-            if (errno == EINTR) continue;
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
             return Q4_HKV_ERR_IO;
         }
         done += (size_t)w;
@@ -2182,8 +2216,8 @@ static int dlog_track_branch_locked(q4_hkv_dlog_t *log, uint32_t branch_id) {
         log->cap_branches = nc;
     }
     log->branch_ids[log->n_branches++] = branch_id;
-    if (branch_id >= log->next_branch_id && branch_id < UINT32_MAX) {
-        log->next_branch_id = branch_id + 1u;
+    if (log->next_branch_id != 0u && branch_id >= log->next_branch_id) {
+        log->next_branch_id = (branch_id == UINT32_MAX) ? 0u : (branch_id + 1u);
     }
     return Q4_HKV_OK;
 }
@@ -2378,7 +2412,8 @@ int q4_hkv_dlog_open(const char *path,
         if (dlog_pread_all(fd, cur_off, raw_rh, sizeof(raw_rh)) != Q4_HKV_OK) break;
         q4_dlog_rec_hdr_t rh;
         if (!dlog_parse_verify_rec_hdr(raw_rh, &rh)) break;
-        if (rh.record_seq != log->next_record_seq) break;
+        if (log->next_record_seq == 0ULL || rh.record_seq != log->next_record_seq) break;
+        if (rh.gen_id == 0ULL || rh.branch_id == 0u) break;
         if ((rh.flags & ~(uint16_t)Q4_DLOG_FLAG_AEAD) != 0u) break;
 
         uint64_t plain_b = 0ULL;
@@ -2458,8 +2493,10 @@ int q4_hkv_dlog_open(const char *path,
         cur_off += rec_total;
         log->committed_end_off = cur_off;
         log->last_chain_crc32  = tr.chain_crc32;
-        log->next_record_seq   = rh.record_seq + 1ULL;
-        if (rh.gen_id >= log->next_gen_id) log->next_gen_id = rh.gen_id + 1ULL;
+        log->next_record_seq   = (rh.record_seq == UINT64_MAX) ? 0ULL : (rh.record_seq + 1ULL);
+        if (log->next_gen_id != 0ULL && rh.gen_id >= log->next_gen_id) {
+            log->next_gen_id = (rh.gen_id == UINT64_MAX) ? 0ULL : (rh.gen_id + 1ULL);
+        }
         log->active_gen_id = rh.gen_id;
     }
 
@@ -2500,11 +2537,12 @@ int q4_hkv_dlog_fork_branch(q4_hkv_dlog_t *log,
         pthread_mutex_unlock(&log->mu);
         return Q4_HKV_ERR_NOT_FOUND;
     }
-    uint32_t nb = log->next_branch_id++;
-    if (nb == 0u) {
+    if (log->next_branch_id == 0u) {
         pthread_mutex_unlock(&log->mu);
         return Q4_HKV_ERR_OVERFLOW;
     }
+    uint32_t nb = log->next_branch_id;
+    log->next_branch_id = (nb == UINT32_MAX) ? 0u : (nb + 1u);
     int rc = dlog_track_branch_locked(log, nb);
     pthread_mutex_unlock(&log->mu);
     if (rc == Q4_HKV_OK) *out_branch_id = nb;
@@ -2537,6 +2575,10 @@ int q4_hkv_dlog_append_turn(q4_hkv_dlog_t *log,
     }
 
     pthread_mutex_lock(&log->mu);
+    if (log->next_record_seq == 0ULL || log->next_gen_id == 0ULL) {
+        pthread_mutex_unlock(&log->mu);
+        return Q4_HKV_ERR_OVERFLOW;
+    }
     if (parent_gen_id != 0ULL && dlog_find_gen_locked(log, parent_gen_id) < 0) {
         pthread_mutex_unlock(&log->mu);
         return Q4_HKV_ERR_NOT_FOUND;
@@ -2692,8 +2734,8 @@ int q4_hkv_dlog_append_turn(q4_hkv_dlog_t *log,
 
     log->committed_end_off = rec_off + rec_total;
     log->last_chain_crc32  = chain_crc;
-    log->next_record_seq   = rec_seq + 1ULL;
-    log->next_gen_id       = gen_id + 1ULL;
+    log->next_record_seq   = (rec_seq == UINT64_MAX) ? 0ULL : (rec_seq + 1ULL);
+    log->next_gen_id       = (gen_id == UINT64_MAX) ? 0ULL : (gen_id + 1ULL);
     log->active_gen_id     = gen_id;
     pthread_mutex_unlock(&log->mu);
 
