@@ -121,10 +121,10 @@ q4_fp32_argmax_simd:
     /* Rare path: new maximum inside this 16-element chunk; scan exact lowest id */
     mov     x6, #0
 .Larg_scan16:
-    ldr     s8, [x0, x6, lsl #2]
-    fcmp    s8, s0
+    ldr     s16, [x0, x6, lsl #2]
+    fcmp    s16, s0
     b.le    .Larg_scan16_n
-    fmov    s0, s8
+    fmov    s0, s16
     add     x7, x3, x6
     mov     w4, w7
 .Larg_scan16_n:
@@ -142,10 +142,10 @@ q4_fp32_argmax_simd:
     cmp     x3, x1
     b.hs    .Larg_ret
 .Larg_sloop:
-    ldr     s8, [x0], #4
-    fcmp    s8, s0
+    ldr     s16, [x0], #4
+    fcmp    s16, s0
     b.le    .Larg_snext
-    fmov    s0, s8
+    fmov    s0, s16
     mov     w4, w3
 .Larg_snext:
     add     x3, x3, #1

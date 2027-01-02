@@ -218,6 +218,44 @@ class TestD8aAccuracyQuantAllocator(unittest.TestCase):
             calc = hashlib.sha256(json.dumps(check, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
             self.assertEqual(stored, calc)
 
+    def test_06_floor_assign_ge_2p5_and_degrade_one_domain_overlay(self) -> None:
+        # #473 #8: floor_assign pinning experts >= "2.5" must NOT raise KeyError('2')/'3'
+        sens = dka.make_synthetic_sensitivity(seed=47308, multi_domain=True)
+        floor_assign = {
+            (0, "gate", 0): "2.5",
+            (0, "up", 0): "2.5",
+            (0, "down", 0): "4",
+        }
+        rep = aqa.allocate_accuracy_quant_v7(
+            sens,
+            budget_bytes=dka.HARD_BUDGET_BYTES,
+            allow_t1p5=True,
+            floor_assign=floor_assign,
+        )
+        self.assertTrue(rep["audit"]["passed"])
+        self.assertTrue(rep["audit"]["within_budget"])
+        self.assertGreater(rep["kl_metrics"]["equal_byte_uniform_expert_kl"], 0.0)
+        self.assertTrue(rep["kl_metrics"]["strictly_dominates_uniform"])
+
+        # #473 #7: probe_degrade_one_kl preserves base_sens["domains"] & isolates extra domains
+        import probe_degrade_one_kl as pdk
+
+        probe_rep = {
+            "unit_results": {
+                "dense_L0_qkv": {
+                    "unit_id": "dense_L0_qkv",
+                    "sens_key": "dense_L0_qkv",
+                    "weighted_dkl": 0.0123,
+                    "per_domain": {"cua_probe_only": {"fwd_kl": 0.05}},
+                }
+            }
+        }
+        base_doms = list(sens["domains"])
+        merged = pdk.merge_degrade_one_into_sensitivity(sens, probe_rep)
+        self.assertEqual(merged["domains"], base_doms)
+        self.assertNotIn("cua_probe_only", merged["domain_units"])
+        self.assertIn("cua_probe_only", merged["degrade_one_domain_units"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

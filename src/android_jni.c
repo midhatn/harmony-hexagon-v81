@@ -186,12 +186,13 @@ static char *prepare_sibling_prefix_cache_dir(const char *model_path) {
 
 static pthread_mutex_t g_dsp_env_mu = PTHREAD_MUTEX_INITIALIZER;
 static char            g_dsp_env_applied[768] = {0};
+static _Atomic bool    g_running      = false;
 
 static void configure_dsp_library_paths(const char *dsp_lib_dir) {
     /* Prepend semicolon-delimited dspLibDir to ADSP_LIBRARY_PATH & CDSP_LIBRARY_PATH.
      * NEVER touch LD_LIBRARY_PATH on Android 16!
-     * Serialized via g_dsp_env_mu and idempotent so concurrent getenv() readers do not
-     * race repeated environ reallocations once the desired path is already installed. */
+     * Serialized via g_dsp_env_mu and idempotent; refuse mutating process-global environ
+     * via setenv() while HTTP worker threads are live (prevents POSIX UB with getenv()). */
     const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
     char buf[1024];
     if (dsp_lib_dir && dsp_lib_dir[0]) {
@@ -205,7 +206,7 @@ static void configure_dsp_library_paths(const char *dsp_lib_dir) {
     const bool already_same = (g_dsp_env_applied[0] != '\0' && strcmp(g_dsp_env_applied, buf) == 0 &&
                                cur_adsp && strcmp(cur_adsp, buf) == 0 &&
                                cur_cdsp && strcmp(cur_cdsp, buf) == 0);
-    if (!already_same) {
+    if (!already_same && !atomic_load_explicit(&g_running, memory_order_acquire)) {
         /* Never overwrite an explicit non-empty app dsp_lib_dir with a bare system fallback */
         const bool downgrade_to_empty = ((!dsp_lib_dir || !dsp_lib_dir[0]) && g_dsp_env_applied[0] != '\0');
         if (!downgrade_to_empty) {
@@ -232,7 +233,6 @@ static _Atomic bool        g_ws_cancel     = false;
 static bool                g_starting      = false;
 static bool                g_transitioning = false;
 static bool                g_stopping      = false;
-static _Atomic bool        g_running      = false;
 static _Atomic bool        g_suspended    = false;
 static _Atomic int         g_thermal_lvl  = 0;
 static _Atomic int32_t     g_srv_tid      = 0;
@@ -459,26 +459,26 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
 
     harmony_owned_cfg_t ocfg;
     memset(&ocfg, 0, sizeof(ocfg));
-    ocfg.model_path     = dup_jstr_opt(env, jModelPath);
-    ocfg.engram_path    = dup_jstr_opt(env, jEngramPath);
-    ocfg.tokenizer_path = dup_jstr_opt(env, jTokenizerPath);
-    ocfg.dflash2_path   = dup_jstr_opt(env, jDflash2Path);
-    ocfg.vision_path    = dup_jstr_opt(env, jVisionPath);
-    ocfg.dsp_lib_dir    = dup_jstr_opt(env, jDspLibDir);
-    ocfg.bind_host      = dup_jstr_opt(env, jBindHost);
-    bool api_key_err = false;
-    ocfg.api_key        = dup_jstr_checked(env, jApiKey, &api_key_err);
-    if (api_key_err) {
-        LOGE("nativeStartServer: failed to copy jApiKey (JNI/OOM); refusing unauthenticated startup");
+    bool jstr_err = false, e = false;
+    ocfg.model_path     = dup_jstr_checked(env, jModelPath, &e);     jstr_err |= e;
+    ocfg.engram_path    = dup_jstr_checked(env, jEngramPath, &e);    jstr_err |= e;
+    ocfg.tokenizer_path = dup_jstr_checked(env, jTokenizerPath, &e); jstr_err |= e;
+    ocfg.dflash2_path   = dup_jstr_checked(env, jDflash2Path, &e);   jstr_err |= e;
+    ocfg.vision_path    = dup_jstr_checked(env, jVisionPath, &e);    jstr_err |= e;
+    ocfg.dsp_lib_dir    = dup_jstr_checked(env, jDspLibDir, &e);     jstr_err |= e;
+    ocfg.bind_host      = dup_jstr_checked(env, jBindHost, &e);      jstr_err |= e;
+    ocfg.api_key        = dup_jstr_checked(env, jApiKey, &e);        jstr_err |= e;
+    ocfg.moe_tier2_mode = dup_jstr_checked(env, jMoeTier2Mode, &e);  jstr_err |= e;
+    if (jstr_err) {
+        LOGE("nativeStartServer: failed to copy JNI string argument (JNI/OOM); refusing partial startup");
         pthread_mutex_lock(&g_jni_mu);
-        set_error_locked("Failed to copy API key");
+        set_error_locked("Failed to copy startup JNI argument");
         g_starting = false;
         pthread_cond_broadcast(&g_trans_cv);
         pthread_mutex_unlock(&g_jni_mu);
         harmony_owned_cfg_free(&ocfg);
         return -2;
     }
-    ocfg.moe_tier2_mode = dup_jstr_opt(env, jMoeTier2Mode);
     ocfg.profile_path   = detect_sibling_profile(ocfg.model_path);
     ocfg.state_cache_dir = q4_parse_state_cache_dir_env(getenv("HARMONY_STATE_CACHE_DIR"));
     if (!ocfg.state_cache_dir) {
@@ -897,12 +897,22 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     g_starting       = false;
     set_error_locked("");
     atomic_store_explicit(&g_suspended, false, memory_order_release);
-    if (g_srv_thread_exited && adpf) {
-        q4_adpf_hint_close_session(adpf);
+    const bool early_exit = g_srv_thread_exited;
+    if (early_exit) {
+        if (adpf) {
+            q4_adpf_hint_close_session(adpf);
+        }
+        set_error_locked("HTTP server thread exited during startup");
     }
-    atomic_store_explicit(&g_running, !g_srv_thread_exited, memory_order_release);
+    atomic_store_explicit(&g_running, !early_exit, memory_order_release);
     pthread_cond_broadcast(&g_trans_cv);
     pthread_mutex_unlock(&g_jni_mu);
+
+    if (early_exit) {
+        LOGE("nativeStartServer: HTTP server thread exited early during startup; tearing down");
+        stop_server_internal_ex(false);
+        return -5;
+    }
 
     LOGI("Harmony server ready: backend=%s port=%u i8mm=%d cdsprpc=%d gpu=%d adpf=%d",
          backend_snap,
@@ -1076,7 +1086,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
     jstring jStatePath,
     jint    timeoutMs) {
     (void)clazz;
-    char *state_path = dup_jstr_opt(env, jStatePath);
+    bool state_path_err = false;
+    char *state_path = dup_jstr_checked(env, jStatePath, &state_path_err);
+    if (state_path_err) {
+        free(state_path);
+        LOGE("nativeSuspendEngine: failed to copy jStatePath (JNI/OOM); refusing silent suspend without state export");
+        return -2;
+    }
 
     pthread_mutex_lock(&g_jni_mu);
     if (g_starting || g_transitioning || g_stopping) {
@@ -1214,7 +1230,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     jclass  clazz,
     jstring jStatePath) {
     (void)clazz;
-    char *state_path = dup_jstr_opt(env, jStatePath);
+    bool state_path_err = false;
+    char *state_path = dup_jstr_checked(env, jStatePath, &state_path_err);
+    if (state_path_err) {
+        free(state_path);
+        LOGE("nativeResumeEngine: failed to copy jStatePath (JNI/OOM); refusing resume without state restore");
+        return -1;
+    }
 
     pthread_mutex_lock(&g_jni_mu);
     if (g_starting || g_transitioning || g_stopping) {

@@ -23643,8 +23643,11 @@ q4_hvx_hc_write1_rmsnorm_f16shuff_v81:
     v1.qf32 = vadd(v1.qf32, v11.qf32)
 }
 {
-    v0.qf32 = vadd(v0.qf32, v1.qf32)
-    v1.sf   = v1.qf32
+    v0.sf = v0.qf32
+    v1.sf = v1.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
     jump .Lhc_w1s_p1_done
 }
 .Lhc_w1s_p1_full_setup:
@@ -23667,8 +23670,11 @@ q4_hvx_hc_write1_rmsnorm_f16shuff_v81:
     v1.qf32 = vadd(v1.qf32, v11.qf32)
 }
 {
-    v0.qf32 = vadd(v0.qf32, v1.qf32)
-    v1.sf   = v1.qf32
+    v0.sf = v0.qf32
+    v1.sf = v1.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
 }
 .Lhc_w1s_p1_done:
 {
@@ -23748,8 +23754,11 @@ q4_hvx_hc_write1_add2_rmsnorm_f16shuff_v81:
     v1.qf32 = vadd(v1.qf32, v11.qf32)
 }
 {
-    v0.qf32 = vadd(v0.qf32, v1.qf32)
-    v1.sf   = v1.qf32
+    v0.sf = v0.qf32
+    v1.sf = v1.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
     jump .Lhc_w1a2s_p1_done
 }
 .Lhc_w1a2s_p1_full_setup:
@@ -23775,8 +23784,11 @@ q4_hvx_hc_write1_add2_rmsnorm_f16shuff_v81:
     v1.qf32 = vadd(v1.qf32, v11.qf32)
 }
 {
-    v0.qf32 = vadd(v0.qf32, v1.qf32)
-    v1.sf   = v1.qf32
+    v0.sf = v0.qf32
+    v1.sf = v1.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
 }
 .Lhc_w1a2s_p1_done:
 {

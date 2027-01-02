@@ -138,18 +138,24 @@ bool q4_fastrpc_dl_available(void) {
     return g_fastrpc_tbl.ready;
 }
 
+static pthread_mutex_t g_fastrpc_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
 uint32_t q4_fastrpc_dl_get_open_fails(void) {
     return atomic_load_explicit(&g_fastrpc_open_fails, memory_order_acquire);
 }
 
 void q4_fastrpc_dl_reset_open_fails(void) {
+    pthread_mutex_lock(&g_fastrpc_open_mu);
     atomic_store_explicit(&g_fastrpc_open_fails, 0u, memory_order_release);
+    pthread_mutex_unlock(&g_fastrpc_open_mu);
 }
 
 int remote_handle64_open(const char *name, remote_handle64 *ph) {
     if (!q4_fastrpc_dl_available()) return -1;
+    pthread_mutex_lock(&g_fastrpc_open_mu);
     uint32_t fails = atomic_load_explicit(&g_fastrpc_open_fails, memory_order_acquire);
     if (!q4_cdsp_scudo_allow_retry(fails)) {
+        pthread_mutex_unlock(&g_fastrpc_open_mu);
         Q4_FRPC_LOGW("Mobiinfer#351/#465: suppressing FastRPC open retry #%u to prevent Android 17 Scudo abort",
                      (unsigned)(fails + 1u));
         return -1;
@@ -160,6 +166,7 @@ int remote_handle64_open(const char *name, remote_handle64 *ph) {
     } else {
         atomic_store_explicit(&g_fastrpc_open_fails, 0u, memory_order_release);
     }
+    pthread_mutex_unlock(&g_fastrpc_open_mu);
     return rc;
 }
 

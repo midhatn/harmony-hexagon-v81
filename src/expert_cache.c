@@ -252,8 +252,8 @@ typedef struct ec_mb_batch {
     uint64_t           req_seq;
     uint64_t           start_ns;
     uint32_t           total_entries;
-    uint32_t           n_io_tasks;
-    uint32_t           flush_thresh;
+    _Atomic uint32_t   n_io_tasks;
+    _Atomic uint32_t   flush_thresh;
     _Atomic bool       no_batch_flush;
     pthread_mutex_t    flush_mu;
     pthread_mutex_t    pub_mu;
@@ -1400,7 +1400,7 @@ static void ec_publish_mb_entries(q4_expert_cache_t *ec, ec_mb_batch_t *b,
 /* #1028: Drain any residual buffered batch items under b->flush_mu when switching to
  * immediate publish mid-wave (prevents stranding items in b->pending[]!). */
 static void ec_drain_batch_pending(q4_expert_cache_t *ec, ec_mb_batch_t *b) {
-    if (!ec || !b || b->flush_thresh <= 1u) return;
+    if (!ec || !b || atomic_load_explicit(&b->flush_thresh, memory_order_acquire) <= 1u) return;
     ec_mb_pending_t local_items[Q4_MAX_MISSES_PER_LAYER];
     uint32_t n_local = 0u;
     pthread_mutex_lock(&b->flush_mu);
@@ -1413,6 +1413,23 @@ static void ec_drain_batch_pending(q4_expert_cache_t *ec, ec_mb_batch_t *b) {
     if (n_local > 0u) {
         ec_publish_mb_entries(ec, b, local_items, n_local);
     }
+}
+
+static void ec_fail_unqueued_mb_tasks(q4_expert_cache_t *ec, ec_mb_batch_t *b,
+                                      const ec_io_task_t *tasks, uint32_t n_tasks) {
+    if (!ec || !b || !tasks || n_tasks == 0u) return;
+    ec_mb_pending_t failed[Q4_MAX_MISSES_PER_LAYER];
+    const uint32_t cnt = (n_tasks > Q4_MAX_MISSES_PER_LAYER) ? Q4_MAX_MISSES_PER_LAYER : n_tasks;
+    for (uint32_t k = 0u; k < cnt; k++) {
+        memset(&failed[k], 0, sizeof(failed[k]));
+        failed[k].kind         = tasks[k].kind;
+        failed[k].ok           = 0u;
+        failed[k].err_no       = ENOMEM;
+        failed[k].dmabuf_fd    = -1;
+        failed[k].slot_id      = tasks[k].slot_id;
+        failed[k].mb_entry_idx = tasks[k].mb_entry_idx;
+    }
+    ec_publish_mb_entries(ec, b, failed, cnt);
 }
 
 typedef struct ec_worker_arg {
@@ -1661,7 +1678,8 @@ static void *ec_io_worker(void *arg) {
                     pi->ufs_bytes    = (erc == 0) ? (uint64_t)m->read_bytes : 0ULL;
                 }
                 if (n_ri > 0u) {
-                    if (b->flush_thresh <= 1u) {
+                    const uint32_t fthresh = atomic_load_explicit(&b->flush_thresh, memory_order_acquire);
+                    if (fthresh <= 1u) {
                         ec_publish_mb_entries(ec, b, run_items, n_ri);
                     } else {
                         ec_mb_pending_t pre_flush[Q4_MAX_MISSES_PER_LAYER];
@@ -1678,7 +1696,9 @@ static void *ec_io_worker(void *arg) {
                         b->pending_cnt    += n_ri;
                         b->finished_tasks += n_ri;
                         const bool bypass = atomic_load_explicit(&b->no_batch_flush, memory_order_acquire);
-                        if (bypass || b->pending_cnt >= b->flush_thresh || b->finished_tasks >= b->n_io_tasks) {
+                        const uint32_t cur_ft = atomic_load_explicit(&b->flush_thresh, memory_order_acquire);
+                        const uint32_t cur_nt = atomic_load_explicit(&b->n_io_tasks, memory_order_acquire);
+                        if (bypass || b->pending_cnt >= cur_ft || b->finished_tasks >= cur_nt) {
                             n_local = b->pending_cnt;
                             memcpy(local_items, b->pending, n_local * sizeof(ec_mb_pending_t));
                             b->pending_cnt = 0u;
@@ -1750,7 +1770,7 @@ static void *ec_io_worker(void *arg) {
 
                     ec_mb_pending_t local_items[Q4_MAX_MISSES_PER_LAYER];
                     uint32_t n_local = 0u;
-                    if (b->flush_thresh <= 1u) {
+                    if (atomic_load_explicit(&b->flush_thresh, memory_order_acquire) <= 1u) {
                         local_items[0] = pend;
                         n_local = 1u;
                     } else {
@@ -1758,7 +1778,9 @@ static void *ec_io_worker(void *arg) {
                         b->pending[b->pending_cnt++] = pend;
                         b->finished_tasks++;
                         const bool bypass = atomic_load_explicit(&b->no_batch_flush, memory_order_acquire);
-                        if (bypass || b->pending_cnt >= b->flush_thresh || b->finished_tasks >= b->n_io_tasks) {
+                        const uint32_t cur_ft = atomic_load_explicit(&b->flush_thresh, memory_order_acquire);
+                        const uint32_t cur_nt = atomic_load_explicit(&b->n_io_tasks, memory_order_acquire);
+                        if (bypass || b->pending_cnt >= cur_ft || b->finished_tasks >= cur_nt) {
                             n_local = b->pending_cnt;
                             memcpy(local_items, b->pending, n_local * sizeof(ec_mb_pending_t));
                             b->pending_cnt = 0u;
@@ -1928,7 +1950,7 @@ static void *ec_io_worker(void *arg) {
 
             ec_mb_pending_t local_items[Q4_MAX_MISSES_PER_LAYER];
             uint32_t n_local = 0u;
-            if (b->flush_thresh <= 1u) {
+            if (atomic_load_explicit(&b->flush_thresh, memory_order_acquire) <= 1u) {
                 local_items[0] = pend;
                 n_local = 1u;
             } else {
@@ -1939,7 +1961,9 @@ static void *ec_io_worker(void *arg) {
                 b->pending[b->pending_cnt++] = pend;
                 b->finished_tasks++;
                 const bool bypass = atomic_load_explicit(&b->no_batch_flush, memory_order_acquire);
-                if (bypass || b->pending_cnt >= b->flush_thresh || b->finished_tasks >= b->n_io_tasks) {
+                const uint32_t cur_ft = atomic_load_explicit(&b->flush_thresh, memory_order_acquire);
+                const uint32_t cur_nt = atomic_load_explicit(&b->n_io_tasks, memory_order_acquire);
+                if (bypass || b->pending_cnt >= cur_ft || b->finished_tasks >= cur_nt) {
                     n_local = b->pending_cnt;
                     memcpy(local_items, b->pending, n_local * sizeof(ec_mb_pending_t));
                     b->pending_cnt = 0u;
@@ -5738,7 +5762,8 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
     batch.req_seq       = req_seq;
     batch.start_ns      = q4_now_ns();
     batch.total_entries = n;
-    batch.flush_thresh  = 1u;
+    atomic_init(&batch.n_io_tasks, 0u);
+    atomic_init(&batch.flush_thresh, 1u);
     atomic_init(&batch.no_batch_flush, false);
     pthread_mutex_init(&batch.flush_mu, NULL);
     pthread_mutex_init(&batch.pub_mu, NULL);
@@ -6398,8 +6423,11 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             if (n_tasks > 0) {
                 atomic_store_explicit(&batch.no_batch_flush, true, memory_order_release);
                 if (n_tasks > 1) qsort(tasks, n_tasks, sizeof(ec_io_task_t), cmp_task_prio);
-                (void)ec_enqueue_tasks(ec, tasks, n_tasks);
-                total_enqueued += n_tasks;
+                if (ec_enqueue_tasks(ec, tasks, n_tasks) == 0) {
+                    total_enqueued += n_tasks;
+                } else {
+                    ec_fail_unqueued_mb_tasks(ec, &batch, tasks, n_tasks);
+                }
                 n_tasks = 0;
             }
             int staged_ok = -1;
@@ -6472,13 +6500,19 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
         const uint32_t n_planned = ec_plan_parallel_ufs_tasks(
             ec, &batch, &preadv_plan, stripe_grps,
             tasks, n_tasks, planned, Q4_MAX_MISSES_PER_LAYER);
-        batch.n_io_tasks   = n_tasks;
-        batch.flush_thresh = q4_ecache_compute_flush_thresh(
-            n_tasks, ec->num_threads, ec_need_dmabuf_sync(ec),
-            atomic_load_explicit(&batch.no_batch_flush, memory_order_acquire));
+        atomic_store_explicit(&batch.n_io_tasks, n_tasks, memory_order_release);
+        atomic_store_explicit(
+            &batch.flush_thresh,
+            q4_ecache_compute_flush_thresh(
+                n_tasks, ec->num_threads, ec_need_dmabuf_sync(ec),
+                atomic_load_explicit(&batch.no_batch_flush, memory_order_acquire)),
+            memory_order_release);
         if (n_planned > 1u) qsort(planned, n_planned, sizeof(ec_io_task_t), cmp_task_prio);
-        (void)ec_enqueue_tasks(ec, planned, n_planned);
-        total_enqueued += n_tasks;
+        if (ec_enqueue_tasks(ec, planned, n_planned) == 0) {
+            total_enqueued += n_tasks;
+        } else {
+            ec_fail_unqueued_mb_tasks(ec, &batch, tasks, n_tasks);
+        }
         tasks_enqueued_early = true;
     }
 
@@ -6534,6 +6568,9 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                                 n_imm_ab_refs++;
                             }
                             imm_ready_or[sw.mb_entry_idx >> 6]         |= (1ULL << (sw.mb_entry_idx & 63u));
+                        }
+                        if (atomic_load_explicit(&stg->held_pins, memory_order_acquire) > 0u) {
+                            atomic_fetch_sub_explicit(&stg->held_pins, 1u, memory_order_acq_rel);
                         }
                         immediate_done++;
                         continue;
@@ -6630,13 +6667,19 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             ec, &batch, &preadv_plan, stripe_grps,
             tasks, n_tasks, planned, Q4_MAX_MISSES_PER_LAYER);
         if (n_planned > 0u) {
-            batch.n_io_tasks   = n_tasks;
-            batch.flush_thresh = q4_ecache_compute_flush_thresh(
-                n_tasks, ec->num_threads, ec_need_dmabuf_sync(ec),
-                atomic_load_explicit(&batch.no_batch_flush, memory_order_acquire));
+            atomic_store_explicit(&batch.n_io_tasks, n_tasks, memory_order_release);
+            atomic_store_explicit(
+                &batch.flush_thresh,
+                q4_ecache_compute_flush_thresh(
+                    n_tasks, ec->num_threads, ec_need_dmabuf_sync(ec),
+                    atomic_load_explicit(&batch.no_batch_flush, memory_order_acquire)),
+                memory_order_release);
             if (n_planned > 1u) qsort(planned, n_planned, sizeof(ec_io_task_t), cmp_task_prio);
-            (void)ec_enqueue_tasks(ec, planned, n_planned);
-            total_enqueued += n_tasks;
+            if (ec_enqueue_tasks(ec, planned, n_planned) == 0) {
+                total_enqueued += n_tasks;
+            } else {
+                ec_fail_unqueued_mb_tasks(ec, &batch, tasks, n_tasks);
+            }
         }
     }
 

@@ -355,6 +355,8 @@ def _build_expert_items_with_t1p5(
                     "expert": e,
                     "is_hot": e in hot_set,
                     "q_step": q_step,
+                    "kl_t2": k2,
+                    "kl_t3": k3,
                     "opts": opts,
                 })
     return items
@@ -618,9 +620,8 @@ def allocate_accuracy_quant_v7(
         exp_kl_s2 += it["opts"][chosen_s2[i]]["kl"]
         exp_kl_s3 += it["opts"][chosen_s3[i]]["kl"]
         # Reference uniform t2 and t3 KL for equal-byte Pareto dominance check
-        kl_by_t = {o["tok"]: o["kl"] for o in it["opts"]}
-        exp_kl_all_t2 += kl_by_t["2"]
-        exp_kl_all_t3 += kl_by_t["3"]
+        exp_kl_all_t2 += float(it["kl_t2"])
+        exp_kl_all_t3 += float(it["kl_t3"])
 
     expert_bytes = dka.EXPERT_ALL_T2_BYTES + q_s3 * QUANTUM_BYTES
     total_q4rm_bytes = fixed_no_w1 + dense_bytes + expert_bytes

@@ -2434,6 +2434,19 @@ class TestPackImageQ4Img(unittest.TestCase):
             with self.assertRaisesRegex(pk.VerifyError, "payload_sha256 MISMATCH"):
                 pk.verify_q4img(bad_merged, verbose=False)
 
+    def test_99_crouton_svd_rank_bounds_and_fwht_sign_lo_parity(self) -> None:
+        import measure_image_quant_ceiling as miqc
+        import pack_hmx_crouton_v2 as crouton
+
+        # #473 #9: canonical Q4_FWHT_SIGN_LO must match include/q4_format.h & pack_image_q4img.py
+        self.assertEqual(miqc.Q4_FWHT_SIGN_LO, 0x9D36C6A3596AC534)
+        self.assertEqual(miqc.Q4_FWHT_SIGN_LO, pk.Q4_FWHT_SIGN_LO)
+
+        # #473 #6: svd_rank > min(n_rows, k_cols) must fail closed upfront
+        small_w = np.zeros((64, 256), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "exceeds matrix min dim"):
+            crouton.pack_crouton_v2_w4_g64_svd(small_w, svd_rank=128)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

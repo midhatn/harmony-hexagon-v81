@@ -508,8 +508,12 @@ def build_ftq2_blob(
     out_b = pack_sign_words_u32(out_signs, n_rows) if out_signs is not None else None
     if rot_in > 1 and in_b is None:
         raise Fitq2FormatError(f"FTQ2 rot_in={rot_in} > 1 requires in_signs")
+    if rot_in <= 1 and in_b is not None:
+        raise Fitq2FormatError(f"FTQ2 rot_in={rot_in} <= 1 forbids in_signs")
     if rot_out > 1 and out_b is None:
         raise Fitq2FormatError(f"FTQ2 rot_out={rot_out} > 1 requires out_signs")
+    if rot_out <= 1 and out_b is not None:
+        raise Fitq2FormatError(f"FTQ2 rot_out={rot_out} <= 1 forbids out_signs")
 
     flags = Q4_FITQ2_FLAG_SROW_FP32
     if in_b is not None:
@@ -1791,7 +1795,17 @@ def _pack_with_base(
 
         out_q4rm.parent.mkdir(parents=True, exist_ok=True)
         tmp_out = out_q4rm.with_suffix(".q4rm.tmp")
-        nan_c = inf_c = ovf_c = sub_c = zero_c = 0
+        if old_aud[0] != 0 or old_aud[1] != 0 or old_aud[3] != 0:
+            raise Fitq2FormatError(
+                f"Base .q4rm has non-clean audit counters (nan={old_aud[0]} inf={old_aud[1]} sub={old_aud[3]})"
+            )
+        nan_c, inf_c, ovf_c, sub_c, zero_c = (
+            int(old_aud[0]),
+            int(old_aud[1]),
+            int(old_aud[2]),
+            int(old_aud[3]),
+            int(old_aud[4]),
+        )
         min_nz = float(old_aud[6]) if old_aud[6] > 0 else float("inf")
         max_sc = float(old_aud[7])
         max_exp_b = 0
