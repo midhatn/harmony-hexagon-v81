@@ -4165,11 +4165,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
         /* Harmony v5.0 (dflash#184/#186): Decoupled verify width n_max = 3..5 on 256E MoE
          * when HARMONY_DF2_VERIFY_NMAX is set (keeps B=8 parallel block draft while capping
-         * verify cold-miss fanout independently!). */
+         * verify cold-miss fanout independently!).
+         * Red-team P1 fix: q4_v50_df2_decoupled_verify_width already returns draft count n_max
+         * (<= draft_b - 1); do NOT subtract 1u a second time, and pass actual eng n_experts. */
         if (cur_mode == Q4_SPEC_DFLASH2 && dn > 0u && v50_df2_verify_nmax > 0u) {
-            uint32_t eff_v_k = q4_v50_df2_decoupled_verify_width(dn + 1u, v50_df2_verify_nmax, 256u);
-            if (eff_v_k >= 2u && (eff_v_k - 1u) < dn) {
-                dn = eff_v_k - 1u;
+            const uint32_t eng_n_exp = q4_engine_num_experts(eng);
+            uint32_t eff_dn = q4_v50_df2_decoupled_verify_width(dn + 1u, v50_df2_verify_nmax, eng_n_exp);
+            if (eff_dn >= 1u && eff_dn < dn) {
+                dn = eff_dn;
             }
         }
         double last_hit_pct = 0.0;

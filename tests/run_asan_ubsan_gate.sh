@@ -64,6 +64,25 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Validate --suites tokens fail-closed so removed/misspelled suites (e.g. legacy 'reflex')
+# never silently succeed with exit 0!
+if [[ "${SUITES}" != "all" ]]; then
+    IFS=',' read -r -a _REQ_SUITES <<< "${SUITES}"
+    if [[ ${#_REQ_SUITES[@]} -eq 0 ]]; then
+        echo "[asan-gate] ERROR: empty --suites list" >&2
+        exit 2
+    fi
+    for _st in "${_REQ_SUITES[@]}"; do
+        case "${_st}" in
+            host|img|ocr|audio|fuzz) ;;
+            *)
+                echo "[asan-gate] ERROR: unknown/retired suite '${_st}' (allowed: all,host,img,ocr,audio,fuzz)" >&2
+                exit 2
+                ;;
+        esac
+    done
+fi
+
 BUILD_DIR="${ASAN_BUILD_DIR:-$(mktemp -d /tmp/harmony_asan_gate.XXXXXX)}"
 cleanup() {
     if [[ "${KEEP_BUILD_DIR}" != "1" ]]; then
@@ -206,6 +225,12 @@ mapfile -t OCR_CORE_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_ocr/build_ocr_ho
 OCR_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
 
 mapfile -t AUDIO_CORE_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_audio/build_audio.sh" "${ROOT_DIR}/src_audio")
+AUDIO_AV_EXTRA_SRCS=(
+    "${ROOT_DIR}/src_audio/q4_av_ced_tiny.c"
+    "${ROOT_DIR}/src_audio/q4_av_campp.c"
+    "${ROOT_DIR}/src_audio/q4_av_diarize.c"
+    "${ROOT_DIR}/src_audio/q4_av_visual_asd.c"
+)
 AUDIO_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_audio"
 
 BUILT_HOST=0
@@ -273,8 +298,9 @@ if suite_enabled "host"; then
         record_result "test_host_unit" "${BUILD_RC}" "compile/link failed"
     fi
 
-    # v4.2 (#326): Also execute the 4 v4.2 host regression binaries under ASan+LSan+UBSan
-    for v42_t in test_hkv_v051 test_v42_srv_perf_guard test_v42_gdn_ckpt_dasc; do
+    # v4.2 + v5.0: Also execute v4.2 & v5.0 host regression binaries under ASan+LSan+UBSan
+    for v42_t in test_hkv_v051 test_v42_srv_perf_guard test_v42_gdn_ckpt_dasc \
+                 test_v50_fitq207_loader test_v50_prefetch_dflash test_v50_silicon_survival; do
         v42_src="${ROOT_DIR}/tests/${v42_t}.c"
         if [[ ! -f "${v42_src}" ]]; then continue; fi
         echo "--- [1/6] ASan+UBSan: tests/${v42_t}.c ---"
@@ -334,6 +360,32 @@ if suite_enabled "img"; then
         record_result "test_img_host_unit" "${RUN_RC}" "${SUMMARY}"
     else
         record_result "test_img_host_unit" "${BUILD_RC}" "compile/link failed"
+    fi
+
+    if [[ -f "${ROOT_DIR}/tests/test_img_v42_features.c" ]]; then
+        echo "--- [2/5] ASan+UBSan: tests/test_img_v42_features.c ---"
+        # shellcheck disable=SC2086
+        "${CC}" ${IMG_CFLAGS} -c "${ROOT_DIR}/tests/test_img_v42_features.c" -o "${IMG_OBJ_DIR}/test_img_v42_features.c.o"
+        V42I_BRC=$?
+        if [[ ${V42I_BRC} -eq 0 ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${LINK_SAN_FLAGS} "${IMG_OBJS[@]}" "${IMG_OBJ_DIR}/test_img_v42_features.c.o" \
+                -o "${BUILD_DIR}/test_img_v42_features_asan" -pthread -lm -ldl
+            V42I_BRC=$?
+        fi
+        if [[ ${V42I_BRC} -eq 0 ]]; then
+            "${BUILD_DIR}/test_img_v42_features_asan" > "${BUILD_DIR}/img_v42.log" 2>&1
+            V42I_RRC=$?
+            if [[ ${V42I_RRC} -eq 0 ]]; then
+                tail -n 10 "${BUILD_DIR}/img_v42.log"
+            else
+                grep -n -E "ERROR:|SUMMARY:|runtime error:|#[0-9]+ |FAIL" "${BUILD_DIR}/img_v42.log" | head -n 45 || true
+            fi
+            V42I_SUM="$(grep -E "passed|failed|PASS|FAIL|ERROR:|runtime error:" "${BUILD_DIR}/img_v42.log" | tail -n 3 | tr '\n' ' ')"
+            record_result "test_img_v42_features" "${V42I_RRC}" "${V42I_SUM}"
+        else
+            record_result "test_img_v42_features" "${V42I_BRC}" "compile/link failed"
+        fi
     fi
     set -e
 fi
@@ -402,6 +454,43 @@ if suite_enabled "audio"; then
         record_result "test_audio_unit" "${RUN_RC}" "${SUMMARY}"
     else
         record_result "test_audio_unit" "${BUILD_RC}" "compile/link failed"
+    fi
+
+    if [[ -f "${ROOT_DIR}/tests/test_v41_av_video_pack.c" ]]; then
+        echo "--- [4/5] ASan+UBSan: tests/test_v41_av_video_pack.c ---"
+        compile_parallel "${AUDIO_OBJ_DIR}" "${AUDIO_CFLAGS}" "${AUDIO_AV_EXTRA_SRCS[@]}"
+        AV_BRC=$?
+        if [[ ${AV_BRC} -eq 0 ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${AUDIO_CFLAGS} -c "${ROOT_DIR}/tests/test_v41_av_video_pack.c" -o "${AUDIO_OBJ_DIR}/test_v41_av_video_pack.c.o"
+            AV_BRC=$?
+        fi
+        if [[ ${AV_BRC} -eq 0 ]]; then
+            AV_LINK_OBJS=(
+                "${AUDIO_OBJ_DIR}/q4_audio_loader.c.o"
+                "${AUDIO_OBJ_DIR}/q4_audio_dsp.c.o"
+            )
+            for s in "${AUDIO_AV_EXTRA_SRCS[@]}"; do
+                AV_LINK_OBJS+=("${AUDIO_OBJ_DIR}/$(basename "${s}").o")
+            done
+            # shellcheck disable=SC2086
+            "${CC}" ${LINK_SAN_FLAGS} "${AV_LINK_OBJS[@]}" "${AUDIO_OBJ_DIR}/test_v41_av_video_pack.c.o" \
+                -o "${BUILD_DIR}/test_v41_av_video_pack_asan" -pthread -lm
+            AV_BRC=$?
+        fi
+        if [[ ${AV_BRC} -eq 0 ]]; then
+            "${BUILD_DIR}/test_v41_av_video_pack_asan" > "${BUILD_DIR}/av_video.log" 2>&1
+            AV_RRC=$?
+            if [[ ${AV_RRC} -eq 0 ]]; then
+                tail -n 10 "${BUILD_DIR}/av_video.log"
+            else
+                grep -n -E "ERROR:|SUMMARY:|runtime error:|#[0-9]+ |FAIL" "${BUILD_DIR}/av_video.log" | head -n 45 || true
+            fi
+            AV_SUM="$(grep -E "passed|failed|PASS|FAIL|ERROR:|runtime error:" "${BUILD_DIR}/av_video.log" | tail -n 3 | tr '\n' ' ')"
+            record_result "test_v41_av_video_pack" "${AV_RRC}" "${AV_SUM}"
+        else
+            record_result "test_v41_av_video_pack" "${AV_BRC}" "compile/link failed"
+        fi
     fi
     set -e
 fi

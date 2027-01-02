@@ -476,6 +476,114 @@ static void test_07_millie2_eq4_rba_and_browsa_adaptive_budget(void) {
     }
 }
 
+static void test_08_redteam_p1_p2_p3_regressions(void) {
+    /* 1. [P2 #6] HKV #65 16:1 GQA (q_heads=16, kv_heads=1) tightly packed [n_sidecar, 1, 256] sidecar! */
+    {
+        const uint32_t qh = 16u, kvh = 1u, n_sc = 4u;
+        float *q = (float *)calloc((size_t)qh * Q4_FA_HEAD_DIM, sizeof(float));
+        float *out = (float *)calloc((size_t)qh * Q4_FA_HEAD_DIM, sizeof(float));
+        /* Strictly allocate ONLY [n_sc * kvh * 256] FP16 elements so ASan catches any Q4_FA_KV_HEADS=2 OOB! */
+        uint16_t *sk = (uint16_t *)calloc((size_t)n_sc * kvh * Q4_FA_HEAD_DIM, sizeof(uint16_t));
+        uint16_t *sv = (uint16_t *)calloc((size_t)n_sc * kvh * Q4_FA_HEAD_DIM, sizeof(uint16_t));
+        uint32_t spos[4] = { 0u, 1u, 2u, 3u };
+        CHECK(q && out && sk && sv, "alloc 16:1 GQA sidecar test bufs");
+        if (q && out && sk && sv) {
+            for (uint32_t h = 0u; h < qh; ++h) q[h * Q4_FA_HEAD_DIM] = 1.0f;
+            /* Token s=3 has largest K[0]=4.0 and V[0]=7.0; others have K[0]=0.0, V[0]=1.0 */
+            for (uint32_t s = 0u; s < n_sc; ++s) {
+                sk[s * Q4_FA_HEAD_DIM] = (s == 3u) ? 0x4400u /* 4.0f */ : 0x0000u /* 0.0f */;
+                sv[s * Q4_FA_HEAD_DIM] = (s == 3u) ? 0x4700u /* 7.0f */ : 0x3C00u /* 1.0f */;
+            }
+            int rc = q4_fa_attend_pages_gqa_ex(q, qh, kvh, NULL, 0u,
+                                               sk, sv, spos, n_sc, n_sc,
+                                               1.0f, out);
+            CHECK(rc == Q4_FA_OK && isfinite(out[0]) && out[0] > 6.0f && out[0] < 7.0f &&
+                  fabsf(out[0] - out[15u * Q4_FA_HEAD_DIM]) < 1e-5f,
+                  "P2 #6 regression: 16:1 GQA (kv_heads=1) indexes tightly-packed sidecar with 0 OOB");
+        }
+        free(q); free(out); free(sk); free(sv);
+    }
+
+    /* 2. [P2 #10] q4_va_ledger_record_map rejects overlapping sub-range intervals! */
+    {
+        q4_fastrpc_va_ledger_t ledger;
+        CHECK(q4_va_ledger_init(&ledger, 0x8081u, 8u, true, 0ULL), "P2 #10: init VA ledger");
+        q4_va_deny_reason_t why = Q4_VA_ALLOW;
+        const uint64_t base_va = 0x0100000000ULL;
+        CHECK(q4_va_ledger_record_map(&ledger, 1u, 16384u, true, 10, base_va, &why),
+              "P2 #10: record initial 16 KiB mapping");
+        CHECK(!q4_va_ledger_record_map(&ledger, 1u, 4096u, true, 11, base_va + 4096ULL, &why) &&
+              why == Q4_VA_DENY_VA_COLLISION,
+              "P2 #10 regression: record_map rejects overlapping sub-range VA interval");
+        CHECK(q4_va_ledger_record_map(&ledger, 1u, 4096u, true, 12, base_va + 16384ULL, &why),
+              "P2 #10: record_map allows adjacent non-overlapping VA interval");
+    }
+
+    /* 3. [P3 #15] Zero-length UTF-8 pieces must NOT inflate wrap_words_seen! */
+    {
+        q4_think_loop_breaker_t lb;
+        q4_tlb_init(&lb, 151668, false, true);
+        for (int i = 0; i < 400; ++i) {
+            (void)q4_tlb_push_piece(&lb, 500 + (i % 16), "", 0u, 2, false);
+        }
+        CHECK(lb.wrap_words_seen == 0u && !q4_tlb_wrap_recovery_triggered(&lb),
+              "P3 #15 regression: zero-length UTF-8 pieces do not inflate wrap_words_seen");
+    }
+
+    /* 4. [P3 #14] qsa_hvx_topk_emit_exact handles non-64-aligned n cleanly */
+    {
+        const uint32_t n = 130u;
+        float    scores[130], out_s[8];
+        uint32_t blks[130],   out_b[8];
+        uint32_t scr[2048];
+        for (uint32_t i = 0u; i < n; ++i) { scores[i] = (float)i * 0.25f; blks[i] = i; }
+        uint32_t got = qsa_hvx_topk_emit_exact(scores, blks, n, 8u, scr, out_s, out_b);
+        CHECK(got == 8u, "P3 #14 regression: qsa_hvx_topk_emit_exact succeeds for non-64-aligned n=130");
+    }
+
+    /* 5. [P2 #7, #9, #11, #12] Live CPU-ref engine: lazy HKV layerwise, IRIDIS ctx_len identity
+     *    invalidation, thermal 13s hysteresis wiring, and FastRPC open-fail reset API! */
+    {
+        q4_fastrpc_dl_reset_open_fails();
+        CHECK(q4_fastrpc_dl_get_open_fails() == 0u, "P2 #12: FastRPC Scudo fail counter resets to 0");
+
+        q4_engine_config_t c1, c2;
+        q4_engine_config_default(&c1);
+        c1.cpu_ref_mode = true;
+        c1.max_context  = 4096u;
+        c1.flashkv_enable = true;
+        c1.flashkv_enable_explicit = true;
+        c2 = c1;
+        c2.max_context = 8192u;
+
+        q4_engine_t *e1 = q4_engine_open(&c1);
+        q4_engine_t *e2 = q4_engine_open(&c2);
+        CHECK(e1 != NULL && e2 != NULL, "open dual CPU-ref engines for IRIDIS/HKV/thermal checks");
+        if (e1 && e2) {
+            /* P2 #7: Lazy HKV layerwise must be inactive (0 dead allocs) before prefill_layer()! */
+            CHECK(!q4_engine_hkv_layerwise_prefill_active(e1),
+                  "P2 #7 regression: hkv_layerwise stays lazy (inactive) until first layerwise prefill");
+
+            /* P2 #9: Changing max_context MUST produce distinct cache identities via IRIDIS binding! */
+            q4_cache_identity_t id1, id2;
+            CHECK(q4_engine_get_cache_identity(e1, &id1) == 0 &&
+                  q4_engine_get_cache_identity(e2, &id2) == 0 &&
+                  !q4_cache_identity_equal(&id1, &id2),
+                  "P2 #9 regression: IRIDIS env binding invalidates cache identity when max_context changes");
+
+            /* P2 #11: Thermal hard-unload hysteresis wired on live engine (CRITICAL at t=0 -> false) */
+            q4_engine_set_thermal_status(e1, Q4_THERMAL_CRITICAL);
+            uint64_t sust = 999ULL;
+            CHECK(!q4_engine_thermal_should_hard_unload(e1, &sust) && sust < Q4_THERMAL_CRITICAL_UNLOAD_HYSTERESIS_MS,
+                  "P2 #11 regression: CRITICAL thermal status wired with 13s hysteresis guard");
+            CHECK(q4_engine_num_experts(e1) == Q4_NUM_EXPERTS,
+                  "P1 #4 helper: q4_engine_num_experts returns model expert count");
+        }
+        q4_engine_close(e1);
+        q4_engine_close(e2);
+    }
+}
+
 int main(void) {
     test_01_thermal_critical_hysteresis_13s();
     test_02_wrap_loop_300w_and_quran_bypass();
@@ -484,6 +592,7 @@ int main(void) {
     test_05_iridis_prefix_key_and_adreno_f16();
     test_06_hkv_guards_and_hisparse_fast_topk();
     test_07_millie2_eq4_rba_and_browsa_adaptive_budget();
+    test_08_redteam_p1_p2_p3_regressions();
     printf("test_v50_silicon_survival: PASS=%d FAIL=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

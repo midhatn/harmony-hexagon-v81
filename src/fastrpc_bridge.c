@@ -1105,6 +1105,14 @@ bool q4_fastrpc_dl_available(void) {
     return false;
 #endif
 }
+
+uint32_t q4_fastrpc_dl_get_open_fails(void) {
+    return atomic_load_explicit(&g_cdsp_scudo_open_fails, memory_order_acquire);
+}
+
+void q4_fastrpc_dl_reset_open_fails(void) {
+    atomic_store_explicit(&g_cdsp_scudo_open_fails, 0u, memory_order_release);
+}
 #endif
 
 size_t q4_page_align_bytes(void) {
@@ -8498,6 +8506,8 @@ struct q4_engine {
     _Atomic int         thermal_status;
     _Atomic uint32_t    thermal_cpu_cap;
     _Atomic uint64_t    last_thermal_ns;
+    _Atomic bool        thermal_hard_unload_due;
+    _Atomic uint64_t    thermal_critical_sustained_ms;
     /* #1492: Cancel-aware dlopen AThermalManager guard + optional 128K 3:1 QSA KV streamer */
     q4_thermal_guard_t *thermal_guard;
     q4_kv_streamer_t   *kv_streamer;
@@ -8962,41 +8972,97 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
     eng->rm_is_freq_tiered  = false;
     eng->rm_has_perm_sha256 = false;
     memset(eng->rm_perm_sha256, 0, sizeof(eng->rm_perm_sha256));
-    if (eng->rm_hdr.meta_json_off > 0ULL &&
-        eng->rm_hdr.meta_json_bytes > 0ULL &&
-        eng->rm_hdr.meta_json_bytes <= (1024ULL * 1024ULL) &&
-        eng->rm_hdr.meta_json_off <= (uint64_t)INT64_MAX) {
+    if (eng->rm_hdr.meta_json_off > 0ULL && eng->rm_hdr.meta_json_bytes > 0ULL) {
+        /* Red-team P1 fix: Fail closed on oversized/corrupt meta_json bounds, OOM, or short read;
+         * validate ALL non-empty meta_json unconditionally (catching partial/trim/a8_block_size),
+         * pass dirname(path) for config.json SHA-256 verification, and enforce exact_block_float
+         * feature consistency against scanned tensor qtypes! */
+        if (eng->rm_hdr.meta_json_bytes > (1024ULL * 1024ULL) ||
+            eng->rm_hdr.meta_json_off > (uint64_t)INT64_MAX) {
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+            fclose(f);
+            fprintf(stderr, "[q4-npu] ERROR: invalid .q4rm meta_json bounds (off=%llu bytes=%llu)\n",
+                    (unsigned long long)eng->rm_hdr.meta_json_off,
+                    (unsigned long long)eng->rm_hdr.meta_json_bytes);
+            return -1;
+        }
         size_t jlen = (size_t)eng->rm_hdr.meta_json_bytes;
         char *jbuf = (char *)malloc(jlen + 1u);
-        if (jbuf) {
-            if (fseeko(f, (off_t)eng->rm_hdr.meta_json_off, SEEK_SET) == 0 &&
-                fread(jbuf, 1u, jlen, f) == jlen) {
-                jbuf[jlen] = '\0';
-                const char *cl_obj = strstr(jbuf, "\"v7_expert_clustering\"");
-                if (cl_obj != NULL) {
-                    eng->rm_is_clustered = true;
-                    if (fb_extract_json_sha256(cl_obj, "\"perm_sha256\"", eng->rm_perm_sha256)) {
-                        eng->rm_has_perm_sha256 = true;
-                    }
-                }
-                /* Harmony v5.0 (FORMAT.md v2.0.7): Fail-closed validation of meta.required_features
-                 * and meta.source_files (#98 config.json hash separation + §1.3.1 exact_block_float). */
-                if (strstr(jbuf, "\"required_features\"") != NULL ||
-                    strstr(jbuf, "\"source_files\"") != NULL) {
-                    q4_fitq207_meta_info_t minfo;
-                    char merr[256];
-                    if (q4_fitq207_validate_meta_json(jbuf, jlen, NULL, NULL,
-                                                      &minfo, merr, sizeof(merr)) != Q4_FITQ207_OK) {
-                        free(jbuf);
-                        (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
-                        fclose(f);
-                        fprintf(stderr, "[q4-npu] ERROR: FORMAT.md v2.0.7 manifest rejected: %s\n", merr);
-                        return -1;
-                    }
+        if (!jbuf ||
+            fseeko(f, (off_t)eng->rm_hdr.meta_json_off, SEEK_SET) != 0 ||
+            fread(jbuf, 1u, jlen, f) != jlen) {
+            free(jbuf);
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+            fclose(f);
+            fprintf(stderr, "[q4-npu] ERROR: failed to read .q4rm meta_json (fail-closed)\n");
+            return -1;
+        }
+        jbuf[jlen] = '\0';
+        const char *cl_obj = strstr(jbuf, "\"v7_expert_clustering\"");
+        if (cl_obj != NULL) {
+            eng->rm_is_clustered = true;
+            if (fb_extract_json_sha256(cl_obj, "\"perm_sha256\"", eng->rm_perm_sha256)) {
+                eng->rm_has_perm_sha256 = true;
+            }
+        }
+        /* Derive model directory from path so meta.source_files['config.json'].sha256 is verified. */
+        char model_dir_buf[512];
+        const char *model_dir_opt = NULL;
+        if (path && path[0]) {
+            const char *sl = strrchr(path, '/');
+            if (sl && sl > path && (size_t)(sl - path) < sizeof(model_dir_buf)) {
+                memcpy(model_dir_buf, path, (size_t)(sl - path));
+                model_dir_buf[sl - path] = '\0';
+                model_dir_opt = model_dir_buf;
+            } else if (sl == path) {
+                model_dir_buf[0] = '/';
+                model_dir_buf[1] = '\0';
+                model_dir_opt = model_dir_buf;
+            } else {
+                model_dir_buf[0] = '.';
+                model_dir_buf[1] = '\0';
+                model_dir_opt = model_dir_buf;
+            }
+        }
+        q4_fitq207_meta_info_t minfo;
+        char merr[256];
+        if (q4_fitq207_validate_meta_json(jbuf, jlen, model_dir_opt, NULL,
+                                          &minfo, merr, sizeof(merr)) != Q4_FITQ207_OK) {
+            free(jbuf);
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+            fclose(f);
+            fprintf(stderr, "[q4-npu] ERROR: FORMAT.md v2.0.7 manifest rejected: %s\n", merr);
+            return -1;
+        }
+        bool has_exact_bf = false;
+        if (eng->rm_tensors) {
+            for (uint64_t ti = 0ULL; ti < eng->rm_hdr.tensor_count; ti++) {
+                const uint16_t qt = eng->rm_tensors[ti].qtype;
+                if (qt == Q4_QT_EXACT_BF_FP8_E4M3 ||
+                    qt == Q4_QT_EXACT_BF_FP8_E5M2 ||
+                    qt == Q4_QT_EXACT_BF_FP4_E2M1) {
+                    has_exact_bf = true;
+                    break;
                 }
             }
-            free(jbuf);
         }
+        if (q4_fitq207_validate_feature_consistency(&minfo, has_exact_bf,
+                                                    merr, sizeof(merr)) != Q4_FITQ207_OK) {
+            free(jbuf);
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+            fclose(f);
+            fprintf(stderr, "[q4-npu] ERROR: FORMAT.md v2.0.7 feature mismatch: %s\n", merr);
+            return -1;
+        }
+        free(jbuf);
     }
     if (eng->rm_experts && eng->rm_hdr.expert_count > 0ULL && eng->rm_hdr.n_experts > 0u) {
         const uint32_t E    = eng->rm_hdr.n_experts;
@@ -10429,9 +10495,10 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         }
     }
 
-    /* Harmony v5.0 (Mobiinfer #351/#465): Stop retrying libcdsprpc.so BEFORE the 3rd attempt
-     * to avoid Android 17 Scudo heap-corruption abort inside Qualcomm FastRPC open! */
-    const uint32_t scudo_fails = atomic_load_explicit(&g_cdsp_scudo_open_fails, memory_order_acquire);
+    /* Harmony v5.0 (Mobiinfer #351/#465): Unified Scudo open-fail counter across dlopen &
+     * static-link paths; stop retrying libcdsprpc.so BEFORE the 3rd attempt to prevent Android 17
+     * Scudo abort, without double-counting when the fallback attempt is skipped. */
+    const uint32_t scudo_fails = q4_fastrpc_dl_get_open_fails();
     if (!q4_cdsp_scudo_allow_retry(scudo_fails)) {
         fb_set_open_error("CDSP FastRPC Scudo guard: blocked open retry #%u (Mobiinfer#351/#465)",
                           (unsigned)(scudo_fails + 1u));
@@ -10444,25 +10511,34 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
     const char *sel_skel = NULL;
     const char *uri = select_dsp_open_uri(probed_arch, probed_hvx, &used_alt_uri, &sel_skel);
     rc = q4_dsp_open(uri, &eng->dsp_h);
-    if (rc != 0 && used_alt_uri) {
-        const uint32_t after_first = atomic_fetch_add_explicit(&g_cdsp_scudo_open_fails, 1u, memory_order_acq_rel) + 1u;
-        if (q4_cdsp_scudo_allow_retry(after_first)) {
+    bool tried_default_fb = false;
+    if (rc != 0) {
+#if !defined(Q4_ANDROID_APK_DLOPEN)
+        atomic_fetch_add_explicit(&g_cdsp_scudo_open_fails, 1u, memory_order_acq_rel);
+#endif
+        if (used_alt_uri && q4_cdsp_scudo_allow_retry(q4_fastrpc_dl_get_open_fails())) {
+            tried_default_fb = true;
             if (eng->cfg.verbose) {
                 fprintf(stderr, "[q4-npu] %s open rc=0x%x; retrying default libq4_dsp_skel.so\n",
                         sel_skel ? sel_skel : "alt skel", (unsigned)rc);
             }
             rc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &eng->dsp_h);
+#if !defined(Q4_ANDROID_APK_DLOPEN)
+            if (rc != 0) {
+                atomic_fetch_add_explicit(&g_cdsp_scudo_open_fails, 1u, memory_order_acq_rel);
+            }
+#endif
         }
     }
+    (void)tried_default_fb;
     if (rc != 0) {
-        atomic_fetch_add_explicit(&g_cdsp_scudo_open_fails, 1u, memory_order_acq_rel);
         if (eng->cdsp_sentinel_active && eng->cdsp_sentinel_path[0]) {
             (void)q4_cdsp_sentinel_end_probe_err(eng->cdsp_sentinel_path, sentinel_fp, fb_wall_ms_now());
         }
         if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] q4_dsp_open rc=0x%x\n", rc);
         return -1;
     }
-    atomic_store_explicit(&g_cdsp_scudo_open_fails, 0u, memory_order_release);
+    q4_fastrpc_dl_reset_open_fails();
     if (eng->cdsp_sentinel_active && eng->cdsp_sentinel_path[0]) {
         (void)q4_cdsp_sentinel_end_probe_ok(eng->cdsp_sentinel_path, sentinel_fp, fb_wall_ms_now());
     }
@@ -12736,6 +12812,37 @@ static void build_engine_cache_identity(const q4_engine_t *eng, q4_cache_identit
                        ? eng->rm_hdr.qsa_heads_kv : Q4_QSA_HEADS_KV;
     out_id->head_dim   = (eng->has_rm && eng->rm_hdr.qsa_head_dim > 0u)
                        ? eng->rm_hdr.qsa_head_dim : Q4_QSA_HEAD_DIM;
+
+    /* 8. Harmony v5.0 (IRIDIS KvPrefixCache invalidation key): Bind ctx_len, batch_k,
+     * mmproj_sha256, GPU driver fingerprint, and OS build fingerprint so any runtime/env
+     * change automatically invalidates stale .q4pc / .q4ks / .q4state snapshots! */
+    q4_iridis_cache_env_t ienv;
+    memset(&ienv, 0, sizeof(ienv));
+    ienv.ctx_len = (eng->cfg.max_context > 0u) ? eng->cfg.max_context : Q4_DEFAULT_MAX_CTX;
+    ienv.batch_k = Q4_MAX_VERIFY_K;
+    if (eng->cfg.vision_path && eng->cfg.vision_path[0]) {
+        q4_sha256_ctx_t vctx;
+        q4_sha256_init(&vctx);
+        q4_sha256_update(&vctx, eng->cfg.vision_path, strlen(eng->cfg.vision_path));
+        q4_sha256_final(&vctx, ienv.mmproj_sha256);
+    }
+    snprintf(ienv.gpu_driver_fp, sizeof(ienv.gpu_driver_fp), "%s|t2=%u",
+             eng->hw.backend[0] ? eng->hw.backend : "cpu-ref",
+             (unsigned)eng->cfg.tier2_mode);
+#if defined(__ANDROID__)
+    {
+        char fp_prop[92];
+        fp_prop[0] = '\0';
+        if (__system_property_get("ro.build.fingerprint", fp_prop) > 0 && fp_prop[0]) {
+            snprintf(ienv.os_build_fp, sizeof(ienv.os_build_fp), "%s", fp_prop);
+        } else {
+            snprintf(ienv.os_build_fp, sizeof(ienv.os_build_fp), "android");
+        }
+    }
+#else
+    snprintf(ienv.os_build_fp, sizeof(ienv.os_build_fp), "host-linux");
+#endif
+    (void)q4_cache_identity_bind_iridis_env(out_id, &ienv);
 }
 
 void q4_purge_allocator_memory(void) {
@@ -13174,29 +13281,8 @@ static int eng_flashkv_activate_locked(q4_engine_t *eng) {
     eng->sivf_n_kv_heads      = sivf_heads;
     eng->sivf_head_dim        = sivf_hdim;
     eng->sivf_nprobe_eff      = sivf_np;
-    /* Harmony v5.0 [M2] + HKV #47: Wire bounded 256-FD _L4FDPool & layerwise/ZRA L4 prefill! */
-    if (!eng->hkv_fdpool) {
-        q4_hkv_fdpool_config_t fpc;
-        q4_hkv_fdpool_config_default(&fpc);
-        fpc.max_open_fds = Q4_HKV_FDPOOL_DEFAULT_MAX_FDS; /* Clamped strictly <= 256 FDs */
-        eng->hkv_fdpool = q4_hkv_fdpool_create(&fpc);
-    }
-    if (!eng->hkv_layerwise &&
-        eng->cfg.flashkv_hkv_prefill_mode != (uint8_t)Q4_HKV_PREFILL_MODE_STREAMING) {
-        eng->hkv_layerwise = q4_hkv_layerwise_prefill_create(n_qsa, 1ULL, fa, NULL, NULL, NULL);
-    }
-    if (!eng->hkv_zra &&
-        eng->cfg.flashkv_hkv_prefill_mode != (uint8_t)Q4_HKV_PREFILL_MODE_STREAMING) {
-        q4_hkv_zra_config_t zc;
-        q4_hkv_zra_config_default(&zc);
-        zc.mode         = (q4_hkv_prefill_mode_t)eng->cfg.flashkv_hkv_prefill_mode;
-        zc.n_qsa_layers = n_qsa;
-        zc.prefill_tokens = (max_ctx <= 32768u) ? max_ctx : 32768u;
-        if (eng->sys_mem_total_mb > 0.0) {
-            zc.ram_budget_bytes = (uint64_t)(eng->sys_mem_total_mb * 1024.0 * 1024.0 * 0.10);
-        }
-        eng->hkv_zra = q4_hkv_zra_prefill_create(&zc, NULL, eng->hkv_fdpool, NULL, NULL, NULL);
-    }
+    /* Harmony v5.0 [M2] + HKV #47: Keep hkv_fdpool / hkv_layerwise / hkv_zra strictly lazy (+0 B
+     * dead heap RAM on standard FlashKV sessions); allocated on first q4_engine_hkv_prefill_layer()! */
     atomic_fetch_add_explicit(&eng->flashkv_lazy_activations, 1ULL, memory_order_relaxed);
 
     if (eng->kv_spill) {
@@ -15178,6 +15264,15 @@ void q4_engine_set_thermal_status(q4_engine_t *eng, int android_thermal_status) 
     int prev = atomic_load_explicit(&eng->thermal_status, memory_order_acquire);
     uint64_t now = q4_now_ns();
     uint64_t prev_ns = atomic_load_explicit(&eng->last_thermal_ns, memory_order_relaxed);
+    /* Harmony v5.0 (Mobiinfer #820/#830): Always advance the 13s CRITICAL hard-unload
+     * hysteresis tracker on every status sample (including repeated CRITICAL refreshes!). */
+    if (eng->thermal_guard) {
+        uint64_t sustained_ms = 0ULL;
+        const bool due = q4_thermal_guard_should_hard_unload(
+            eng->thermal_guard, android_thermal_status, now / 1000000ULL, &sustained_ms);
+        atomic_store_explicit(&eng->thermal_hard_unload_due, due, memory_order_release);
+        atomic_store_explicit(&eng->thermal_critical_sustained_ms, sustained_ms, memory_order_release);
+    }
     /* Rate-limit non-urgent unchanged/sub-threshold updates; apply immediately when
      * crossing >= 2 (MODERATE) or recovering back to < 2. */
     if (android_thermal_status == prev) return;
@@ -15202,6 +15297,27 @@ void q4_engine_set_thermal_status(q4_engine_t *eng, int android_thermal_status) 
         q4_adpf_hint_set_thermal(eng->adpf, android_thermal_status);
     }
     pthread_mutex_unlock(&eng->stat_mu);
+}
+
+bool q4_engine_thermal_should_hard_unload(const q4_engine_t *eng,
+                                          uint64_t *out_sustained_ms_opt) {
+    if (out_sustained_ms_opt) *out_sustained_ms_opt = 0ULL;
+    if (!eng) return false;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    if (m->thermal_guard) {
+        const int st = atomic_load_explicit(&m->thermal_status, memory_order_acquire);
+        uint64_t sustained_ms = 0ULL;
+        const bool due = q4_thermal_guard_should_hard_unload(
+            m->thermal_guard, st, q4_now_ns() / 1000000ULL, &sustained_ms);
+        atomic_store_explicit(&m->thermal_hard_unload_due, due, memory_order_release);
+        atomic_store_explicit(&m->thermal_critical_sustained_ms, sustained_ms, memory_order_release);
+        if (out_sustained_ms_opt) *out_sustained_ms_opt = sustained_ms;
+        return due;
+    }
+    if (out_sustained_ms_opt) {
+        *out_sustained_ms_opt = atomic_load_explicit(&m->thermal_critical_sustained_ms, memory_order_acquire);
+    }
+    return atomic_load_explicit(&m->thermal_hard_unload_due, memory_order_acquire);
 }
 
 void q4_engine_bind_adpf(q4_engine_t *eng, q4_adpf_hint_t *adpf) {
@@ -17192,6 +17308,18 @@ int q4_engine_hkv_prefill_layer(q4_engine_t *eng,
     if (q4_engine_flashkv_ensure_active(eng) != 0) return Q4_HKV_ERR_OOM;
 
     pthread_mutex_lock(&eng->flashkv_mu);
+    if (!eng->hkv_layerwise &&
+        eng->cfg.flashkv_hkv_prefill_mode != (uint8_t)Q4_HKV_PREFILL_MODE_STREAMING &&
+        eng->flashkv != NULL) {
+        if (!eng->hkv_fdpool) {
+            q4_hkv_fdpool_config_t fpc;
+            q4_hkv_fdpool_config_default(&fpc);
+            fpc.max_open_fds = Q4_HKV_FDPOOL_DEFAULT_MAX_FDS;
+            eng->hkv_fdpool = q4_hkv_fdpool_create(&fpc);
+        }
+        eng->hkv_layerwise = q4_hkv_layerwise_prefill_create(
+            eng->flashkv_n_qsa_layers, 1ULL, eng->flashkv, NULL, NULL, NULL);
+    }
     q4_hkv_layerwise_prefill_t *lw = eng->hkv_layerwise;
     pthread_mutex_unlock(&eng->flashkv_mu);
     if (!lw) return Q4_HKV_ERR_STATE;
@@ -22078,6 +22206,10 @@ int q4_engine_reset_kv(q4_engine_t *eng) {
 
 uint32_t q4_engine_kv_pos(const q4_engine_t *eng) { return eng ? eng->kv_pos : 0; }
 uint32_t q4_engine_max_context(const q4_engine_t *eng) { return eng ? eng->cfg.max_context : Q4_DEFAULT_MAX_CTX; }
+uint32_t q4_engine_num_experts(const q4_engine_t *eng) {
+    if (!eng) return Q4_NUM_EXPERTS;
+    return (eng->has_rm && eng->rm_hdr.n_experts > 0u) ? eng->rm_hdr.n_experts : Q4_NUM_EXPERTS;
+}
 
 void q4_engine_sync_live_hist(q4_engine_t *eng, const int32_t *tokens, uint32_t n_tokens) {
     if (!eng) return;
@@ -28548,8 +28680,26 @@ static void eng_moe_fill_policy_desc(const q4_engine_t *eng,
         ccfg.mode    = Q4_CECAR_OFF;
     }
 
+    /* Harmony v5.0: Wire HARMONY_V5_PREFETCH_MODE=b_bias through q4_v50_effective_router_bias
+     * while strictly enforcing Sacred Quran hard b=0 lock (0.0f router bias always!). */
+    const bool strict_q = q4_engine_get_strict_quran_mode(eng);
+    const q4_v50_prefetch_mode_t eff_pf =
+        q4_v50_effective_prefetch_mode(eng->v50_prefetch_mode, strict_q);
+    if (!full_res && eff_pf == Q4_V50_PREFETCH_B_BIAS && ccfg.mode == Q4_CECAR_OFF) {
+        ccfg.mode = Q4_CECAR_FIXED;
+        ccfg.beta = Q4_CECAR_BETA_DEFAULT;
+    }
+    const q4_v50_prefetch_mode_t bias_gate_mode =
+        (eng->cfg.v50_prefetch_mode_explicit || eff_pf == Q4_V50_PREFETCH_B_BIAS)
+        ? eff_pf
+        : ((ccfg.mode != Q4_CECAR_OFF) ? Q4_V50_PREFETCH_B_BIAS : eff_pf);
+    const float eff_beta = q4_v50_effective_router_bias(ccfg.beta, bias_gate_mode, strict_q);
+    if (strict_q || (eng->cfg.v50_prefetch_mode_explicit && eff_pf != Q4_V50_PREFETCH_B_BIAS)) {
+        ccfg.mode = Q4_CECAR_OFF;
+    }
+
     desc->cecar_mode   = (uint32_t)ccfg.mode;
-    desc->cecar_beta   = ccfg.beta;
+    desc->cecar_beta   = eff_beta;
     desc->cecar_kappa  = ccfg.kappa;
     desc->cecar_eta    = ccfg.eta;
     desc->cecar_ell0   = ccfg.ell0;

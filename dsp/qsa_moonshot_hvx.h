@@ -3953,8 +3953,9 @@ static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact_ex(
 static __attribute__((noinline, unused)) uint32_t qsa_hvx_topk_emit_exact(
     const float *in_scores, const uint32_t *in_blks, uint32_t n, uint32_t k_cap,
     uint32_t *scratch_u32, float *out_scores, uint32_t *out_blks) {
+    const size_t n_pad64 = ((size_t)n + 63u) & ~(size_t)63u;
     return qsa_hvx_topk_emit_exact_ex(
-        in_scores, in_blks, n, k_cap, scratch_u32, (size_t)n + 1548u, out_scores, out_blks);
+        in_scores, in_blks, n, k_cap, scratch_u32, n_pad64 + 1548u, out_scores, out_blks);
 }
 
 /* Portable C11 reference for K5 4-vec nibble-packed slab & TileWeave classifiers! */

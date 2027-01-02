@@ -138,6 +138,14 @@ bool q4_fastrpc_dl_available(void) {
     return g_fastrpc_tbl.ready;
 }
 
+uint32_t q4_fastrpc_dl_get_open_fails(void) {
+    return atomic_load_explicit(&g_fastrpc_open_fails, memory_order_acquire);
+}
+
+void q4_fastrpc_dl_reset_open_fails(void) {
+    atomic_store_explicit(&g_fastrpc_open_fails, 0u, memory_order_release);
+}
+
 int remote_handle64_open(const char *name, remote_handle64 *ph) {
     if (!q4_fastrpc_dl_available()) return -1;
     uint32_t fails = atomic_load_explicit(&g_fastrpc_open_fails, memory_order_acquire);

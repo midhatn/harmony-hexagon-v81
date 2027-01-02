@@ -499,6 +499,7 @@ jobs:
             f=0
             run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"                     bash src_ocr/build_ocr_host.sh cpu       || f=1
             run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"                 bash src_audio/build_audio.sh cpu        || f=1
+            run_suite "AV-Video Pack"   "./src_audio/build/test_v41_av_video_pack"          true                                     || f=1
             exit "${f}"
           ) > "${LOG_DIR}/lane_other.log" 2>&1 &
           pid_other=$!

@@ -7776,8 +7776,8 @@ static inline void q4_hc_ws_down_prelude_slab(q4_hc_ws_pipe_t *p, uint32_t k0i,
                         q4_hvx_vec_axpy_f32_v81(rt_c, p->prev_bo2 + (size_t)t * 2048u, g, 2048u);
                     }
                 }
-                const float ss  = q4_hvx_sum_sq_f32_v81(rt_c, 2048u);
-                const float inv = 1.0f / sqrtf(ss * (1.0f / 2048.0f) + p->eps);
+                const float ss  = q4_hvx_sum_sq_f32_v81(rt_c, Q4_HIDDEN_SIZE);
+                const float inv = 1.0f / sqrtf(ss * (1.0f / (float)Q4_HIDDEN_SIZE) + p->eps);
                 p->inv_rms[(size_t)t * 4u + k0i] = inv;
                 uint32_t inv_u;
                 memcpy(&inv_u, &inv, 4);
@@ -8318,7 +8318,7 @@ static inline void q4_hc_w8a8_prelude_quad(q4_hc_w8a8_pipe_t *p, uint32_t sl,
     const uint32_t cur_k    = (p->s_tok - m0 > 64u) ? 64u : (p->s_tok - m0);
     const int      do_write = ((p->prev_bo || p->prev_bo2) && p->prev_hp) ? 1 : 0;
     const int      dn_fw64  = (!p->is_plain8 && p->w_down->fwht_block_size == 64u) ? 1 : 0;
-    const float    inv_2k   = 1.0f / 2048.0f;
+    const float    inv_2k   = 1.0f / (float)Q4_HIDDEN_SIZE;
     const float    k_inj    = p->inv_sh_inj * 0.25f;
     const uint32_t r0       = q * 4u;
     float         *wbase    = p->ctx->worker_dq + (size_t)wid * 12288u;
@@ -9642,8 +9642,8 @@ int q4_hc_read_ws_q8_hmx_bf16_ex(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
             const float *wc = wn_eff + (size_t)c * 2048u;
             float *hc       = hn + (size_t)c * 2048u;
             float ss = 0.0f;
-            for (uint32_t d = 0u; d < 2048u; ++d) ss += rc[d] * rc[d];
-            const float inv = 1.0f / sqrtf(ss * (1.0f / 2048.0f) + eps);
+            for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; ++d) ss += rc[d] * rc[d];
+            const float inv = 1.0f / sqrtf(ss * (1.0f / (float)Q4_HIDDEN_SIZE) + eps);
             for (uint32_t d = 0u; d < 2048u; ++d) hc[d] = rc[d] * inv * wc[d];
         }
         if (do_inj) {

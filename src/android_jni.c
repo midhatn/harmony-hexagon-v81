@@ -1129,7 +1129,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
 
     /* Step 2: Atomic whole-state spill (.q4state v2, 0 B kept pinned in RAM)
      * Harmony v5.0 [M2]: If Q4_KV_AEAD_SHRED_ON_SUSPEND=1 (or no resume state file is exported),
-     * execute 0 ms ephemeral KV AEAD crypto-shred on suspend! */
+     * execute 0 ms ephemeral KV AEAD crypto-shred on suspend!
+     * Red-team P1 fix: NEVER export & seal state_path under K_old right before shredding K_old
+     * (which would rotate kv_aead_box to K_new and guarantee AEAD auth failure on resume).
+     * When want_shred_susp is set, unlink any stale state_path and crypto-shred directly. */
     const char *shred_susp = getenv("Q4_KV_AEAD_SHRED_ON_SUSPEND");
     const bool  want_shred_susp = (shred_susp && shred_susp[0] &&
                                    strcmp(shred_susp, "0") != 0 &&
@@ -1137,7 +1140,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
                                    strcasecmp(shred_susp, "off") != 0);
     q4_suspend_stats_t sstats;
     memset(&sstats, 0, sizeof(sstats));
-    if (state_path && state_path[0]) {
+    if (want_shred_susp) {
+        if (state_path && state_path[0]) {
+            (void)unlink(state_path);
+        }
+        uint64_t shred_ns = 0ULL;
+        (void)q4_http_shred_kv_aead(srv, "native_suspend", true, &shred_ns);
+    } else if (state_path && state_path[0]) {
         if (q4_engine_export_live_state_file(eng, state_path, &sstats) != 0) {
             (void)q4_http_set_suspended(srv, false, 0u);
             free(state_path);
@@ -1149,8 +1158,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
             LOGE("nativeSuspendEngine: q4_engine_export_live_state_file failed");
             return -2;
         }
-    }
-    if (want_shred_susp || !state_path || !state_path[0]) {
+    } else {
         uint64_t shred_ns = 0ULL;
         (void)q4_http_shred_kv_aead(srv, "native_suspend", true, &shred_ns);
     }
@@ -1333,7 +1341,9 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     }
     ecfg.kv_aead_box                     = q4_http_get_kv_aead_box(srv);
 
-    /* Step 2 (§A.3): Fast resume with async T2 warm expert preload */
+    /* Step 2 (§A.3): Fast resume with async T2 warm expert preload.
+     * Reset transient FastRPC Scudo open-fail counter on clean resume re-init. */
+    q4_fastrpc_dl_reset_open_fails();
     ecfg.fast_resume_async_t2 = true;
     bool w2_dropped = false;
     q4_engine_t *eng = open_engine_drop_bad_frspec(&ecfg, &resume_frspec, "nativeResumeEngine");

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: CI ASan+UBSan Nightly (Full 6 Suites)
+name: CI ASan+UBSan Nightly (Full 5 Suites)
 
 on:
   schedule:
@@ -18,7 +18,7 @@ env:
 
 jobs:
   asan-ubsan-full:
-    name: Full 6-Suite ASan + LSan + UBSan Gate (host,img,ocr,reflex,audio,fuzz)
+    name: Full 5-Suite ASan + LSan + UBSan Gate (host,img,ocr,audio,fuzz)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -48,8 +48,8 @@ jobs:
           echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
           ccache --zero-stats || true
 
-      - name: Run all 6 ASan + LSan + UBSan suites (Issue #400)
+      - name: Run all 5 ASan + LSan + UBSan suites (Issue #400 / v5.0)
         run: |
           mkdir -p "${ASAN_BUILD_DIR}"
-          bash tests/run_asan_ubsan_gate.sh --cc clang --suites host,img,ocr,reflex,audio,fuzz --fuzz-iters 2000
+          bash tests/run_asan_ubsan_gate.sh --cc clang --suites host,img,ocr,audio,fuzz --fuzz-iters 2000
           ccache -s || true

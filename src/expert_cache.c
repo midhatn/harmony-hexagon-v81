@@ -955,6 +955,8 @@ static inline bool t1_slot_busy_dsp(const q4_expert_cache_t *ec, uint32_t sid) {
 static inline bool t2_slot_busy_dsp(const q4_expert_cache_t *ec, uint32_t tid) {
     if (ec->t2_slots[tid].seg == EC_SEG_DETACHED) return true;
     if (ec->t2_slots[tid].in_flight > 0) return true;
+    /* Harmony v5.0 (Edge0 #238): Enforce active consumer held_pins across ALL victim scans! */
+    if (atomic_load_explicit(&ec->t2_slots[tid].held_pins, memory_order_acquire) > 0u) return true;
     if (ec->t2_slots[tid].needs_dmabuf_sync) return true;
     if (ec->t2_slots[tid].seg == EC_SEG_PINNED) return true;
     if (ec->sh_slots && ec->t2_mode == Q4_T2_DMA40 &&
@@ -964,6 +966,16 @@ static inline bool t2_slot_busy_dsp(const q4_expert_cache_t *ec, uint32_t tid) {
         }
     }
     return false;
+}
+
+/* Harmony v5.0 (Edge0 #238): 1:1 pin/unpin helper pairing t2_dma40_pins with held_pins. */
+static inline bool ec_push_t2_dma40_pin_locked(q4_expert_cache_t *ec, uint32_t tid) {
+    if (ec->n_t2_dma40_pins >= Q4_MAX_MISSES_PER_LAYER) return false;
+    if (ec->t2_slots && tid < ec->t2_total) {
+        atomic_fetch_add_explicit(&ec->t2_slots[tid].held_pins, 1u, memory_order_acq_rel);
+    }
+    ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = tid;
+    return true;
 }
 
 static bool ec_ensure_deferred_cap_locked(q4_expert_cache_t *ec, uint32_t extra) {
@@ -3898,6 +3910,10 @@ static void ec_cecar_admit_t2_locked(q4_expert_cache_t *ec, ec_class_t *tcl,
                                      bool is_prefetch) {
     ec_t2_slot_t *ts = &ec->t2_slots[tid];
     ts->cecar_saved = 0u;
+    /* Harmony v5.0 (llama.cpp #35306): Always clear previous occupant's CRF state before touching
+     * so newly admitted cold/prefetched experts never inherit an evicted hot expert's score! */
+    ts->crf_score     = 0.0;
+    ts->crf_last_step = 0ULL;
     ec_t2_crf_touch_locked(ec, ts);
     /* MobiInfer #582: Speculative prefetches always admit at cold PROB tail (never MRU
      * head or PROT) so unconsumed prefetches evict before live demand-confirmed experts. */
@@ -4119,6 +4135,7 @@ static uint32_t pick_t2_victim(q4_expert_cache_t *ec, uint32_t req_cls) {
                 double sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
                                                            ts->decay_score, ts->cold_admit,
                                                            ts->prefetched, 15);
+                sc += ec_t2_crf_eval_locked(ec, ts);
                 uint32_t fr = ts->freq;
                 if (best_any == EC_INVALID_SLOT || sc < best_any_score || (sc == best_any_score && fr < best_any_freq)) {
                     best_any = cur; best_any_score = sc; best_any_freq = fr;
@@ -4257,6 +4274,9 @@ static void demote_t1_to_t2(q4_expert_cache_t *ec, const ec_slot_t *ev, bool def
     ts->cold_admit        = ev->cold_admit;
     ts->needs_dmabuf_sync = 0;
     ts->seg               = EC_SEG_PROB;
+    ts->crf_score         = 0.0;
+    ts->crf_last_step     = 0ULL;
+    ec_t2_crf_touch_locked(ec, ts);
     atomic_store_explicit(&ec->t2_ready[tid], 1u, memory_order_release);
     t2l_push_front(ec->t2_slots, &ec->t2_cls[ts->size_class].prob, tid);
     ec->key_to_t2[old_key] = tid;
@@ -4878,16 +4898,19 @@ static int stage_into_dma40_unified_locked(q4_expert_cache_t *ec, uint32_t layer
         }
     }
 
-    /* 3. Peek coldest non-busy T2 ext40 victim using FlashMoE + AdapMoE + CECAR/PD-LRU/GSP scorer! */
+    /* 3. Peek coldest non-busy T2 ext40 victim using FlashMoE + AdapMoE + CECAR/PD-LRU/GSP scorer!
+     * Note: Use CRF (ec_t2_crf_eval_locked) to rank victims WITHIN T2, while keeping t2_score on the
+     * exact same ec_candidate_rank_score_locked scale as t1_score for cross-tier T1-vs-T2 selection
+     * (so T2's CRF bonus never biases unified eviction into needlessly evicting warmer T1 slots). */
     uint32_t t2_cand = EC_INVALID_SLOT, t2_first_lru = EC_INVALID_SLOT;
     uint32_t t2_rank = 2u, t2_freq = UINT32_MAX;
     double   t2_score = 0.0;
     for (uint32_t c = ci; c < ec->num_classes && t2_cand == EC_INVALID_SLOT; c++) {
         ec_class_t *tcl = &ec->t2_cls[c];
         uint32_t best_unprot = EC_INVALID_SLOT, best_unprot_freq = UINT32_MAX;
-        double   best_unprot_score = 0.0;
+        double   best_unprot_crf = 0.0, best_unprot_raw = 0.0;
         uint32_t best_any = EC_INVALID_SLOT, best_any_freq = UINT32_MAX;
-        double   best_any_score = 0.0;
+        double   best_any_crf = 0.0, best_any_raw = 0.0;
         uint32_t tail_seen[16];
         int scanned = 0;
         for (uint32_t cur = tcl->prob.tail; cur != EC_INVALID_SLOT && scanned < 16; cur = ec->t2_slots[cur].prev) {
@@ -4895,17 +4918,19 @@ static int stage_into_dma40_unified_locked(q4_expert_cache_t *ec, uint32_t layer
             if (!t2_slot_busy_dsp(ec, cur) && q4_va_is_ext40(ts->dsp_addr) && ts->stride_bytes >= need_sz) {
                 if (t2_first_lru == EC_INVALID_SLOT) t2_first_lru = cur;
                 tail_seen[scanned] = cur;
-                double sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
-                                                           ts->decay_score, ts->cold_admit,
-                                                           ts->prefetched, scanned);
+                double raw_sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
+                                                               ts->decay_score, ts->cold_admit,
+                                                               ts->prefetched, scanned);
+                double crf_sc = raw_sc + ec_t2_crf_eval_locked(ec, ts);
                 uint32_t fr = ts->freq;
-                if (best_any == EC_INVALID_SLOT || sc < best_any_score || (sc == best_any_score && fr < best_any_freq)) {
-                    best_any = cur; best_any_score = sc; best_any_freq = fr;
+                if (best_any == EC_INVALID_SLOT || crf_sc < best_any_crf ||
+                    (crf_sc == best_any_crf && fr < best_any_freq)) {
+                    best_any = cur; best_any_crf = crf_sc; best_any_raw = raw_sc; best_any_freq = fr;
                 }
                 if (!ec_adapmoe_layer_protected_locked(ec, ts->expert_key)) {
-                    if (best_unprot == EC_INVALID_SLOT || sc < best_unprot_score ||
-                        (sc == best_unprot_score && fr < best_unprot_freq)) {
-                        best_unprot = cur; best_unprot_score = sc; best_unprot_freq = fr;
+                    if (best_unprot == EC_INVALID_SLOT || crf_sc < best_unprot_crf ||
+                        (crf_sc == best_unprot_crf && fr < best_unprot_freq)) {
+                        best_unprot = cur; best_unprot_crf = crf_sc; best_unprot_raw = raw_sc; best_unprot_freq = fr;
                     }
                 }
                 scanned++;
@@ -4921,17 +4946,19 @@ static int stage_into_dma40_unified_locked(q4_expert_cache_t *ec, uint32_t layer
                     if (tail_seen[si] == cur) { dup = true; break; }
                 }
                 if (dup) continue;
-                double sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
-                                                           ts->decay_score, ts->cold_admit,
-                                                           ts->prefetched, 15);
+                double raw_sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
+                                                               ts->decay_score, ts->cold_admit,
+                                                               ts->prefetched, 15);
+                double crf_sc = raw_sc + ec_t2_crf_eval_locked(ec, ts);
                 uint32_t fr = ts->freq;
-                if (best_any == EC_INVALID_SLOT || sc < best_any_score || (sc == best_any_score && fr < best_any_freq)) {
-                    best_any = cur; best_any_score = sc; best_any_freq = fr;
+                if (best_any == EC_INVALID_SLOT || crf_sc < best_any_crf ||
+                    (crf_sc == best_any_crf && fr < best_any_freq)) {
+                    best_any = cur; best_any_crf = crf_sc; best_any_raw = raw_sc; best_any_freq = fr;
                 }
                 if (!ec_adapmoe_layer_protected_locked(ec, ts->expert_key)) {
-                    if (best_unprot == EC_INVALID_SLOT || sc < best_unprot_score ||
-                        (sc == best_unprot_score && fr < best_unprot_freq)) {
-                        best_unprot = cur; best_unprot_score = sc; best_unprot_freq = fr;
+                    if (best_unprot == EC_INVALID_SLOT || crf_sc < best_unprot_crf ||
+                        (crf_sc == best_unprot_crf && fr < best_unprot_freq)) {
+                        best_unprot = cur; best_unprot_crf = crf_sc; best_unprot_raw = raw_sc; best_unprot_freq = fr;
                     }
                 }
                 h_scanned++;
@@ -4939,11 +4966,11 @@ static int stage_into_dma40_unified_locked(q4_expert_cache_t *ec, uint32_t layer
         }
         if (best_unprot != EC_INVALID_SLOT) {
             if (best_any != EC_INVALID_SLOT && best_any != best_unprot) ec->adapmoe.stat_floor_protections++;
-            t2_cand = best_unprot; t2_rank = 0u; t2_score = best_unprot_score; t2_freq = best_unprot_freq;
+            t2_cand = best_unprot; t2_rank = 0u; t2_score = best_unprot_raw; t2_freq = best_unprot_freq;
             break;
         }
         if (best_any != EC_INVALID_SLOT) {
-            t2_cand = best_any; t2_rank = 0u; t2_score = best_any_score; t2_freq = best_any_freq;
+            t2_cand = best_any; t2_rank = 0u; t2_score = best_any_raw; t2_freq = best_any_freq;
             break;
         }
         for (uint32_t cur = tcl->prob.tail; cur != EC_INVALID_SLOT; cur = ec->t2_slots[cur].prev) {
@@ -4955,24 +4982,26 @@ static int stage_into_dma40_unified_locked(q4_expert_cache_t *ec, uint32_t layer
         }
         if (t2_cand != EC_INVALID_SLOT) break;
         t2_first_lru = EC_INVALID_SLOT;
-        best_unprot = EC_INVALID_SLOT; best_unprot_freq = UINT32_MAX; best_unprot_score = 0.0;
-        best_any    = EC_INVALID_SLOT; best_any_freq    = UINT32_MAX; best_any_score    = 0.0;
+        best_unprot = EC_INVALID_SLOT; best_unprot_freq = UINT32_MAX; best_unprot_crf = 0.0; best_unprot_raw = 0.0;
+        best_any    = EC_INVALID_SLOT; best_any_freq    = UINT32_MAX; best_any_crf    = 0.0; best_any_raw    = 0.0;
         scanned = 0;
         for (uint32_t cur = tcl->prot.tail; cur != EC_INVALID_SLOT && scanned < 16; cur = ec->t2_slots[cur].prev) {
             const ec_t2_slot_t *ts = &ec->t2_slots[cur];
             if (!t2_slot_busy_dsp(ec, cur) && q4_va_is_ext40(ts->dsp_addr) && ts->stride_bytes >= need_sz) {
                 if (t2_first_lru == EC_INVALID_SLOT) t2_first_lru = cur;
-                double sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
-                                                           ts->decay_score, ts->cold_admit,
-                                                           ts->prefetched, scanned);
+                double raw_sc = ec_candidate_rank_score_locked(ec, ts->expert_key, ts->seg, ts->freq,
+                                                               ts->decay_score, ts->cold_admit,
+                                                               ts->prefetched, scanned);
+                double crf_sc = raw_sc + ec_t2_crf_eval_locked(ec, ts);
                 uint32_t fr = ts->freq;
-                if (best_any == EC_INVALID_SLOT || sc < best_any_score || (sc == best_any_score && fr < best_any_freq)) {
-                    best_any = cur; best_any_score = sc; best_any_freq = fr;
+                if (best_any == EC_INVALID_SLOT || crf_sc < best_any_crf ||
+                    (crf_sc == best_any_crf && fr < best_any_freq)) {
+                    best_any = cur; best_any_crf = crf_sc; best_any_raw = raw_sc; best_any_freq = fr;
                 }
                 if (!ec_adapmoe_layer_protected_locked(ec, ts->expert_key)) {
-                    if (best_unprot == EC_INVALID_SLOT || sc < best_unprot_score ||
-                        (sc == best_unprot_score && fr < best_unprot_freq)) {
-                        best_unprot = cur; best_unprot_score = sc; best_unprot_freq = fr;
+                    if (best_unprot == EC_INVALID_SLOT || crf_sc < best_unprot_crf ||
+                        (crf_sc == best_unprot_crf && fr < best_unprot_freq)) {
+                        best_unprot = cur; best_unprot_crf = crf_sc; best_unprot_raw = raw_sc; best_unprot_freq = fr;
                     }
                 }
                 scanned++;
@@ -4980,11 +5009,11 @@ static int stage_into_dma40_unified_locked(q4_expert_cache_t *ec, uint32_t layer
         }
         if (best_unprot != EC_INVALID_SLOT) {
             if (best_any != EC_INVALID_SLOT && best_any != best_unprot) ec->adapmoe.stat_floor_protections++;
-            t2_cand = best_unprot; t2_rank = 1u; t2_score = best_unprot_score; t2_freq = best_unprot_freq;
+            t2_cand = best_unprot; t2_rank = 1u; t2_score = best_unprot_raw; t2_freq = best_unprot_freq;
             break;
         }
         if (best_any != EC_INVALID_SLOT) {
-            t2_cand = best_any; t2_rank = 1u; t2_score = best_any_score; t2_freq = best_any_freq;
+            t2_cand = best_any; t2_rank = 1u; t2_score = best_any_raw; t2_freq = best_any_freq;
             break;
         }
         for (uint32_t cur = tcl->prot.tail; cur != EC_INVALID_SLOT; cur = ec->t2_slots[cur].prev) {
@@ -5221,9 +5250,7 @@ static int promote_d05_stg_locked(q4_expert_cache_t *ec, uint32_t g,
             atomic_fetch_add_explicit(&ec->stat_d05_copy_promotes, 1ULL, memory_order_relaxed);
         }
         atomic_store_explicit(&ec->t2_ready[u_slot], 1u, memory_order_release);
-        if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
-            ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = u_slot;
-        } else if (ts->in_flight > 0u) {
+        if (!ec_push_t2_dma40_pin_locked(ec, u_slot) && ts->in_flight > 0u) {
             ts->in_flight--;
         }
         ec->stat_t2_hits++;
@@ -5293,6 +5320,8 @@ static void release_wave_pins_locked(q4_expert_cache_t *ec, bool dsp_quiescent) 
         if (!ec->t2_slots || tid >= ec->t2_total) continue;
         ec_t2_slot_t *ts = &ec->t2_slots[tid];
         if (ts->in_flight > 0u) ts->in_flight--;
+        uint32_t hp = atomic_load_explicit(&ts->held_pins, memory_order_acquire);
+        if (hp > 0u) atomic_fetch_sub_explicit(&ts->held_pins, 1u, memory_order_acq_rel);
         if (ts->in_flight == 0u && ts->expert_key != EC_INVALID_KEY &&
             ec->t2_ready &&
             atomic_load_explicit(&ec->t2_ready[tid], memory_order_acquire) == 2u) {
@@ -6117,6 +6146,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             if (!cold_prefill) {
                 ts->freq++;
                 ts->decay_score = ec->key_freq_w[key];
+                ec_t2_crf_touch_locked(ec, ts);
                 ec_class_t *tcl = &ec->t2_cls[ts->size_class];
                 if (ts->seg == EC_SEG_PROB) {
                     t2l_remove(ec->t2_slots, &tcl->prob, t2id);
@@ -6138,9 +6168,8 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                 }
             }
             /* Pin until next miss wave or end of command so eviction cannot touch live uDMA */
-            if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
+            if (ec_push_t2_dma40_pin_locked(ec, t2id)) {
                 ts->in_flight++;
-                ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = t2id;
             }
             ec->stat_t2_hits++;
             ec->stat_turn_t2_hits++;
@@ -6194,6 +6223,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             if (!cold_prefill) {
                 ts->freq++;
                 ts->decay_score = ec->key_freq_w[key];
+                ec_t2_crf_touch_locked(ec, ts);
                 ec_class_t *tcl = &ec->t2_cls[ts->size_class];
                 if (ts->seg == EC_SEG_PROB) {
                     t2l_remove(ec->t2_slots, &tcl->prob, t2id);
@@ -6289,6 +6319,8 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                     break;
                 }
                 if (sst == EC_STG_READING && n_stg_waits < Q4_D05_STAGING_SLOTS) {
+                    /* Harmony v5.0 (Edge0 #238): Pin staging ring slot while demand consumer waits! */
+                    atomic_fetch_add_explicit(&stg->held_pins, 1u, memory_order_acq_rel);
                     ec_stg_wait_t *sw = &stg_waits[n_stg_waits++];
                     sw->stg_id       = g;
                     sw->stg_gen      = gen;
@@ -6320,9 +6352,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             if (stage_into_dma40_unified_locked(ec, lid, eid, key, &t,
                                                 &u_is_t2, &u_slot, true) == 0) {
                 if (u_is_t2) {
-                    if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
-                        ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = u_slot;
-                    }
+                    (void)ec_push_t2_dma40_pin_locked(ec, u_slot);
                 } else {
                     if (ec->n_t1_wave_pins < Q4_MAX_MISSES_PER_LAYER) {
                         ec->t1_wave_pins[ec->n_t1_wave_pins++] = u_slot;
@@ -6338,9 +6368,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             uint32_t new_tid = EC_INVALID_SLOT;
             if (stage_into_t2_dma40_locked(ec, lid, eid, key, &t, &new_tid,
                                            true, cold_prefill, false, false, false) == 0) {
-                if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
-                    ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = new_tid;
-                }
+                (void)ec_push_t2_dma40_pin_locked(ec, new_tid);
                 t.mb_batch     = &batch;
                 t.mb_entry_idx = i;
                 tasks[n_tasks++] = t;
@@ -6425,9 +6453,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             }
         }
         if (staged_in_t2) {
-            if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
-                ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = retry_tid;
-            }
+            (void)ec_push_t2_dma40_pin_locked(ec, retry_tid);
         } else if (ec->n_t1_wave_pins < Q4_MAX_MISSES_PER_LAYER) {
             ec->t1_wave_pins[ec->n_t1_wave_pins++] = sid;
         }
@@ -6769,9 +6795,8 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                         fb_ab_refs[n_fb_ab_refs].mb_entry_idx = ei;
                         n_fb_ab_refs++;
                     }
-                    if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
+                    if (ec_push_t2_dma40_pin_locked(ec, tid)) {
                         /* Transfer existing in_flight pin to dma40_pins (skip release below) */
-                        ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = tid;
                         off_jobs[j].t2_slot_id = EC_INVALID_SLOT;
                     }
                     fb_or[ei >> 6] |= (1ULL << (ei & 63u));
@@ -6916,6 +6941,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                     if (!cold_prefill) {
                         ts->freq++;
                         ts->decay_score = ec->key_freq_w[pw->key];
+                        ec_t2_crf_touch_locked(ec, ts);
                         ec_class_t *tcl = &ec->t2_cls[ts->size_class];
                         if (ts->seg == EC_SEG_PROB) {
                             t2l_remove(ec->t2_slots, &tcl->prob, pw->slot_id);
@@ -6932,10 +6958,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                             t2l_push_front(ec->t2_slots, &tcl->prot, pw->slot_id);
                         }
                     }
-                    if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
-                        /* Transfer our existing in_flight pin directly to wave pins (0 leak!) */
-                        ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = pw->slot_id;
-                    } else if (ts->in_flight > 0u) {
+                    if (!ec_push_t2_dma40_pin_locked(ec, pw->slot_id) && ts->in_flight > 0u) {
                         ts->in_flight--;
                     }
                     if (ts->needs_dmabuf_sync != 0u) {
@@ -7134,9 +7157,9 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                             ec->t1_cls[ec->key_class[sw->key]].free_list.count == 0u) {
                             if (stage_into_dma40_unified_locked(ec, sw->lid, sw->eid, sw->key, &fb_t,
                                                                 &fb_is_t2, &fb_slot, true) == 0) {
-                                if (fb_is_t2 && ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
-                                    ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = fb_slot;
-                                } else if (!fb_is_t2 && ec->n_t1_wave_pins < Q4_MAX_MISSES_PER_LAYER) {
+                                if (fb_is_t2) {
+                                    (void)ec_push_t2_dma40_pin_locked(ec, fb_slot);
+                                } else if (ec->n_t1_wave_pins < Q4_MAX_MISSES_PER_LAYER) {
                                     ec->t1_wave_pins[ec->n_t1_wave_pins++] = fb_slot;
                                 }
                                 fb_ok = true;
@@ -7151,9 +7174,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                                    stage_into_t2_dma40_locked(ec, sw->lid, sw->eid, sw->key, &fb_t,
                                                               &fb_slot, true, cold_prefill,
                                                               false, false, true) == 0) {
-                            if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
-                                ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = fb_slot;
-                            }
+                            (void)ec_push_t2_dma40_pin_locked(ec, fb_slot);
                             fb_ok = true;
                         }
                         if (fb_ok) {
@@ -7300,6 +7321,13 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                     (void)pthread_cond_timedwait(&ec->done_cv, &ec->done_mu, &ts_abs);
                 }
                 pthread_mutex_unlock(&ec->done_mu);
+            }
+        }
+        /* Release Edge0 #238 staging ring held_pins acquired when queueing stg_waits. */
+        for (uint32_t p = 0u; p < n_stg_waits; p++) {
+            ec_d05_stg_slot_t *stg = &ec->d05_stg[stg_waits[p].stg_id];
+            if (atomic_load_explicit(&stg->held_pins, memory_order_acquire) > 0u) {
+                atomic_fetch_sub_explicit(&stg->held_pins, 1u, memory_order_acq_rel);
             }
         }
     }

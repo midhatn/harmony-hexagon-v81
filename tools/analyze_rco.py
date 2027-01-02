@@ -126,6 +126,8 @@ def main():
             elif "_exps." in name:
                 routed_b += nb
                 m = re.match(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight", name)
+                if m is None:
+                    continue
                 li, kind = int(m.group(1)), m.group(2)
                 layer_exp[li][kind] = (qt, nb // 256)
             else:

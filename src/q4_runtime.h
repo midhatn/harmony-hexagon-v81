@@ -181,6 +181,8 @@ uint64_t    q4_arm64_wfe_wait_u64_eq(const volatile uint64_t *addr,
                                      uint64_t expected_val,
                                      uint64_t max_wait_ns);
 bool        q4_fastrpc_dl_available(void);
+uint32_t    q4_fastrpc_dl_get_open_fails(void);
+void        q4_fastrpc_dl_reset_open_fails(void);
 size_t      q4_page_align_bytes(void);
 /* #1413 (ggml-org/llama.cpp#32992): page-aligned POSIX_FADV_DONTNEED to prevent Android page-cache ZRAM/lmkd bloat */
 int         q4_fadvise_dontneed(int fd, uint64_t off, uint64_t len);
@@ -3676,6 +3678,9 @@ uint64_t             q4_engine_idle_ms(const q4_engine_t *eng);
 void                 q4_engine_set_thermal_status(q4_engine_t *eng, int android_thermal_status);
 int                  q4_engine_get_thermal_status(const q4_engine_t *eng);
 uint32_t             q4_engine_get_thermal_cpu_cap(const q4_engine_t *eng);
+/* Harmony v5.0 (Mobiinfer #820/#830): 13s sustained CRITICAL hard-unload hysteresis check. */
+bool                 q4_engine_thermal_should_hard_unload(const q4_engine_t *eng,
+                                                          uint64_t *out_sustained_ms_opt);
 
 /* Wave-6: optional Q4LP zero-LoRA loop sidecar runtime controls & turn counters */
 bool                 q4_engine_has_loop(const q4_engine_t *eng);
@@ -3933,6 +3938,7 @@ struct q4_kv_streamer   *q4_engine_kv_streamer(const q4_engine_t *eng);
 int          q4_engine_reset_kv(q4_engine_t *eng);
 uint32_t     q4_engine_kv_pos(const q4_engine_t *eng);
 uint32_t     q4_engine_max_context(const q4_engine_t *eng);
+uint32_t     q4_engine_num_experts(const q4_engine_t *eng);
 
 /* v2.0 BS-S1: Zero-copy live-session token-tape continuation (0.0 ms restore, 0 B copy!)
  * + optional DSP-local Q4_RGN_CHECKPOINT uDMA multi-slot L0/L1 fast rollback hook. */
