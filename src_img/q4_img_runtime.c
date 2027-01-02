@@ -1890,6 +1890,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         rc = q4_img_write_png_rgb(req->out_png_path, final_rgb, dec_w, dec_h, lbl);
     }
     free(final_rgb);
+    bool stage3_err_set = false;
     if (rc == Q4_IMG_OK && req->upscale_path && req->upscale_path[0]) {
         const size_t out_len = strlen(req->out_png_path);
         char *tmp_up = (char *)malloc(out_len + 16u);
@@ -1907,7 +1908,10 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
                 }
             } else {
                 unlink(tmp_up);
-                if (up_err[0]) eng_set_err(eng, up_err);
+                if (up_err[0]) {
+                    eng_set_err(eng, up_err);
+                    stage3_err_set = true;
+                }
                 rc = urc;
             }
             free(tmp_up);
@@ -1959,7 +1963,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         eng_set_err(eng, "cancelled during Stage 3 FLUX.2 VAE");
         return Q4_IMG_ERR_CANCELLED;
     }
-    if (rc != Q4_IMG_OK) {
+    if (rc != Q4_IMG_OK && !stage3_err_set) {
         eng_set_err(eng, (rc == Q4_IMG_ERR_PREEMPTED)
                          ? "preempted during Stage 3 FLUX.2 VAE"
                          : "Stage 3 FLUX.2 VAE decode or PNG write failed");

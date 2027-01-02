@@ -6108,6 +6108,119 @@ static void test_v50_multimodal_image_guards(void) {
     }
 }
 
+/* =========================================================================
+ * 22. v5.0 Red-Team R2 Multimodal Image Fixes (FLUX.2 VAE Encoder GroupNorm32)
+ * ========================================================================= */
+static void test_build_mock_flux2_vae_with_enc(q4_img_file_t *f, q4_img_tensor_desc_t *tds,
+                                               uint32_t dC0, uint32_t dC1, uint32_t dC2, uint32_t dC3,
+                                               uint32_t eC0, uint32_t eC1, uint32_t eC2, uint32_t eC3) {
+    memset(f, 0, sizeof(*f));
+    f->hdr.arch_id = (uint32_t)Q4_IMG_ARCH_VAE_FLUX2;
+    uint32_t n = 0u;
+
+    /* block -1: decoder (6) -> encoder (6) -> post_quant (2) -> quant (2) */
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, dC3, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, dC3, 32u, 3u, 3u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, dC0, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, dC0, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 3u,  0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 3u,  dC0, 3u, 3u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, eC0, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, eC0, 3u,  3u, 3u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, eC3, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, eC3, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 64u, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 64u, eC3, 3u, 3u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 32u, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 32u, 32u, 1u, 1u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 64u, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, -1, Q4_IMG_ROLE_VAE_GENERIC, 64u, 64u, 1u, 1u);
+
+    /* block 0: decoder (mid_attn 10, mid_r0, up0_r0..2, up0_conv) + encoder (down0_conv, down0_r0..1, mid_attn 10, mid_r0) */
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, dC3, 0u, 0u, 0u);
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, dC3, 0u, 0u, 0u);
+    for (int k = 0; k < 4; k++) {
+        test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, dC3, 0u,  0u, 0u);
+        test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, dC3, dC3, 0u, 0u);
+    }
+    test_flux2_add_resnet(tds, &n, 0, dC3, dC3);
+    for (int r = 0; r < 3; r++) test_flux2_add_resnet(tds, &n, 0, dC3, dC3);
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, dC3, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, dC3, dC3, 3u, 3u);
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, eC0, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, eC0, eC0, 3u, 3u);
+    for (int r = 0; r < 2; r++) test_flux2_add_resnet(tds, &n, 0, eC0, eC0);
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, eC3, 0u, 0u, 0u);
+    test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, eC3, 0u, 0u, 0u);
+    for (int k = 0; k < 4; k++) {
+        test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, eC3, 0u,  0u, 0u);
+        test_flux2_add_td(tds, &n, 0, Q4_IMG_ROLE_VAE_GENERIC, eC3, eC3, 0u, 0u);
+    }
+    test_flux2_add_resnet(tds, &n, 0, eC3, eC3);
+
+    /* block 1: decoder (mid_r1, up1_r0..2, up1_conv) + encoder (down1_conv, down1_r0..1, mid_r1) */
+    test_flux2_add_resnet(tds, &n, 1, dC3, dC3);
+    test_flux2_add_resnet(tds, &n, 1, dC3, dC2);
+    test_flux2_add_resnet(tds, &n, 1, dC2, dC2);
+    test_flux2_add_resnet(tds, &n, 1, dC2, dC2);
+    test_flux2_add_td(tds, &n, 1, Q4_IMG_ROLE_VAE_GENERIC, dC2, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, 1, Q4_IMG_ROLE_VAE_GENERIC, dC2, dC2, 3u, 3u);
+    test_flux2_add_td(tds, &n, 1, Q4_IMG_ROLE_VAE_GENERIC, eC1, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, 1, Q4_IMG_ROLE_VAE_GENERIC, eC1, eC1, 3u, 3u);
+    test_flux2_add_resnet(tds, &n, 1, eC0, eC1);
+    test_flux2_add_resnet(tds, &n, 1, eC1, eC1);
+    test_flux2_add_resnet(tds, &n, 1, eC3, eC3);
+
+    /* block 2: decoder (up2_r0..2, up2_conv) + encoder (down2_conv, down2_r0..1) */
+    test_flux2_add_resnet(tds, &n, 2, dC2, dC1);
+    test_flux2_add_resnet(tds, &n, 2, dC1, dC1);
+    test_flux2_add_resnet(tds, &n, 2, dC1, dC1);
+    test_flux2_add_td(tds, &n, 2, Q4_IMG_ROLE_VAE_GENERIC, dC1, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, 2, Q4_IMG_ROLE_VAE_GENERIC, dC1, dC1, 3u, 3u);
+    test_flux2_add_td(tds, &n, 2, Q4_IMG_ROLE_VAE_GENERIC, eC2, 0u,  0u, 0u);
+    test_flux2_add_td(tds, &n, 2, Q4_IMG_ROLE_VAE_GENERIC, eC2, eC2, 3u, 3u);
+    test_flux2_add_resnet(tds, &n, 2, eC1, eC2);
+    test_flux2_add_resnet(tds, &n, 2, eC2, eC2);
+
+    /* block 3: decoder (up3_r0..2) + encoder (down3_r0..1) */
+    test_flux2_add_resnet(tds, &n, 3, dC1, dC0);
+    test_flux2_add_resnet(tds, &n, 3, dC0, dC0);
+    test_flux2_add_resnet(tds, &n, 3, dC0, dC0);
+    test_flux2_add_resnet(tds, &n, 3, eC2, eC3);
+    test_flux2_add_resnet(tds, &n, 3, eC3, eC3);
+
+    f->tensors      = tds;
+    f->tensor_count = n;
+}
+
+static void test_v50_redteam_r2_vae_and_runtime_fixes(void) {
+    printf("[test] 22. v5.0 Red-Team R2 FLUX.2 VAE Encoder GroupNorm32 Channel Validation...\n");
+    q4_img_tensor_desc_t *tds = (q4_img_tensor_desc_t *)calloc(320u, sizeof(*tds));
+    if (!tds) return;
+    q4_img_file_t vf;
+
+    /* Valid asymmetric FLUX.2-small-decoder layout: dec=[96,192,384,384], enc=[128,256,512,512] */
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 384u, 384u, 128u, 256u, 512u, 512u);
+    const bool asym_valid = q4_img_flux2_vae_file_valid(&vf) && q4_img_flux2_vae_file_has_encoder(&vf);
+
+    /* Malformed encoder channel counts (< 32 or not divisible by 32) MUST be rejected fail-closed! */
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 384u, 384u, 16u, 256u, 512u, 512u);
+    const bool rej_c0 = !q4_img_flux2_vae_file_has_encoder(&vf);
+
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 384u, 384u, 128u, 40u, 512u, 512u);
+    const bool rej_c1 = !q4_img_flux2_vae_file_has_encoder(&vf);
+
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 384u, 384u, 128u, 256u, 48u, 512u);
+    const bool rej_c2 = !q4_img_flux2_vae_file_has_encoder(&vf);
+
+    test_build_mock_flux2_vae_with_enc(&vf, tds, 96u, 192u, 384u, 384u, 128u, 256u, 512u, 24u);
+    const bool rej_c3 = !q4_img_flux2_vae_file_has_encoder(&vf);
+
+    free(tds);
+    CHECK(asym_valid && rej_c0 && rej_c1 && rej_c2 && rej_c3,
+          "[v50-22a] R2 #4: FLUX.2 VAE encoder accepts asymmetric %32==0 widths & rejects <32 / non-mult-of-32");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -6131,6 +6244,7 @@ int main(void) {
     test_v421_d1b_host_dma_and_ocl_vae();
     test_v422_e5_math_and_stream_hardening();
     test_v50_multimodal_image_guards();
+    test_v50_redteam_r2_vae_and_runtime_fixes();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

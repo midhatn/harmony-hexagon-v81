@@ -463,6 +463,7 @@ static int coh2_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, 
             if (adv == 0u) break;
             p += adv;
             out->pieces[id] = coh2_decode_spm_piece(tmp, strlen(tmp));
+            if (!out->pieces[id]) { coh2_vocab_free(out); return Q4_AUD_ERR_OOM; }
             id++;
         }
     } else {
@@ -472,6 +473,7 @@ static int coh2_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, 
             size_t slen = nl ? (size_t)(nl - p) : (size_t)(end - p);
             if (slen > 0u && p[slen - 1u] == '\r') slen--;
             out->pieces[id] = coh2_decode_spm_piece(p, slen);
+            if (!out->pieces[id]) { coh2_vocab_free(out); return Q4_AUD_ERR_OOM; }
             id++;
             if (!nl) break;
             p = nl + 1;
@@ -1353,8 +1355,15 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
                                uint32_t *out_T) {
     const coh2_cfg_t *c = &ctx->cfg;
     const coh2_cache_t *cc = &ctx->cache;
-    if (!cc->ready || (c->enc_layers > 0u && (!cc->enc_layers || cc->n_enc_layers < c->enc_layers))) {
+    if (!cc->ready || !cc->enc_final_norm ||
+        (c->enc_layers > 0u && (!cc->enc_layers || cc->n_enc_layers < c->enc_layers))) {
         return Q4_AUD_ERR_NOTFOUND;
+    }
+    for (uint32_t l = 0u; l < c->enc_layers; l++) {
+        const coh2_enc_layer_t *L = &cc->enc_layers[l];
+        if (!L->norm_ff1 || !L->norm_attn || !L->norm_conv || !L->norm_ff2) {
+            return Q4_AUD_ERR_NOTFOUND;
+        }
     }
 
     float *x = NULL;
@@ -1901,6 +1910,10 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
     int rc = Q4_AUD_OK;
     for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
         const coh2_dec_layer_t *L = &cc->dec_layers[l];
+        if (!L->norm_sa || !L->norm_ca || !L->norm_ffn) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
 
         /* 1. Causal GQA Self-Attention (fused Q+K+V GEMV + per-head QK-RMSNorm -> NeoX RoPE) */
         q4_aud_rmsnorm(h, L->norm_sa, xn, 1u, D, eps);
@@ -2077,6 +2090,10 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
     int rc = Q4_AUD_OK;
     for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
         const coh2_dec_layer_t *L = &cc->dec_layers[l];
+        if (!L->norm_sa || !L->norm_ca || !L->norm_ffn) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
 
         /* 1. Batched Causal GQA Self-Attention */
         q4_aud_rmsnorm(h_batch, L->norm_sa, xn, n_tok, D, eps);
@@ -2518,7 +2535,23 @@ static bool coh2_extract_hint_hotwords(const char *lang_hint_opt,
     const char *end = strchr(hw, ';');
     size_t len = end ? (size_t)(end - hw) : strlen(hw);
     if (len == 0u) return false;
-    if (len >= hw_cap) len = hw_cap - 1u;
+    if (len >= hw_cap) {
+        size_t cut = hw_cap - 1u;
+        /* Never split mid UTF-8 multi-byte codepoint (e.g. 2-byte Arabic letters). */
+        while (cut > 0u && (((uint8_t)hw[cut]) & 0xC0u) == 0x80u) {
+            cut--;
+        }
+        /* Prefer trimming cleanly back to the last complete word delimiter if present. */
+        size_t delim = cut;
+        while (delim > 0u && hw[delim - 1u] != ',' && hw[delim - 1u] != '|') {
+            delim--;
+        }
+        if (delim > 0u) {
+            cut = delim - 1u;
+        }
+        len = cut;
+        if (len == 0u) return false;
+    }
     memcpy(out_hw, hw, len);
     out_hw[len] = '\0';
 
@@ -3305,7 +3338,7 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
     const q4_audio_file_t *f = ctx->file;
     const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
     const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
-    if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+    if (!emb_te || !lm_te || !cc->dec_lm_data || !cc->dec_final_norm) return Q4_AUD_ERR_NOTFOUND;
     if (emb_te->n_dims < 2u || emb_te->dims[0] != c->vocab_size || emb_te->dims[1] != c->dec_dim ||
         lm_te->n_dims  < 2u || lm_te->dims[0]  != c->vocab_size || lm_te->dims[1]  != c->dec_dim) {
         return Q4_AUD_ERR_FORMAT;
@@ -3396,7 +3429,7 @@ static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
     coh2_ac_t  ctx_ac_copy;
     const coh2_ac_t *active_ac = NULL;
     {
-        char hw_buf[384];
+        char hw_buf[2048];
         float hw_score = 3.0f;
         if (coh2_extract_hint_hotwords(lang_hint_opt, hw_buf, sizeof(hw_buf), &hw_score)) {
             if (coh2_ac_build(&ctx->vocab, hw_buf, hw_score, &hint_ac) == Q4_AUD_OK && hint_ac) {
@@ -3859,16 +3892,25 @@ static void coh2_build_rope_tables(uint32_t head_dim,
     *out_max_pos = max_pos;
 }
 
-static void coh2_resolve_lin(const q4_audio_file_t *f, const char *w_name, const char *b_name_opt,
+static bool coh2_load_vec_opt_checked(const q4_audio_file_t *f, const char *name,
+                                      uint32_t n, float **out) {
+    int rc = coh2_load_vec_f32(f, name, n, out);
+    return (rc == Q4_AUD_OK || rc == Q4_AUD_ERR_NOTFOUND);
+}
+
+static bool coh2_resolve_lin(const q4_audio_file_t *f, const char *w_name, const char *b_name_opt,
                              const q4_audio_tensor_entry_t **out_w, const uint8_t **out_data, float **out_b) {
     *out_w    = q4_aud_find_tensor(f, w_name);
     *out_data = (*out_w) ? q4_aud_tensor_data(f, *out_w) : NULL;
     if (out_b) {
         *out_b = NULL;
         if (b_name_opt && *out_w && (*out_w)->n_dims >= 2u) {
-            (void)coh2_load_vec_f32(f, b_name_opt, (*out_w)->dims[0], out_b);
+            if (!coh2_load_vec_opt_checked(f, b_name_opt, (*out_w)->dims[0], out_b)) {
+                return false;
+            }
         }
     }
+    return true;
 }
 
 static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
@@ -3882,55 +3924,70 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
     if (c->subsampling_factor <= 2u)      n_stages = 1u;
     else if (c->subsampling_factor <= 4u) n_stages = 2u;
 
-    (void)coh2_load_vec_f32(f, "enc.pre.conv0.w", C * 9u, &cc->pre_w0);
-    cc->pre_w0_t = coh2_transpose_c9(cc->pre_w0, C);
-    (void)coh2_load_vec_f32(f, "enc.pre.conv0.b", C,      &cc->pre_b0);
+    if (!coh2_load_vec_opt_checked(f, "enc.pre.conv0.w", C * 9u, &cc->pre_w0)) goto fail;
+    if (cc->pre_w0) {
+        cc->pre_w0_t = coh2_transpose_c9(cc->pre_w0, C);
+        if (!cc->pre_w0_t) goto fail;
+    }
+    if (!coh2_load_vec_opt_checked(f, "enc.pre.conv0.b", C, &cc->pre_b0)) goto fail;
     if (n_stages >= 2u) {
-        (void)coh2_load_vec_f32(f, "enc.pre.conv2.w", C * 9u, &cc->pre_w2);
-        cc->pre_w2_t = coh2_transpose_c9(cc->pre_w2, C);
-        (void)coh2_load_vec_f32(f, "enc.pre.conv2.b", C,      &cc->pre_b2);
-        (void)coh2_load_vec_f32(f, "enc.pre.conv3.w", C * C,  &cc->pre_w3);
-        (void)coh2_load_vec_f32(f, "enc.pre.conv3.b", C,      &cc->pre_b3);
+        if (!coh2_load_vec_opt_checked(f, "enc.pre.conv2.w", C * 9u, &cc->pre_w2)) goto fail;
+        if (cc->pre_w2) {
+            cc->pre_w2_t = coh2_transpose_c9(cc->pre_w2, C);
+            if (!cc->pre_w2_t) goto fail;
+        }
+        if (!coh2_load_vec_opt_checked(f, "enc.pre.conv2.b", C,     &cc->pre_b2) ||
+            !coh2_load_vec_opt_checked(f, "enc.pre.conv3.w", C * C, &cc->pre_w3) ||
+            !coh2_load_vec_opt_checked(f, "enc.pre.conv3.b", C,     &cc->pre_b3)) {
+            goto fail;
+        }
     }
     if (n_stages >= 3u) {
-        (void)coh2_load_vec_f32(f, "enc.pre.conv5.w", C * 9u, &cc->pre_w5);
-        cc->pre_w5_t = coh2_transpose_c9(cc->pre_w5, C);
-        (void)coh2_load_vec_f32(f, "enc.pre.conv5.b", C,      &cc->pre_b5);
-        (void)coh2_load_vec_f32(f, "enc.pre.conv6.w", C * C,  &cc->pre_w6);
-        (void)coh2_load_vec_f32(f, "enc.pre.conv6.b", C,      &cc->pre_b6);
+        if (!coh2_load_vec_opt_checked(f, "enc.pre.conv5.w", C * 9u, &cc->pre_w5)) goto fail;
+        if (cc->pre_w5) {
+            cc->pre_w5_t = coh2_transpose_c9(cc->pre_w5, C);
+            if (!cc->pre_w5_t) goto fail;
+        }
+        if (!coh2_load_vec_opt_checked(f, "enc.pre.conv5.b", C,     &cc->pre_b5) ||
+            !coh2_load_vec_opt_checked(f, "enc.pre.conv6.w", C * C, &cc->pre_w6) ||
+            !coh2_load_vec_opt_checked(f, "enc.pre.conv6.b", C,     &cc->pre_b6)) {
+            goto fail;
+        }
     }
-    coh2_resolve_lin(f, "enc.pre.out.w", "enc.pre.out.b", &cc->pre_out_w, &cc->pre_out_data, &cc->pre_out_b);
+    if (!coh2_resolve_lin(f, "enc.pre.out.w", "enc.pre.out.b", &cc->pre_out_w, &cc->pre_out_data, &cc->pre_out_b)) {
+        goto fail;
+    }
 
     const uint32_t D   = c->enc_dim;
     const uint32_t HD  = c->enc_head_dim;
     const uint32_t K   = c->enc_conv_kernel;
     if (c->enc_layers > 0u) {
         cc->enc_layers = (coh2_enc_layer_t *)calloc(c->enc_layers, sizeof(coh2_enc_layer_t));
-        if (!cc->enc_layers) { coh2_cache_free(ctx); return false; }
+        if (!cc->enc_layers) goto fail;
         cc->n_enc_layers = c->enc_layers;
         for (uint32_t l = 0u; l < c->enc_layers; l++) {
             coh2_enc_layer_t *L = &cc->enc_layers[l];
             char nw[64], nb[64];
 
-            snprintf(nw, sizeof(nw), "enc.L%u.norm_ff1",  l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_ff1);
-            snprintf(nw, sizeof(nw), "enc.L%u.norm_attn", l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_attn);
-            snprintf(nw, sizeof(nw), "enc.L%u.norm_conv", l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_conv);
-            snprintf(nw, sizeof(nw), "enc.L%u.norm_ff2",  l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_ff2);
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_ff1",  l); if (!coh2_load_vec_opt_checked(f, nw, D, &L->norm_ff1))  goto fail;
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_attn", l); if (!coh2_load_vec_opt_checked(f, nw, D, &L->norm_attn)) goto fail;
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_conv", l); if (!coh2_load_vec_opt_checked(f, nw, D, &L->norm_conv)) goto fail;
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_ff2",  l); if (!coh2_load_vec_opt_checked(f, nw, D, &L->norm_ff2))  goto fail;
 
             snprintf(nw, sizeof(nw), "enc.L%u.ff1.gate.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff1.gate.b", l);
-            coh2_resolve_lin(f, nw, nb, &L->ff1_gate_w, &L->ff1_gate_data, &L->ff1_gate_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->ff1_gate_w, &L->ff1_gate_data, &L->ff1_gate_b)) goto fail;
             snprintf(nw, sizeof(nw), "enc.L%u.ff1.up.w",   l); snprintf(nb, sizeof(nb), "enc.L%u.ff1.up.b",   l);
-            coh2_resolve_lin(f, nw, nb, &L->ff1_up_w,   &L->ff1_up_data,   &L->ff1_up_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->ff1_up_w,   &L->ff1_up_data,   &L->ff1_up_b))   goto fail;
             snprintf(nw, sizeof(nw), "enc.L%u.ff1.down.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff1.down.b", l);
-            coh2_resolve_lin(f, nw, nb, &L->ff1_down_w, &L->ff1_down_data, &L->ff1_down_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->ff1_down_w, &L->ff1_down_data, &L->ff1_down_b)) goto fail;
 
-            snprintf(nw, sizeof(nw), "enc.L%u.attn.q.w", l); coh2_resolve_lin(f, nw, NULL, &L->attn_q_w, &L->attn_q_data, NULL);
-            snprintf(nw, sizeof(nw), "enc.L%u.attn.k.w", l); coh2_resolve_lin(f, nw, NULL, &L->attn_k_w, &L->attn_k_data, NULL);
-            snprintf(nw, sizeof(nw), "enc.L%u.attn.v.w", l); coh2_resolve_lin(f, nw, NULL, &L->attn_v_w, &L->attn_v_data, NULL);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.q.w", l); (void)coh2_resolve_lin(f, nw, NULL, &L->attn_q_w, &L->attn_q_data, NULL);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.k.w", l); (void)coh2_resolve_lin(f, nw, NULL, &L->attn_k_w, &L->attn_k_data, NULL);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.v.w", l); (void)coh2_resolve_lin(f, nw, NULL, &L->attn_v_w, &L->attn_v_data, NULL);
             snprintf(nw, sizeof(nw), "enc.L%u.attn.o.w", l); snprintf(nb, sizeof(nb), "enc.L%u.attn.o.b", l);
-            coh2_resolve_lin(f, nw, nb, &L->attn_o_w, &L->attn_o_data, &L->attn_o_b);
-            snprintf(nw, sizeof(nw), "enc.L%u.attn.q_norm", l); (void)coh2_load_vec_f32(f, nw, HD, &L->attn_q_norm);
-            snprintf(nw, sizeof(nw), "enc.L%u.attn.k_norm", l); (void)coh2_load_vec_f32(f, nw, HD, &L->attn_k_norm);
+            if (!coh2_resolve_lin(f, nw, nb, &L->attn_o_w, &L->attn_o_data, &L->attn_o_b)) goto fail;
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.q_norm", l); if (!coh2_load_vec_opt_checked(f, nw, HD, &L->attn_q_norm)) goto fail;
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.k_norm", l); if (!coh2_load_vec_opt_checked(f, nw, HD, &L->attn_k_norm)) goto fail;
             if (L->attn_q_norm && HD > 0u) {
                 /* Fold 1/sqrt(HD) into per-head q_norm once at load time (whisper.cpp#4244) */
                 coh2_scale_inplace_f32(L->attn_q_norm, HD, 1.0f / sqrtf((float)HD));
@@ -3938,16 +3995,17 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
             }
 
             snprintf(nw, sizeof(nw), "enc.L%u.conv_pw1.w", l); snprintf(nb, sizeof(nb), "enc.L%u.conv_pw1.b", l);
-            coh2_resolve_lin(f, nw, nb, &L->conv_pw1_w, &L->conv_pw1_data, &L->conv_pw1_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->conv_pw1_w, &L->conv_pw1_data, &L->conv_pw1_b)) goto fail;
             snprintf(nw, sizeof(nw), "enc.L%u.conv_pw2.w", l); snprintf(nb, sizeof(nb), "enc.L%u.conv_pw2.b", l);
-            coh2_resolve_lin(f, nw, nb, &L->conv_pw2_w, &L->conv_pw2_data, &L->conv_pw2_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->conv_pw2_w, &L->conv_pw2_data, &L->conv_pw2_b)) goto fail;
 
             /* Pre-load & transpose conv_dw.w [D, K] -> conv_dw_wt [K, D] for unit-stride NEON FMA */
             float *dw_raw = NULL;
             snprintf(nw, sizeof(nw), "enc.L%u.conv_dw.w", l);
-            if (coh2_load_vec_f32(f, nw, D * K, &dw_raw) == Q4_AUD_OK && dw_raw) {
+            if (!coh2_load_vec_opt_checked(f, nw, D * K, &dw_raw)) goto fail;
+            if (dw_raw) {
                 L->conv_dw_wt = (float *)malloc((size_t)K * D * sizeof(float));
-                if (!L->conv_dw_wt) { free(dw_raw); coh2_cache_free(ctx); return false; }
+                if (!L->conv_dw_wt) { free(dw_raw); goto fail; }
                 for (uint32_t d = 0u; d < D; d++) {
                     for (uint32_t k = 0u; k < K; k++) {
                         L->conv_dw_wt[(size_t)k * D + d] = dw_raw[(size_t)d * K + k];
@@ -3955,62 +4013,62 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
                 }
                 free(dw_raw);
             }
-            snprintf(nw, sizeof(nw), "enc.L%u.conv_dw.b", l); (void)coh2_load_vec_f32(f, nw, D, &L->conv_dw_b);
+            snprintf(nw, sizeof(nw), "enc.L%u.conv_dw.b", l); if (!coh2_load_vec_opt_checked(f, nw, D, &L->conv_dw_b)) goto fail;
 
             snprintf(nw, sizeof(nw), "enc.L%u.ff2.gate.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff2.gate.b", l);
-            coh2_resolve_lin(f, nw, nb, &L->ff2_gate_w, &L->ff2_gate_data, &L->ff2_gate_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->ff2_gate_w, &L->ff2_gate_data, &L->ff2_gate_b)) goto fail;
             snprintf(nw, sizeof(nw), "enc.L%u.ff2.up.w",   l); snprintf(nb, sizeof(nb), "enc.L%u.ff2.up.b",   l);
-            coh2_resolve_lin(f, nw, nb, &L->ff2_up_w,   &L->ff2_up_data,   &L->ff2_up_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->ff2_up_w,   &L->ff2_up_data,   &L->ff2_up_b))   goto fail;
             snprintf(nw, sizeof(nw), "enc.L%u.ff2.down.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff2.down.b", l);
-            coh2_resolve_lin(f, nw, nb, &L->ff2_down_w, &L->ff2_down_data, &L->ff2_down_b);
+            if (!coh2_resolve_lin(f, nw, nb, &L->ff2_down_w, &L->ff2_down_data, &L->ff2_down_b)) goto fail;
         }
     }
-    (void)coh2_load_vec_f32(f, "enc.final_norm", D, &cc->enc_final_norm);
+    if (!coh2_load_vec_opt_checked(f, "enc.final_norm", D, &cc->enc_final_norm)) goto fail;
 
-    coh2_resolve_lin(f, "dec.bridge", NULL, &cc->dec_bridge_w, &cc->dec_bridge_data, NULL);
+    (void)coh2_resolve_lin(f, "dec.bridge", NULL, &cc->dec_bridge_w, &cc->dec_bridge_data, NULL);
     cc->dec_embed_te = q4_aud_find_tensor(f, "dec.embed");
     cc->dec_lm_te    = q4_aud_find_tensor(f, "dec.lm_head");
     if (!cc->dec_lm_te) cc->dec_lm_te = cc->dec_embed_te;
     cc->dec_lm_data  = cc->dec_lm_te ? q4_aud_tensor_data(f, cc->dec_lm_te) : NULL;
-    (void)coh2_load_vec_f32(f, "dec.final_norm", c->dec_dim, &cc->dec_final_norm);
+    if (!coh2_load_vec_opt_checked(f, "dec.final_norm", c->dec_dim, &cc->dec_final_norm)) goto fail;
 
     const uint32_t DD  = c->dec_dim;
     const uint32_t DHD = c->dec_head_dim;
     if (c->dec_layers > 0u) {
         cc->dec_layers = (coh2_dec_layer_t *)calloc(c->dec_layers, sizeof(coh2_dec_layer_t));
-        if (!cc->dec_layers) { coh2_cache_free(ctx); return false; }
+        if (!cc->dec_layers) goto fail;
         cc->n_dec_layers = c->dec_layers;
         for (uint32_t l = 0u; l < c->dec_layers; l++) {
             coh2_dec_layer_t *L = &cc->dec_layers[l];
             char nw[64];
-            snprintf(nw, sizeof(nw), "dec.L%u.norm_sa",    l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_sa);
-            snprintf(nw, sizeof(nw), "dec.L%u.sa.q.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_q_w, &L->sa_q_data, NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.sa.k.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_k_w, &L->sa_k_data, NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.sa.v.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_v_w, &L->sa_v_data, NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.sa.q_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->sa_q_norm);
-            snprintf(nw, sizeof(nw), "dec.L%u.sa.k_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->sa_k_norm);
+            snprintf(nw, sizeof(nw), "dec.L%u.norm_sa",    l); if (!coh2_load_vec_opt_checked(f, nw, DD,  &L->norm_sa)) goto fail;
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.q.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->sa_q_w, &L->sa_q_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.k.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->sa_k_w, &L->sa_k_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.v.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->sa_v_w, &L->sa_v_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.q_norm",  l); if (!coh2_load_vec_opt_checked(f, nw, DHD, &L->sa_q_norm)) goto fail;
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.k_norm",  l); if (!coh2_load_vec_opt_checked(f, nw, DHD, &L->sa_k_norm)) goto fail;
             if (L->sa_q_norm && DHD > 0u) {
                 coh2_scale_inplace_f32(L->sa_q_norm, DHD, 1.0f / sqrtf((float)DHD));
                 L->sa_q_scale_folded = true;
             }
-            snprintf(nw, sizeof(nw), "dec.L%u.sa.o.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_o_w, &L->sa_o_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.o.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->sa_o_w, &L->sa_o_data, NULL);
 
-            snprintf(nw, sizeof(nw), "dec.L%u.norm_ca",    l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_ca);
-            snprintf(nw, sizeof(nw), "dec.L%u.ca.q.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_q_w, &L->ca_q_data, NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.ca.k.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_k_w, &L->ca_k_data, NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.ca.v.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_v_w, &L->ca_v_data, NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.ca.q_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->ca_q_norm);
-            snprintf(nw, sizeof(nw), "dec.L%u.ca.k_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->ca_k_norm);
+            snprintf(nw, sizeof(nw), "dec.L%u.norm_ca",    l); if (!coh2_load_vec_opt_checked(f, nw, DD,  &L->norm_ca)) goto fail;
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.q.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->ca_q_w, &L->ca_q_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.k.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->ca_k_w, &L->ca_k_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.v.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->ca_v_w, &L->ca_v_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.q_norm",  l); if (!coh2_load_vec_opt_checked(f, nw, DHD, &L->ca_q_norm)) goto fail;
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.k_norm",  l); if (!coh2_load_vec_opt_checked(f, nw, DHD, &L->ca_k_norm)) goto fail;
             if (L->ca_q_norm && DHD > 0u) {
                 coh2_scale_inplace_f32(L->ca_q_norm, DHD, 1.0f / sqrtf((float)DHD));
                 L->ca_q_scale_folded = true;
             }
-            snprintf(nw, sizeof(nw), "dec.L%u.ca.o.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_o_w, &L->ca_o_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.o.w",     l); (void)coh2_resolve_lin(f, nw, NULL, &L->ca_o_w, &L->ca_o_data, NULL);
 
-            snprintf(nw, sizeof(nw), "dec.L%u.norm_ffn",   l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_ffn);
-            snprintf(nw, sizeof(nw), "dec.L%u.ffn.gate.w", l); coh2_resolve_lin(f, nw, NULL, &L->ffn_gate_w, &L->ffn_gate_data, NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.ffn.up.w",   l); coh2_resolve_lin(f, nw, NULL, &L->ffn_up_w,   &L->ffn_up_data,   NULL);
-            snprintf(nw, sizeof(nw), "dec.L%u.ffn.down.w", l); coh2_resolve_lin(f, nw, NULL, &L->ffn_down_w, &L->ffn_down_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.norm_ffn",   l); if (!coh2_load_vec_opt_checked(f, nw, DD,  &L->norm_ffn)) goto fail;
+            snprintf(nw, sizeof(nw), "dec.L%u.ffn.gate.w", l); (void)coh2_resolve_lin(f, nw, NULL, &L->ffn_gate_w, &L->ffn_gate_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ffn.up.w",   l); (void)coh2_resolve_lin(f, nw, NULL, &L->ffn_up_w,   &L->ffn_up_data,   NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ffn.down.w", l); (void)coh2_resolve_lin(f, nw, NULL, &L->ffn_down_w, &L->ffn_down_data, NULL);
         }
     }
 
@@ -4022,9 +4080,17 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
                            &cc->enc_rope_cos, &cc->enc_rope_sin, &cc->enc_rope_max_pos);
     coh2_build_rope_tables(c->dec_head_dim, c->rope_theta, dec_rmax,
                            &cc->dec_rope_cos, &cc->dec_rope_sin, &cc->dec_rope_max_pos);
+    if ((c->enc_head_dim >= 2u && (c->enc_head_dim & 1u) == 0u && (!cc->enc_rope_cos || !cc->enc_rope_sin)) ||
+        (c->dec_head_dim >= 2u && (c->dec_head_dim & 1u) == 0u && (!cc->dec_rope_cos || !cc->dec_rope_sin))) {
+        goto fail;
+    }
 
     cc->ready = true;
     return true;
+
+fail:
+    coh2_cache_free(ctx);
+    return false;
 }
 
 int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
@@ -4291,10 +4357,14 @@ int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
         return Q4_AUD_ERR_FORMAT;
     }
 
-    /* Optional baked featurizer filterbank & Hann window */
+    /* Optional baked featurizer filterbank & Hann window (fail closed on corrupt/OOM if present) */
     const uint32_t n_bins = c->n_fft / 2u + 1u;
-    (void)coh2_load_vec_f32(f, "featurizer.fb", c->n_mel_bins * n_bins, &ctx->fb);
-    (void)coh2_load_vec_f32(f, "featurizer.window", c->win_length, &ctx->window);
+    if (!coh2_load_vec_opt_checked(f, "featurizer.fb", c->n_mel_bins * n_bins, &ctx->fb) ||
+        !coh2_load_vec_opt_checked(f, "featurizer.window", c->win_length, &ctx->window)) {
+        free(ctx->fb); free(ctx->window);
+        free(ctx);
+        return Q4_AUD_ERR_FORMAT;
+    }
 
     int rc = coh2_vocab_load(f->vocab_buf, f->vocab_len, c->vocab_size, &ctx->vocab);
     if (rc != Q4_AUD_OK) {
@@ -4411,7 +4481,7 @@ static int coh2_decode_serial_ids(const q4_asr_cohere2_ctx_t *ctx,
     const q4_audio_file_t *f = ctx->file;
     const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
     const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
-    if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+    if (!emb_te || !lm_te || !cc->dec_lm_data || !cc->dec_final_norm) return Q4_AUD_ERR_NOTFOUND;
     if (emb_te->n_dims < 2u || emb_te->dims[0] != c->vocab_size || emb_te->dims[1] != c->dec_dim ||
         lm_te->n_dims  < 2u || lm_te->dims[0]  != c->vocab_size || lm_te->dims[1]  != c->dec_dim) {
         return Q4_AUD_ERR_FORMAT;
@@ -4508,7 +4578,7 @@ static int coh2_decode_with_draft(const q4_asr_cohere2_ctx_t *ctx,
     const q4_audio_file_t *f = ctx->file;
     const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
     const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
-    if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+    if (!emb_te || !lm_te || !cc->dec_lm_data || !cc->dec_final_norm) return Q4_AUD_ERR_NOTFOUND;
     if (emb_te->n_dims < 2u || emb_te->dims[0] != c->vocab_size || emb_te->dims[1] != c->dec_dim ||
         lm_te->n_dims  < 2u || lm_te->dims[0]  != c->vocab_size || lm_te->dims[1]  != c->dec_dim) {
         return Q4_AUD_ERR_FORMAT;
@@ -4887,7 +4957,7 @@ struct q4_asr_cohere2_stream_s {
     q4_asr_cohere2_ctx_t        *ctx;
     q4_aud_mel_cohere_stream_t  *mel;
     q4_asr_stream_mode_t         mode;
-    char                         lang_hint[512];
+    char                         lang_hint[2048];
     bool                         has_lang_hint;
     uint32_t                     chunk_enc;
     uint32_t                     left_enc;

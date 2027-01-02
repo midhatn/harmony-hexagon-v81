@@ -2419,6 +2419,7 @@ static void flux2_gn32_worker(void *arg, uint32_t tid, uint32_t nt) {
     const uint32_t g1 = (32u * (tid + 1u)) / nt;
     const uint32_t Gc = j->C / 32u;
     const size_t   sp = j->sp;
+    if (Gc == 0u || (j->C % 32u) != 0u || sp == 0u) return;
     const double   inv_n = 1.0 / ((double)Gc * (double)sp);
 
     for (uint32_t g = g0; g < g1; g++) {
@@ -2772,8 +2773,10 @@ bool q4_img_flux2_vae_parse_enc_layout(const q4_img_file_t *vae_file,
     const uint32_t C1 = vae_file->tensors[dec.up_conv_w[1] + 1u].dims[0];
     const uint32_t C2 = vae_file->tensors[dec.up_conv_w[2] + 1u].dims[0];
     const uint32_t C3 = vae_file->tensors[bn1_s + 8u].dims[0];
-    if (C0 == 0u || C1 == 0u || C2 == 0u || C3 == 0u ||
-        C0 > 1024u || C1 > 1024u || C2 > 1024u || C3 > 1024u) {
+    if (C0 < 32u || (C0 % 32u) != 0u || C0 > 1024u ||
+        C1 < 32u || (C1 % 32u) != 0u || C1 > 1024u ||
+        C2 < 32u || (C2 % 32u) != 0u || C2 > 1024u ||
+        C3 < 32u || (C3 % 32u) != 0u || C3 > 1024u) {
         return false;
     }
 

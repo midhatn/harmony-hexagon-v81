@@ -4,8 +4,9 @@
  *                  for libharmony_audio_engine.so
  *
  * Exact 11 frozen legacy JNI exports (`LEGACY_JNI_SIG_DIFF=0`) + 3 additive V8 Smart Turn v3
- * exports (14 total) for com.harmony.qwen4.service.HarmonyAudioNative:
- *   1.  nativeOpen(asrModelPath, ttsModelPath, nThreads): Long  [auto-detects Supertonic-3 kind=5, Audar=4, SILMA=2]
+ * exports + 1 additive v5.0 streaming ASR export (15 total) for
+ * com.harmony.qwen4.service.HarmonyAudioNative:
+ *   1.  nativeOpen(asrModelPath, ttsModelPath, nThreads): Long
  *   2.  nativeClose(handle): Unit
  *   3.  nativeTranscribeWav(handle, wavPath, langHint): String (UTF-8 JSON)
  *   4.  nativeSynthesizeToWav(handle, text, langHint, outWavPath, speed): Int
@@ -19,6 +20,7 @@
  *   12. nativeSmartTurnLoad(modelPath, nThreads): Long          [V8 additive Smart Turn v3 Q4ST]
  *   13. nativeSmartTurnPredict(handle, pcm16, sampleRate, threshold): Float
  *   14. nativeSmartTurnUnload(handle): Unit
+ *   15. nativeTranscribePcm16Streaming(handle, pcm16, sampleRate, langHint, partialIntervalMs, callback): String
  */
 
 #define _GNU_SOURCE
@@ -928,7 +930,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16Streaming
                 rc = q4_asr_stream_feed_pcm16(st, (const int16_t *)(elems + off), take);
                 off += take;
             }
-            if (rc == Q4_AUD_OK) {
+            if (rc == Q4_AUD_OK && !pctx.cancelled) {
                 rc = q4_asr_stream_finish(st, &res, NULL);
             }
             q4_asr_stream_destroy(st);
@@ -943,6 +945,11 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16Streaming
     (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
     aud_jni_release(handle);
     free(lang_hint);
+
+    if (pctx.cancelled) {
+        q4_asr_result_free(&res);
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"cancelled\",\"cancelled\":true}");
+    }
 
     if (rc != Q4_AUD_OK) {
         q4_asr_result_free(&res);

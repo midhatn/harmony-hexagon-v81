@@ -4865,6 +4865,301 @@ static void test_v50_multimodal_voice_hotwords_partials_timestamps(void) {
     unlink(p_ctc);
 }
 
+static bool build_mini_tinyasr_q4aud(const char *path, uint32_t n_durations) {
+    mock_q4au_t m;
+    memset(&m, 0, sizeof(m));
+    m.model_kind  = Q4_AUD_MODEL_TINYASR;
+    m.flags       = Q4_AUD_FLAG_COMMERCIAL_OK;
+    m.sample_rate = 16000u;
+    m.n_mel_bins  = 80u;
+    m.n_fft       = 512u;
+    m.hop_length  = 160u;
+    char meta_buf[1024];
+    snprintf(meta_buf, sizeof(meta_buf),
+        "{\"n_stacks\":1,\"pos_dim\":8,\"dec_dim\":8,\"joiner_dim\":8,"
+        "\"vocab_size\":8,\"blank_id\":0,\"context\":2,\"n_langs\":1,"
+        "\"enc_out_dim\":8,\"out_ds\":1,\"n_durations\":%u,"
+        "\"has_lstm\":0,\"has_lang_dec\":0,\"lang.0\":\"ar\","
+        "\"s0.layers\":1,\"s0.dim\":8,\"s0.ds\":1,\"s0.heads\":2,"
+        "\"s0.qd\":4,\"s0.pd\":4,\"s0.kernel\":3}",
+        n_durations);
+    m.meta_json  = meta_buf;
+    m.vocab_utf8 = "[\"<blk>\",\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\"]";
+
+    bool ok = true;
+    uint32_t d_c0w[4] = {8u, 9u, 0u, 0u},      d8[4]  = {8u, 0u, 0u, 0u};
+    uint32_t d_c1w[4] = {32u, 72u, 0u, 0u},    d32[4] = {32u, 0u, 0u, 0u};
+    uint32_t d_c2w[4] = {128u, 288u, 0u, 0u},  d128[4]= {128u, 0u, 0u, 0u};
+    uint32_t d_p1w[4] = {64u, 128u, 0u, 0u},   d64[4] = {64u, 0u, 0u, 0u};
+    uint32_t d_p2w[4] = {128u, 64u, 0u, 0u};
+    uint32_t d_eow[4] = {8u, 19u * 128u, 0u, 0u};
+    uint32_t d_dw[4]  = {49u * 128u, 0u, 0u, 0u};
+    uint32_t d1[4]    = {1u, 0u, 0u, 0u};
+    uint32_t d_aw[4]  = {24u, 8u, 0u, 0u},     d24[4] = {24u, 0u, 0u, 0u};
+    uint32_t d_8x8[4] = {8u, 8u, 0u, 0u};
+    uint32_t d_16x8[4]= {16u, 8u, 0u, 0u},     d16[4] = {16u, 0u, 0u, 0u};
+    uint32_t d_18x8[4]= {18u, 8u, 0u, 0u},     d18[4] = {18u, 0u, 0u, 0u};
+    uint32_t d_8x6[4] = {8u, 6u, 0u, 0u};
+    uint32_t d_cw[4]  = {16u, 0u, 0u, 0u}; /* half=2 * dim=8 */
+    uint32_t d_kw[4]  = {24u, 0u, 0u, 0u}; /* kernel=3 * dim=8 */
+    uint32_t d_sc[4]  = {48u, 0u, 0u, 0u}; /* 2*kernel=6 * dim=8 */
+    uint32_t d_dcv[4] = {64u, 0u, 0u, 0u}; /* dec_dim*4*context = 8*4*2 */
+
+    ok &= mock_q4au_add_const(&m, "emb.c0.w",     Q4_AUD_QT_F32, 2u, d_c0w, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "emb.c0.b",     Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.c1.w",     Q4_AUD_QT_F32, 2u, d_c1w, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "emb.c1.b",     Q4_AUD_QT_F32, 1u, d32,   0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.c2.w",     Q4_AUD_QT_F32, 2u, d_c2w, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "emb.c2.b",     Q4_AUD_QT_F32, 1u, d128,  0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.cn.pw1.w", Q4_AUD_QT_F32, 2u, d_p1w, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "emb.cn.pw1.b", Q4_AUD_QT_F32, 1u, d64,   0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.cn.pw2.w", Q4_AUD_QT_F32, 2u, d_p2w, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "emb.cn.pw2.b", Q4_AUD_QT_F32, 1u, d128,  0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.out.w",    Q4_AUD_QT_F32, 2u, d_eow, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "emb.out.b",    Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.cn.dw.w",  Q4_AUD_QT_F32, 1u, d_dw,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "emb.cn.dw.b",  Q4_AUD_QT_F32, 1u, d128,  0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.norm.b",   Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "emb.norm.ls",  Q4_AUD_QT_F32, 1u, d1,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "lang.enc.w",   Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.in.w",   Q4_AUD_QT_F32, 2u, d_aw,   0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.in.b",   Q4_AUD_QT_F32, 1u, d24,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.aw.pos.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.in.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.in.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.out.w", Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff1.out.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff2.in.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff2.in.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff2.out.w", Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff2.out.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff3.in.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff3.in.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff3.out.w", Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.ff3.out.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.nl.in.w",   Q4_AUD_QT_F32, 2u, d_18x8, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.nl.in.b",   Q4_AUD_QT_F32, 1u, d18,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.nl.out.w",  Q4_AUD_QT_F32, 2u, d_8x6,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.nl.out.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa1.in.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa1.in.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa1.out.w", Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa1.out.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa2.in.w",  Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa2.in.b",  Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa2.out.w", Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.sa2.out.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+    for (int ci = 1; ci <= 2; ci++) {
+        char nm[64];
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.in.w",  ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 2u, d_16x8, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.in.b",  ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d16,    0.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.out.w", ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 2u, d_8x8,  0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.out.b", ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.cw",    ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d_cw,   0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.cb",    ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.kw",    ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d_kw,   0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.kb",    ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.s0.l0.c%d.sc",    ci); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d_sc,   0.0f, 0.01f);
+    }
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.norm.b",  Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.norm.ls", Q4_AUD_QT_F32, 1u, d1,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.byp",     Q4_AUD_QT_F32, 1u, d8,    0.5f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.s0.l0.bypm",    Q4_AUD_QT_F32, 1u, d8,    0.5f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.out_down.b",    Q4_AUD_QT_F32, 1u, d1,    0.0f, 0.0f);
+
+    ok &= mock_q4au_add_const(&m, "dec.emb.w",         Q4_AUD_QT_F32, 2u, d_8x8, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "dec.conv.w",        Q4_AUD_QT_F32, 1u, d_dcv, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "join.enc.w",        Q4_AUD_QT_F32, 2u, d_8x8, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "join.enc.b",        Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "join.dec.w",        Q4_AUD_QT_F32, 2u, d_8x8, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "join.dec.b",        Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "join.out.w",        Q4_AUD_QT_F32, 2u, d_8x8, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "join.out.b",        Q4_AUD_QT_F32, 1u, d8,    0.0f, 0.0f);
+    if (n_durations > 0u) {
+        uint32_t d_durw[4] = {n_durations, 8u, 0u, 0u};
+        uint32_t d_durb[4] = {n_durations, 0u, 0u, 0u};
+        ok &= mock_q4au_add_const(&m, "join.dur.w", Q4_AUD_QT_F32, 2u, d_durw, 0.0f, 0.01f);
+        ok &= mock_q4au_add_const(&m, "join.dur.b", Q4_AUD_QT_F32, 1u, d_durb, 0.0f, 0.0f);
+    }
+    bool written = ok && mock_q4au_write(&m, path);
+    mock_q4au_free(&m);
+    return written;
+}
+
+static void test_v50_redteam_r2_multimodal_audio_fixes(void) {
+    printf("[test] 19. v5.0 Red-Team R2 Audio Fixes (TinyASR dur==1/TOCTOU, >512B Arabic hotwords, Cohere2 norms, jni_exports=15)...\n");
+
+    char p_td1[256], p_td2[256], p_coh[256], p_badnorm[256], p_hdr2b[256];
+    snprintf(p_td1,     sizeof(p_td1),     "/tmp/q4aud_r2_tiny_dur1_%ld.q4aud", (long)getpid());
+    snprintf(p_td2,     sizeof(p_td2),     "/tmp/q4aud_r2_tiny_dur2_%ld.q4aud", (long)getpid());
+    snprintf(p_coh,     sizeof(p_coh),     "/tmp/q4aud_r2_coh_%ld.q4aud",       (long)getpid());
+    snprintf(p_badnorm, sizeof(p_badnorm), "/tmp/q4aud_r2_badnorm_%ld.q4aud",   (long)getpid());
+    snprintf(p_hdr2b,   sizeof(p_hdr2b),   "/tmp/q4aud_r2_hdr2b_%ld.q4aud",     (long)getpid());
+
+    /* 19a. [P1 #2] TinyASR n_durations == 1 MUST be rejected fail-closed (no ds->j_dur[1] OOB read) */
+    CHECK(build_mini_tinyasr_q4aud(p_td1, 1u), "Build synthetic TinyASR pack with invalid n_durations=1");
+    {
+        q4_asr_tinyasr_ctx_t *tctx = NULL;
+        q4_asr_ctx_t *actx = NULL;
+        q4_audio_file_t *af = NULL;
+        char err[256] = {0};
+        int r1 = q4_asr_tinyasr_open(p_td1, true, 2, &tctx, err, sizeof(err));
+        int r2 = q4_asr_open(p_td1, true, 2, &actx, err, sizeof(err));
+        int rf = q4_aud_file_open(p_td1, true, &af, err, sizeof(err));
+        char err3[256] = {0};
+        int r3 = (rf == Q4_AUD_OK) ? q4_asr_tinyasr_open_from_file(af, 2, &tctx, err3, sizeof(err3)) : Q4_AUD_ERR_IO;
+        if (af) q4_aud_file_close(af); /* verifies caller retains ownership on open_from_file failure (0 double-free!) */
+        CHECK(r1 == Q4_AUD_ERR_FORMAT && r2 == Q4_AUD_ERR_FORMAT && r3 == Q4_AUD_ERR_FORMAT &&
+              strstr(err3, "architecture dimensions") != NULL &&
+              tctx == NULL && actx == NULL,
+              "R2 #2: TinyASR n_durations==1 rejected fail-closed across open/open_from_file/q4_asr_open");
+    }
+
+    /* 19b. [P2 #8] TinyASR q4_asr_tinyasr_open_from_file opens unlinked fd with ZERO TOCTOU path re-open */
+    CHECK(build_mini_tinyasr_q4aud(p_td2, 2u), "Build valid synthetic TinyASR pack (n_durations=2)");
+    {
+        char err[256] = {0};
+        /* First verify unified q4_asr_open succeeds via single open_from_file */
+        q4_asr_ctx_t *actx = NULL;
+        int ra = q4_asr_open(p_td2, true, 2, &actx, err, sizeof(err));
+        CHECK(ra == Q4_AUD_OK && actx != NULL, "R2 #8: q4_asr_open opens TinyASR via open_from_file");
+        if (actx) q4_asr_close(actx);
+
+        /* Now open file, UNLINK path on disk, then open_from_file -> MUST succeed without touching path! */
+        q4_audio_file_t *af = NULL;
+        int rf = q4_aud_file_open(p_td2, true, &af, err, sizeof(err));
+        unlink(p_td2);
+        q4_asr_tinyasr_ctx_t *tctx = NULL;
+        int r_from = (rf == Q4_AUD_OK) ? q4_asr_tinyasr_open_from_file(af, 2, &tctx, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        if (r_from != Q4_AUD_OK && af) q4_aud_file_close(af);
+        CHECK(rf == Q4_AUD_OK && r_from == Q4_AUD_OK && tctx != NULL,
+              "R2 #8: q4_asr_tinyasr_open_from_file succeeds even after path is unlinked (0 TOCTOU re-open)");
+        if (tctx) q4_asr_tinyasr_close(tctx);
+    }
+
+    /* 19c. [P2 #6] >512-byte UTF-8 Arabic QURAN_ARABIC + custom hotwords & >2200-byte overflow guard */
+    CHECK(build_mini_cohere2_q4aud(p_coh), "Build synthetic Cohere2 pack for R2 #6/#9/#10 tests");
+    {
+        q4_audio_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_audio_engine_open(p_coh, NULL, true, 2, &eng, err, sizeof(err)) == Q4_AUD_OK && eng != NULL,
+              "Open Cohere2 engine for R2 tests");
+        if (eng) {
+            /* [P3 #10] Capabilities JSON reports exact 15 JNI exports */
+            char caps[1024] = {0};
+            int crc = q4_audio_engine_get_capabilities_json(eng, caps, sizeof(caps));
+            CHECK(crc == Q4_AUD_OK && strstr(caps, "\"jni_exports\":15") != NULL,
+                  "R2 #10: q4_audio_engine_get_capabilities_json reports jni_exports == 15");
+
+            /* Construct ~680-byte Arabic UTF-8 lang_hint (exceeds old 384 B hw_buf & 512 B stream cap!) */
+            char long_hint[1024];
+            size_t pos = (size_t)snprintf(long_hint, sizeof(long_hint), "ar;timestamps=1;partial_ms=500;hotwords=");
+            for (int k = 0; k < 28 && pos + 32u < sizeof(long_hint); k++) {
+                pos += (size_t)snprintf(long_hint + pos, sizeof(long_hint) - pos,
+                                        "%s\xd8\xa7\xd9\x84\xd9\x81\xd8\xa7\xd8\xaa\xd8\xad\xd8\xa9_%02d",
+                                        (k > 0) ? "," : "", k);
+            }
+            snprintf(long_hint + pos, sizeof(long_hint) - pos, ",Harmony!;hw_score=4.5");
+            const size_t lh_len = strlen(long_hint);
+
+            const size_t ns = 8000u; /* 0.5 s */
+            int16_t *pcm = (int16_t *)calloc(ns, sizeof(int16_t));
+            if (pcm) {
+                for (size_t i = 0u; i < ns; i++) {
+                    pcm[i] = (int16_t)(8192.0f * sinf(2.0f * (float)M_PI * 440.0f * (float)i / 16000.0f));
+                }
+                q4_asr_result_t r1;
+                memset(&r1, 0, sizeof(r1));
+                int t1 = q4_asr_transcribe_pcm16(eng->asr, pcm, ns, 16000u, long_hint, &r1);
+
+                q4_asr_stream_cfg_t scfg;
+                q4_asr_stream_cfg_default(&scfg);
+                scfg.mode          = Q4_ASR_STREAM_MODE_EXACT;
+                scfg.lang_hint_opt = long_hint;
+                q4_asr_stream_t *st = NULL;
+                int sb = q4_asr_stream_begin(eng->asr, &scfg, &st);
+                q4_asr_result_t r2;
+                memset(&r2, 0, sizeof(r2));
+                int sf = (sb == Q4_AUD_OK && st) ? q4_asr_stream_feed_pcm16(st, pcm, ns) : sb;
+                int sn = (sf == Q4_AUD_OK && st) ? q4_asr_stream_finish(st, &r2, NULL) : sf;
+                q4_asr_stream_destroy(st);
+
+                /* Also test >2200-byte Arabic hotwords triggering UTF-8/comma-safe truncation */
+                char huge_hint[2600];
+                size_t hp = (size_t)snprintf(huge_hint, sizeof(huge_hint), "ar;hotwords=");
+                while (hp + 20u < sizeof(huge_hint) - 16u) {
+                    hp += (size_t)snprintf(huge_hint + hp, sizeof(huge_hint) - hp,
+                                           "%s\xd8\xaa\xd8\xac\xd9\x88\xd9\x8a\xd8\xaf",
+                                           (hp > 12u) ? "," : "");
+                }
+                snprintf(huge_hint + hp, sizeof(huge_hint) - hp, ";hw_score=3.5");
+                q4_asr_result_t r3;
+                memset(&r3, 0, sizeof(r3));
+                int t3 = q4_asr_transcribe_pcm16(eng->asr, pcm, ns, 16000u, huge_hint, &r3);
+
+                CHECK(lh_len > 512u && t1 == Q4_AUD_OK && sn == Q4_AUD_OK && t3 == Q4_AUD_OK &&
+                      r1.text != NULL && r2.text != NULL && strcmp(r1.text, r2.text) == 0,
+                      "R2 #6: >512B Arabic hotwords & >2200B UTF-8-safe truncation work identically in offline & streaming ASR");
+                q4_asr_result_free(&r1);
+                q4_asr_result_free(&r2);
+                q4_asr_result_free(&r3);
+                free(pcm);
+            }
+            q4_audio_engine_close(eng);
+        }
+    }
+
+    /* 19d. [P2 #9] Corrupt norm shape fails open(); missing mandatory norm fails inference closed */
+    {
+        /* Part 1: Partial header-only 2B pack opens for geom inspection, but inference MUST fail closed! */
+        CHECK(build_mini_cohere2_2b_header_q4aud(p_hdr2b), "Build partial header-only Cohere2 pack");
+        q4_asr_ctx_t *hctx = NULL;
+        char err[256] = {0};
+        int ro = q4_asr_open(p_hdr2b, true, 2, &hctx, err, sizeof(err));
+        int rt = Q4_AUD_OK;
+        if (ro == Q4_AUD_OK && hctx) {
+            int16_t pcm[1600];
+            memset(pcm, 0, sizeof(pcm));
+            pcm[100] = 8000;
+            q4_asr_result_t rr;
+            memset(&rr, 0, sizeof(rr));
+            rt = q4_asr_transcribe_pcm16(hctx, pcm, 1600u, 16000u, "en", &rr);
+            q4_asr_result_free(&rr);
+            q4_asr_close(hctx);
+        }
+        CHECK(ro == Q4_AUD_OK && rt == Q4_AUD_ERR_NOTFOUND,
+              "R2 #9: Cohere2 pack missing mandatory RMSNorm tensors fails closed (Q4_AUD_ERR_NOTFOUND) on inference");
+
+        /* Part 2: Pack containing a present-but-wrong-dim norm tensor (dims[0]=4 != enc_dim=64) fails open() */
+        mock_q4au_t bm;
+        memset(&bm, 0, sizeof(bm));
+        bm.model_kind  = Q4_AUD_MODEL_COHERE_ASR2;
+        bm.sample_rate = 16000u; bm.n_mel_bins = 128u; bm.n_fft = 512u; bm.hop_length = 160u;
+        bm.meta_json   = "{\"subsampling_factor\":2,\"subsampling_conv_ch\":8,\"enc_layers\":1,\"enc_dim\":64,\"enc_heads\":4,\"dec_layers\":1,\"dec_dim\":64,\"dec_heads\":4,\"vocab_size\":16}";
+        bm.vocab_utf8  = "[\"<unk>\"]";
+        uint32_t d_c0[4] = {8u, 1u, 3u, 3u}, d_emb[4] = {16u, 64u, 0u, 0u}, d_br[4] = {64u, 64u, 0u, 0u};
+        uint32_t d_bad4[4] = {4u, 0u, 0u, 0u};
+        bool bok = mock_q4au_add_const(&bm, "enc.pre.conv0.w", Q4_AUD_QT_F32, 4u, d_c0, 0.0f, 0.01f) &&
+                   mock_q4au_add_const(&bm, "dec.embed",       Q4_AUD_QT_F32, 2u, d_emb, 0.0f, 0.01f) &&
+                   mock_q4au_add_const(&bm, "dec.bridge",      Q4_AUD_QT_F32, 2u, d_br, 0.0f, 0.01f) &&
+                   mock_q4au_add_const(&bm, "enc.L0.norm_ff1", Q4_AUD_QT_F32, 1u, d_bad4, 1.0f, 0.0f) &&
+                   mock_q4au_write(&bm, p_badnorm);
+        mock_q4au_free(&bm);
+        q4_asr_ctx_t *bctx = NULL;
+        int rb = bok ? q4_asr_open(p_badnorm, true, 2, &bctx, err, sizeof(err)) : Q4_AUD_OK;
+        if (bctx) q4_asr_close(bctx);
+        CHECK(bok && rb != Q4_AUD_OK && bctx == NULL,
+              "R2 #9: Cohere2 pack with wrong-dimension norm tensor fails closed at open()");
+    }
+
+    unlink(p_td1);
+    unlink(p_td2);
+    unlink(p_coh);
+    unlink(p_badnorm);
+    unlink(p_hdr2b);
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -4885,6 +5180,7 @@ int main(void) {
     test_v421_wave_v1_fft_packed_rope_and_spec();
     test_v422_e6_audio_hardening();
     test_v50_multimodal_voice_hotwords_partials_timestamps();
+    test_v50_redteam_r2_multimodal_audio_fixes();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
