@@ -68,7 +68,7 @@ upstream licenses listed below.
                380,928 tokens) referenced to calibrate the 40 x 256 per-expert
                routing frequency profile and Pareto bitwidth allocation.
 
-6. FITQ (Morrowmake/fitq)
+6. FITQ / FITQ 2.0 (Morrowmake/fitq)
    - Source:   https://github.com/Morrowmake/fitq
    - Commit:   06529180b5362799fbd9252a6b619152e55c26aa
    - License:  Apache License, Version 2.0 (code and CUDA encoders);
@@ -175,8 +175,31 @@ upstream licenses listed below.
 
 Algorithmic & Technical References (100% clean-room Apache-2.0 re-implementations;
 zero copied third-party code, zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code):
+- FITQ 2.0 (Morrowmake/fitq, https://github.com/Morrowmake/fitq, commit
+  06529180b5362799fbd9252a6b619152e55c26aa, Apache-2.0 code & CUDA encoders /
+  CC-BY-4.0 FORMAT.md; upstream NOTICE acknowledges mattbelli/ds41-flash-3x80gb;
+  see item 6 above) — foundational quantization codec and FORMAT.md v2.0.7
+  specification powering Harmony's Hexagon v85/v81/v79 FITQ 2.0 kernels and
+  hw_quant/v7/ toolchain
+- Millie 2 (Ben Krause, LLMs For All, "Millie 2: Streaming a
+  177-Billion-Parameter Language Model on Phones at Million-Token Context",
+  arXiv:2611.41874, 2026) — fixed-code log-parameterized shared-scale recovery
+  distillation (hw_quant/v7/) and Eq. 4 long-context RBA (>=64K) gating (src/)
+- DFlash (Jian Chen, Yesheng Liang, Zhijian Liu, UC San Diego / Z Lab,
+  "DFlash: Block Diffusion for Flash Speculative Decoding", arXiv:2602.06036,
+  2026) — block-diffusion parallel speculative decoding architecture powering
+  Harmony's Hexagon DFlash-2 drafter (dsp/, src/, hw_quant/v7/)
+- FR-Spec ("FR-Spec: Accelerating Large-Vocabulary Language Models via
+  Frequency-Ranked Speculative Sampling", arXiv:2502.14856,
+  https://github.com/thunlp/FR-Spec) — frequency-ranked 65,536-token vocabulary
+  shortlist permutation (.q4vp) for speculative LM-head verification
+- WiSE-FT (Mitchell Wortsman, Gabriel Ilharco, Ludwig Schmidt et al.,
+  "Robust Fine-Tuning of Zero-Shot Models", arXiv:2109.01903,
+  https://github.com/mlfoundations/wise-ft) — weight-space ensembling for
+  DFlash-2 drafter Pareto blending (hw_quant/v7/)
 - GPTQ (Frantar et al., ICLR 2023, arXiv:2210.17323)
-- Fast Walsh-Hadamard incoherence processing (QuIP# / QuaRot)
+- Fast Walsh-Hadamard incoherence processing (QuIP#, arXiv:2402.04396;
+  QuaRot, arXiv:2404.00456)
 - Flash-Hadamard (https://github.com/latrixlabs/flash-hadamard, Apache-2.0) —
   FWHT-128/512 down_proj outlier flattening geometry
 - exl3-fast-quant (MiaAI-Lab/exl3-fast-quant, MIT) — closed-form post-LDLQ
@@ -220,8 +243,8 @@ zero copied third-party code, zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code):
   exponent-bias auditing (https://github.com/midhatn/voltasm)
 - NDGuard (Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal,
   Aryama V Murthy, Priyesh Shukla, arXiv:2612.40881, 2026,
-  https://github.com/Shub-amG-upta/ndguard, MIT) — clean-room single-owner
-  Hexagon NPU lease guard (NdGuardNpuLease.kt) & thermal/contention isolation
+  https://github.com/Shub-amG-upta/ndguard, MIT) — clean-room Hexagon NPU
+  thermal/contention isolation & single-model HMX repeatability verification
   inspiration (zero vendored code)
 - Snapdragon 8 Elite Gen 5 (SM8850) Hexagon v81 HVX / Deep-HMX public SDK
   interfaces (Hexagon SDK 6.7.0.0)
