@@ -39167,6 +39167,99 @@ static void test_v422_think_open_newline(void) {
     else unsetenv("Q4_THINK_OPEN_NEWLINE");
 }
 
+static void write_v50_cjk_e2e_q4t(const char *path) {
+    /* Synthetic Q4TK tokenizer for end-to-end q4_generate() CJK guard testing:
+     * Token 0 is Han "经" (U+7ECF). Single-byte ASCII stays intact for all chat-template &
+     * prompt letters, while 13 demo-reply letters {'H','x','8','1','P','U','b','O','_','D','I','E','S'}
+     * map to token 0 (Han) via missing byte_tok so cpu_ref_fill_logits() naturally proposes Han
+     * tokens across decode steps (proving K=1 L4403, K=1 fallback L5076, and DFlash2 verify). */
+    const uint32_t V = 264;
+    uint32_t voff[265];
+    uint8_t  vstr[2048];
+    uint8_t  vtyp[264];
+    uint32_t spos = 0;
+
+    static const uint8_t k_han1[3] = { 0xE7u, 0xBBu, 0x8Fu };             /* 经 */
+    static const uint8_t k_han2[6] = { 0xE7u, 0xBBu, 0x8Fu, 0xE9u, 0xAAu, 0x8Cu }; /* 经验 */
+    for (uint32_t i = 0; i < 256; i++) {
+        voff[i] = spos;
+        vtyp[i] = Q4_TOK_TYPE_NORMAL;
+        if (i == 0u) {
+            memcpy(vstr + spos, k_han1, sizeof(k_han1));
+            spos += (uint32_t)sizeof(k_han1);
+        } else if (i == 'H' || i == 'x' || i == '8' || i == '1' ||
+                   i == 'P' || i == 'U' || i == 'b' || i == 'O' ||
+                   i == '_' || i == 'D' || i == 'I' || i == 'E' || i == 'S') {
+            memcpy(vstr + spos, k_han2, sizeof(k_han2));
+            spos += (uint32_t)sizeof(k_han2);
+        } else {
+            vstr[spos++] = (uint8_t)i;
+        }
+    }
+    const char *extra[3] = { "he", "ll", "hell" };
+    for (uint32_t i = 0; i < 3; i++) {
+        size_t l = strlen(extra[i]);
+        voff[256 + i] = spos; memcpy(vstr + spos, extra[i], l); spos += (uint32_t)l;
+        vtyp[256 + i] = Q4_TOK_TYPE_NORMAL;
+    }
+    const char *sps[5] = { "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+    for (uint32_t i = 0; i < 5; i++) {
+        size_t l = strlen(sps[i]);
+        voff[259 + i] = spos; memcpy(vstr + spos, sps[i], l); spos += (uint32_t)l;
+        vtyp[259 + i] = Q4_TOK_TYPE_CONTROL;
+    }
+    voff[V] = spos;
+
+    q4_tok_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic               = Q4_MAGIC_TOK;
+    h.version             = Q4_FORMAT_VERSION;
+    h.header_bytes        = sizeof(q4_tok_header_t);
+    h.flags               = 1u;
+    h.pre_tokenizer_id    = 1u;
+    h.vocab_size          = V;
+    h.n_merges            = 0u;
+    h.vocab_offsets_off   = 4096u;
+    h.vocab_strings_off   = h.vocab_offsets_off + sizeof(voff);
+    h.vocab_strings_bytes = spos;
+    h.token_types_off     = h.vocab_strings_off + spos;
+    h.total_file_bytes    = h.token_types_off + sizeof(vtyp);
+    h.tok_bos             = 0xFFFFFFFFu;
+    h.tok_eot             = 259u;
+    h.tok_pad             = 259u;
+    h.tok_im_start        = 260u;
+    h.tok_im_end          = 261u;
+    h.tok_eos             = 261u;
+    h.tok_think_start     = 262u;
+    h.tok_think_end       = 263u;
+
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(&h, sizeof(h), 1, f);
+    fwrite(voff, sizeof(voff), 1, f);
+    fwrite(vstr, 1, spos, f);
+    fwrite(vtyp, sizeof(vtyp), 1, f);
+    fclose(f);
+}
+
+typedef struct v50_cjk_e2e_rec {
+    const q4_tokenizer_t *tok;
+    uint32_t              total;
+    uint32_t              cjk_hits;
+} v50_cjk_e2e_rec_t;
+
+static bool v50_cjk_e2e_cb(void *user_data, int32_t token_id, int stream_kind,
+                           const char *utf8_delta, size_t utf8_len,
+                           const q4_turn_timings_t *live_timings) {
+    (void)stream_kind; (void)utf8_delta; (void)utf8_len; (void)live_timings;
+    v50_cjk_e2e_rec_t *r = (v50_cjk_e2e_rec_t *)user_data;
+    if (r) {
+        r->total++;
+        if (r->tok && q4_tok_is_cjk(r->tok, token_id)) r->cjk_hits++;
+    }
+    return true;
+}
+
 static void test_v50_cjk_soft_logit_penalty(void) {
     /* 1. Mode string conversions & default gen params */
     q4_cjk_suppress_mode_t m = Q4_CJK_SUPPRESS_OFF;
@@ -39238,9 +39331,34 @@ static void test_v50_cjk_soft_logit_penalty(void) {
           "v5.0 Han bitmask marks all Han ranges and excludes AR/Quran/partial-UTF8/special tokens");
 
     /* 4. Intent keyword & Han auto-detection (EN, AR, tashkeel, BPE split, system skip) */
+    const char *ar_fp_1 = "\xD9\x85\xD8\xA7\xD8\xB0\xD8\xA7 \xD9\x8A\xD9\x88\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A\xD8\x9F"; /* ماذا يوصيني؟ */
+    const char *ar_fp_2 = "\xD8\xAA\xD9\x88\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A"; /* توصيني */
+    const char *ar_fp_3 = "\xD8\xA3\xD9\x88\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A"; /* أوصيني */
+    const char *ar_fp_4 = "\xD9\x8A\xD8\xB9\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A"; /* يعصيني */
+    const char *ar_fp_5 = "\xD9\x8A\xD8\xAD\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A"; /* يحصيني */
+    const char *ar_fp_6 = "\xD9\x8A\xD9\x82\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A"; /* يقصيني */
+    const char *ar_fp_7 = "\xD8\xAD\xD8\xB5\xD9\x8A\xD9\x86";                 /* حصين */
+    const char *ar_tp_1 = "\xD8\xA8\xD8\xA7\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A\xD8\xA9";         /* بالصينية */
+    const char *ar_tp_2 = "\xD9\x88\xD8\xA8\xD8\xA7\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A\xD8\xA9"; /* وبالصينية */
+    const char *ar_tp_3 = "\xD9\x84\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86\xD9\x8A\xD8\xA9";                 /* للصينية */
+    const char *ar_tp_4 = "\xD8\xA8\xD8\xA7\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86";                         /* بالصين */
+    const char *ar_tp_5 = "\xD9\x84\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86";                                 /* للصين */
+    const char *ar_tp_6 = "\xD9\x88\xD9\x84\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86";                         /* وللصين */
+    const char *ar_tp_7 = "\xD8\xA8\xD8\xA7\xD9\x84\xD9\x8A\xD8\xA7\xD8\xA8\xD8\xA7\xD9\x86\xD9\x8A\xD8\xA9"; /* باليابانية */
+    const char *ar_tp_8 = "\xD9\x88\xD8\xA8\xD8\xA7\xD9\x84\xD9\x8A\xD8\xA7\xD8\xA8\xD8\xA7\xD9\x86"; /* وباليابان */
+    const char *ar_tp_9 = "\xD9\x84\xD9\x84\xD9\x8A\xD8\xA7\xD8\xA8\xD8\xA7\xD9\x86";                 /* لليابان */
+    const char *ar_tp_d = "\xD9\xA2\xD9\xA0\xD9\xA2\xD9\xA6\xD8\xA7\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86"; /* ٢٠٢٦الصين */
+
     CHECK(!q4_cjk_text_wants_cjk("Explain Snapdragon SM8850", 25u) &&
           !q4_cjk_text_wants_cjk("\xD8\xA7\xD8\xB4\xD8\xB1\xD8\xAD \xD8\xA7\xD9\x84\xD8\xAA\xD8\xAC\xD8\xB1\xD8\xA8\xD8\xA9", 24u) &&
           !q4_cjk_text_wants_cjk("machinese word", 14u) &&
+          !q4_cjk_text_wants_cjk(ar_fp_1, strlen(ar_fp_1)) &&
+          !q4_cjk_text_wants_cjk(ar_fp_2, strlen(ar_fp_2)) &&
+          !q4_cjk_text_wants_cjk(ar_fp_3, strlen(ar_fp_3)) &&
+          !q4_cjk_text_wants_cjk(ar_fp_4, strlen(ar_fp_4)) &&
+          !q4_cjk_text_wants_cjk(ar_fp_5, strlen(ar_fp_5)) &&
+          !q4_cjk_text_wants_cjk(ar_fp_6, strlen(ar_fp_6)) &&
+          !q4_cjk_text_wants_cjk(ar_fp_7, strlen(ar_fp_7)) &&
           q4_cjk_text_wants_cjk("Translate hello to Chinese", 26u) &&
           q4_cjk_text_wants_cjk("Learn Mandarin tones", 20u) &&
           q4_cjk_text_wants_cjk("Speak Japanese please", 21u) &&
@@ -39250,13 +39368,27 @@ static void test_v50_cjk_soft_logit_penalty(void) {
           q4_cjk_text_wants_cjk("\xD8\xA7\xD9\x84\xD8\xB5\xD9\x8A\xD9\x86", 10u) &&  /* الصين */
           q4_cjk_text_wants_cjk("\xD9\x8A\xD8\xA7\xD8\xA8\xD8\xA7\xD9\x86", 10u) &&  /* يابان */
           q4_cjk_text_wants_cjk("\xD8\xA7\xD9\x84\xD9\x8A\xD8\xA7\xD8\xA8\xD8\xA7\xD9\x86", 14u) && /* اليابان */
+          q4_cjk_text_wants_cjk(ar_tp_1, strlen(ar_tp_1)) &&
+          q4_cjk_text_wants_cjk(ar_tp_2, strlen(ar_tp_2)) &&
+          q4_cjk_text_wants_cjk(ar_tp_3, strlen(ar_tp_3)) &&
+          q4_cjk_text_wants_cjk(ar_tp_4, strlen(ar_tp_4)) &&
+          q4_cjk_text_wants_cjk(ar_tp_5, strlen(ar_tp_5)) &&
+          q4_cjk_text_wants_cjk(ar_tp_6, strlen(ar_tp_6)) &&
+          q4_cjk_text_wants_cjk(ar_tp_7, strlen(ar_tp_7)) &&
+          q4_cjk_text_wants_cjk(ar_tp_8, strlen(ar_tp_8)) &&
+          q4_cjk_text_wants_cjk(ar_tp_9, strlen(ar_tp_9)) &&
+          q4_cjk_text_wants_cjk(ar_tp_d, strlen(ar_tp_d)) &&
           q4_cjk_text_wants_cjk("\xE4\xBD\xA0\xE5\xA5\xBD", 6u),
-          "v5.0 q4_cjk_text_wants_cjk matches all 9 intent keywords + Han and rejects pure AR/EN");
+          "v5.0 q4_cjk_text_wants_cjk matches EN/AR proclitic stems + Han & rejects Arabic verbs (يوصيني/يعصيني)");
 
-    /* Prompt with system turn mentioning Chinese + pure Arabic user turn -> still suppresses! */
+    /* Prompt with 1 OR 2 leading system turns mentioning Chinese + pure Arabic user turn -> still suppresses! */
     const int32_t p_sys_ar[] = { 0, 4, 22, 1, 0, 5, 7, 1 };
-    CHECK(q4_cjk_resolve_bias(Q4_CJK_SUPPRESS_AUTO, tok, p_sys_ar, 8u) == Q4_CJK_SOFT_PENALTY_DEFAULT,
-          "v5.0 AUTO skips system prompt and engages -6.0f on pure Arabic user turn");
+    const int32_t p_sys2_ar[] = { 0, 4, 6, 1, 0, 4, 22, 1, 0, 5, 7, 1 };
+    const int32_t p_sys_only[] = { 0, 4, 22, 1 };
+    CHECK(q4_cjk_resolve_bias(Q4_CJK_SUPPRESS_AUTO, tok, p_sys_ar,   8u)  == Q4_CJK_SOFT_PENALTY_DEFAULT &&
+          q4_cjk_resolve_bias(Q4_CJK_SUPPRESS_AUTO, tok, p_sys2_ar,  12u) == Q4_CJK_SOFT_PENALTY_DEFAULT &&
+          q4_cjk_resolve_bias(Q4_CJK_SUPPRESS_AUTO, tok, p_sys_only, 4u)  == 0.0f,
+          "v5.0 AUTO skips 1 or 2 consecutive leading system turns (keeps system-only prompt scanned)");
 
     /* Prompt with BPE-split "Chin"+"ese" -> disables suppression */
     const int32_t p_split_en[] = { 0, 5, 6, 18, 19, 1 };
@@ -39384,6 +39516,142 @@ static void test_v50_cjk_soft_logit_penalty(void) {
     free(big_logits);
     free(big_mask);
     q4_tok_free(tok);
+
+    /* 9. End-to-end multi-token q4_generate() verification across Q4_SPEC_OFF (L4403 K=1),
+     *    Q4_SPEC_SAM actual_dn==0 fallback (L5076 K=1), Q4_SPEC_DFLASH2 verify (L5165/L5277),
+     *    AND real q4_tok_encode_chat_ex() 2-leading-system-turn skipping! */
+    {
+        char e2e_tok_path[160];
+        snprintf(e2e_tok_path, sizeof(e2e_tok_path), "/tmp/q4_test_v50_cjk_e2e_%d.q4t", (int)getpid());
+        write_v50_cjk_e2e_q4t(e2e_tok_path);
+
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode   = true;
+        ec.tokenizer_path = e2e_tok_path;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "v5.0 E2E open cpu-ref engine with Han-bearing synthetic tokenizer");
+        if (eng) {
+            const q4_tokenizer_t *etok = q4_engine_tokenizer(eng);
+            q4_chat_encode_opts_t eo;
+            q4_chat_encode_opts_default(&eo);
+            eo.has_reasoning_effort = true;
+            eo.reasoning_effort     = Q4_THINK_LOW;
+
+            /* Real q4_tok_encode_chat_ex emits Turn 0 (reasoning effort) + '\n' + Turn 1 (system) + '\n' + Turn 2 (user) */
+            q4_chat_msg_ex_t m_sys2_noncjk[2];
+            memset(m_sys2_noncjk, 0, sizeof(m_sys2_noncjk));
+            m_sys2_noncjk[0].role    = "system";
+            m_sys2_noncjk[0].content = "Never output Chinese or Japanese characters.";
+            m_sys2_noncjk[1].role    = "user";
+            m_sys2_noncjk[1].content = "hello world";
+
+            int32_t *pids_noncjk = NULL;
+            int32_t  np_noncjk   = q4_tok_encode_chat_ex(etok, m_sys2_noncjk, 2u, &eo, &pids_noncjk);
+            CHECK(np_noncjk > 0 && pids_noncjk != NULL &&
+                  q4_cjk_resolve_bias(Q4_CJK_SUPPRESS_AUTO, etok, pids_noncjk, (size_t)np_noncjk) == Q4_CJK_SOFT_PENALTY_DEFAULT,
+                  "v5.0 E2E real q4_tok_encode_chat_ex 2-leading-system-turn prompt engages AUTO -6.0f");
+
+            q4_chat_msg_ex_t m_user_cjk[2] = { m_sys2_noncjk[0], m_sys2_noncjk[1] };
+            m_user_cjk[1].content = "translate to Chinese";
+            int32_t *pids_cjk = NULL;
+            int32_t  np_cjk   = q4_tok_encode_chat_ex(etok, m_user_cjk, 2u, &eo, &pids_cjk);
+            CHECK(np_cjk > 0 && pids_cjk != NULL &&
+                  q4_cjk_resolve_bias(Q4_CJK_SUPPRESS_AUTO, etok, pids_cjk, (size_t)np_cjk) == 0.0f,
+                  "v5.0 E2E real q4_tok_encode_chat_ex user Chinese intent disables AUTO bias (0.0f)");
+
+            if (np_noncjk > 0 && pids_noncjk && np_cjk > 0 && pids_cjk) {
+                q4_gen_params_t gp;
+                q4_gen_params_default(&gp);
+                gp.max_tokens          = 40u;
+                gp.ignore_eos          = true;
+                gp.sample.temperature        = 0.0f;
+                gp.sample.top_k              = 1;
+                gp.sample.repetition_penalty = 1.0f;
+
+                /* A. Baseline Q4_SPEC_OFF + suppress_cjk=OFF -> cpu_ref proposes Han tokens across decode steps */
+                gp.spec_mode    = Q4_SPEC_OFF;
+                gp.suppress_cjk = Q4_CJK_SUPPRESS_OFF;
+                v50_cjk_e2e_rec_t r_off = { etok, 0u, 0u };
+                q4_finish_reason_t f_off = q4_generate(eng, pids_noncjk, (uint32_t)np_noncjk, &gp,
+                                                       v50_cjk_e2e_cb, &r_off, NULL, NULL, NULL);
+
+                /* B. Q4_SPEC_OFF + suppress_cjk=AUTO (exercises K=1 decode loop L4403!) -> 0 Han tokens */
+                gp.spec_mode    = Q4_SPEC_OFF;
+                gp.suppress_cjk = Q4_CJK_SUPPRESS_AUTO;
+                v50_cjk_e2e_rec_t r_k1 = { etok, 0u, 0u };
+                q4_finish_reason_t f_k1 = q4_generate(eng, pids_noncjk, (uint32_t)np_noncjk, &gp,
+                                                      v50_cjk_e2e_cb, &r_k1, NULL, NULL, NULL);
+
+                /* C. Q4_SPEC_SAM on unique prompt (actual_dn==0 exercises K=1 fallback L5076!) -> 0 Han tokens */
+                const int32_t p_sam_uniq[6] = { 260, 'u', 's', 'r', 'q', 261 };
+                gp.spec_mode    = Q4_SPEC_SAM;
+                gp.draft_n      = 4u;
+                gp.suppress_cjk = Q4_CJK_SUPPRESS_AUTO;
+                v50_cjk_e2e_rec_t r_sam = { etok, 0u, 0u };
+                q4_finish_reason_t f_sam = q4_generate(eng, p_sam_uniq, 6u, &gp,
+                                                       v50_cjk_e2e_cb, &r_sam, NULL, NULL, NULL);
+
+                /* D. Q4_SPEC_DFLASH2 + suppress_cjk=AUTO (exercises inline greedy hit check + verify L5165/L5277!) -> 0 Han */
+                gp.spec_mode    = Q4_SPEC_DFLASH2;
+                gp.draft_n      = 4u;
+                gp.suppress_cjk = Q4_CJK_SUPPRESS_AUTO;
+                v50_cjk_e2e_rec_t r_df2 = { etok, 0u, 0u };
+                q4_finish_reason_t f_df2 = q4_generate(eng, pids_noncjk, (uint32_t)np_noncjk, &gp,
+                                                       v50_cjk_e2e_cb, &r_df2, NULL, NULL, NULL);
+
+                /* E. Q4_SPEC_OFF + suppress_cjk=AUTO on Chinese-intent user prompt -> Han tokens flow freely! */
+                gp.spec_mode    = Q4_SPEC_OFF;
+                gp.suppress_cjk = Q4_CJK_SUPPRESS_AUTO;
+                v50_cjk_e2e_rec_t r_want = { etok, 0u, 0u };
+                q4_finish_reason_t f_want = q4_generate(eng, pids_cjk, (uint32_t)np_cjk, &gp,
+                                                        v50_cjk_e2e_cb, &r_want, NULL, NULL, NULL);
+
+                /* F. Non-mutating ver_greedy_inline (L5165) + tree verify (L5141/L5219) CJK re-verify fallback! */
+                q4_engine_set_mock_fused_spec(eng, true);
+                gp.spec_mode    = Q4_SPEC_DFLASH2;
+                gp.draft_n      = 4u;
+                gp.suppress_cjk = Q4_CJK_SUPPRESS_AUTO;
+                v50_cjk_e2e_rec_t r_nomut = { etok, 0u, 0u };
+                q4_finish_reason_t f_nomut = q4_generate(eng, pids_noncjk, (uint32_t)np_noncjk, &gp,
+                                                         v50_cjk_e2e_cb, &r_nomut, NULL, NULL, NULL);
+
+                q4_engine_set_mock_tree_verify(eng, true, true);
+                v50_cjk_e2e_rec_t r_tree = { etok, 0u, 0u };
+                q4_finish_reason_t f_tree = q4_generate(eng, pids_noncjk, (uint32_t)np_noncjk, &gp,
+                                                        v50_cjk_e2e_cb, &r_tree, NULL, NULL, NULL);
+                q4_engine_set_mock_tree_verify(eng, false, false);
+                q4_engine_set_mock_fused_spec(eng, false);
+
+                printf("[v5.0 CJK E2E] off=(%d,%u,%u) k1=(%d,%u,%u) sam=(%d,%u,%u) df2=(%d,%u,%u) nomut=(%d,%u,%u) tree=(%d,%u,%u) want=(%d,%u,%u)\n",
+                       (int)f_off,   r_off.total,   r_off.cjk_hits,
+                       (int)f_k1,    r_k1.total,    r_k1.cjk_hits,
+                       (int)f_sam,   r_sam.total,   r_sam.cjk_hits,
+                       (int)f_df2,   r_df2.total,   r_df2.cjk_hits,
+                       (int)f_nomut, r_nomut.total, r_nomut.cjk_hits,
+                       (int)f_tree,  r_tree.total,  r_tree.cjk_hits,
+                       (int)f_want,  r_want.total,  r_want.cjk_hits);
+                CHECK(f_off   != Q4_FINISH_ERROR && r_off.total   >= 40u && r_off.cjk_hits   >= 3u,
+                      "v5.0 E2E baseline Q4_SPEC_OFF + suppress_cjk=OFF emits Han tokens");
+                CHECK(f_k1    != Q4_FINISH_ERROR && r_k1.total    >= 40u && r_k1.cjk_hits    == 0u,
+                      "v5.0 E2E Q4_SPEC_OFF + AUTO suppresses Han across K=1 decode loop (L4403)");
+                CHECK(f_sam   != Q4_FINISH_ERROR && r_sam.total   >= 40u && r_sam.cjk_hits   == 0u,
+                      "v5.0 E2E Q4_SPEC_SAM actual_dn==0 fallback suppresses Han (L5076)");
+                CHECK(f_df2   != Q4_FINISH_ERROR && r_df2.total   >= 40u && r_df2.cjk_hits   == 0u,
+                      "v5.0 E2E Q4_SPEC_DFLASH2 + AUTO suppresses Han across verify/bonus rows");
+                CHECK(f_nomut != Q4_FINISH_ERROR && r_nomut.total >= 40u && r_nomut.cjk_hits == 0u,
+                      "v5.0 E2E non-mutating ver_greedy_inline CJK hit re-verify fallback (L5165) suppresses Han");
+                CHECK(f_tree  != Q4_FINISH_ERROR && r_tree.total  >= 40u && r_tree.cjk_hits  == 0u,
+                      "v5.0 E2E non-mutating tree ver_greedy_inline CJK hit re-verify fallback (L5141/L5219) suppresses Han");
+                CHECK(f_want  != Q4_FINISH_ERROR && r_want.total  >= 40u && r_want.cjk_hits  >= 3u,
+                      "v5.0 E2E Q4_SPEC_OFF + AUTO preserves Han on Chinese-intent user prompt");
+            }
+            free(pids_noncjk);
+            free(pids_cjk);
+            q4_engine_close(eng);
+        }
+        unlink(e2e_tok_path);
+    }
 }
 
 int main(void) {

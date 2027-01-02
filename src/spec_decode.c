@@ -3365,10 +3365,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     /* v5.0: Resolve host-only CJK soft/hard suppression once per turn (0% DSP overhead) */
     uint32_t cjk_tok_count = 0u;
     const uint64_t *cjk_mask = tok ? q4_tok_cjk_mask(tok, &cjk_tok_count) : NULL;
-    const float cjk_bias = (cjk_mask && cjk_tok_count > 0u)
+    const uint32_t cjk_tok_v = tok ? q4_tok_vocab_size(tok) : 0u;
+    const uint32_t cjk_vocab = (cjk_tok_v < vocab) ? cjk_tok_v : vocab;
+    const float cjk_bias = (cjk_mask && cjk_tok_count > 0u && cjk_vocab > 0u)
                          ? q4_cjk_resolve_bias(gp.suppress_cjk, tok, prompt_ids, n_prompt)
                          : 0.0f;
-    const bool cjk_active = (cjk_mask != NULL && cjk_bias < 0.0f);
+    const bool cjk_active = (cjk_mask != NULL && cjk_vocab > 0u && cjk_bias < 0.0f);
 
     const bool k1_greedy_inline = (fsm == NULL) && !cjk_active &&
                                   q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, 1u);
@@ -3784,7 +3786,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                   think_eos_ids, n_think_eos, think_close_id,
                                   think_toks, gp.thinking_budget,
                                   gp.think_soft_landing_window, last_think_sent_end);
-        if (cjk_active) q4_sampler_apply_cjk_bias(target_logits, vocab, cjk_mask, cjk_bias);
+        if (cjk_active) q4_sampler_apply_cjk_bias(target_logits, cjk_vocab, cjk_mask, cjk_bias);
         cur_tok = spec_sample_row_fsm(fsm, target_logits, vocab, &gp.sample, hist, hist_len, &rng, greedy);
     }
     spec_steps = 1;
@@ -4400,6 +4402,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                           think_eos_ids, n_think_eos, think_close_id,
                                           think_toks, gp.thinking_budget,
                                           gp.think_soft_landing_window, last_think_sent_end);
+                if (cjk_active) q4_sampler_apply_cjk_bias(target_logits, cjk_vocab, cjk_mask, cjk_bias);
                 cur_tok = spec_sample_row_fsm(fsm, target_logits, vocab, &gp.sample, hist, hist_len, &rng, greedy);
             }
             EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
@@ -5073,6 +5076,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                           think_eos_ids, n_think_eos, think_close_id,
                                           think_toks, gp.thinking_budget,
                                           gp.think_soft_landing_window, last_think_sent_end);
+                if (cjk_active) q4_sampler_apply_cjk_bias(target_logits, cjk_vocab, cjk_mask, cjk_bias);
                 cur_tok = spec_sample_row_fsm(fsm, target_logits, vocab, &gp.sample, hist, hist_len, &rng, greedy);
             }
             EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
@@ -5218,7 +5222,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (tree_use_logits) {
                 if (cjk_active) {
                     for (uint32_t ti = 0u; ti < K; ti++) {
-                        q4_sampler_apply_cjk_bias(target_logits + (size_t)ti * vocab, vocab, cjk_mask, cjk_bias);
+                        q4_sampler_apply_cjk_bias(target_logits + (size_t)ti * vocab, cjk_vocab, cjk_mask, cjk_bias);
                     }
                 }
                 tw_rc = q4_tree_extract_winning_path_logits_ex(&step_tree, target_logits, vocab,
@@ -5274,7 +5278,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (ver_in_think && gp.think_eos_ban) {
                         q4_sampler_apply_think_eos_ban(trow, vocab, true, true, think_eos_ids, n_think_eos);
                     }
-                    if (cjk_active) q4_sampler_apply_cjk_bias(trow, vocab, cjk_mask, cjk_bias);
+                    if (cjk_active) q4_sampler_apply_cjk_bias(trow, cjk_vocab, cjk_mask, cjk_bias);
                     int32_t targ = spec_sample_row_fsm(fsm, trow, vocab, &gp.sample, hist, hist_len + d, &rng, true);
                     if (targ == drafts[d]) {
                         accepted++;
@@ -5290,7 +5294,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (ver_in_think && gp.think_eos_ban) {
                         q4_sampler_apply_think_eos_ban(trow, vocab, true, true, think_eos_ids, n_think_eos);
                     }
-                    if (cjk_active) q4_sampler_apply_cjk_bias(trow, vocab, cjk_mask, cjk_bias);
+                    if (cjk_active) q4_sampler_apply_cjk_bias(trow, cjk_vocab, cjk_mask, cjk_bias);
                     const bool is_grammar_ov = (d < 32u) && ((grammar_ov_mask & (1u << d)) != 0u);
                     const bool has_draft_dist = (!used_ngram && !used_tier0 &&
                                                  !is_grammar_ov);
@@ -5351,7 +5355,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (ver_in_think && gp.think_eos_ban) {
                         q4_sampler_apply_think_eos_ban(bonus_row, vocab, true, true, think_eos_ids, n_think_eos);
                     }
-                    if (cjk_active) q4_sampler_apply_cjk_bias(bonus_row, vocab, cjk_mask, cjk_bias);
+                    if (cjk_active) q4_sampler_apply_cjk_bias(bonus_row, cjk_vocab, cjk_mask, cjk_bias);
                     next_tok = spec_sample_row_fsm(fsm, bonus_row, vocab, &gp.sample,
                                                    hist, hist_len + actual_dn, &rng, greedy);
                 }

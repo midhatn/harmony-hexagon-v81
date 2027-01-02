@@ -1411,21 +1411,45 @@ void q4_sampler_apply_cjk_bias(float *logits,
                                const uint64_t *cjk_mask,
                                float bias) {
     if (!logits || vocab == 0u || !cjk_mask || isnan(bias) || bias >= 0.0f) return;
-    const bool hard_ban = (isinf(bias) && bias < 0.0f) || (bias <= -1e20f);
-    const size_t n_words = (vocab + 63u) >> 6u;
-    for (size_t wi = 0u; wi < n_words; wi++) {
-        uint64_t w = cjk_mask[wi];
-        if (!w) continue;
-        const size_t base = wi << 6u;
-        while (w != 0ULL) {
-            const uint32_t bit = (uint32_t)__builtin_ctzll(w);
-            w &= (w - 1ULL);
-            const size_t id = base | (size_t)bit;
-            if (id >= vocab) break;
-            if (hard_ban) {
-                logits[id] = -1e30f;
-            } else if (isfinite(logits[id])) {
-                logits[id] += bias;
+    const bool hard_ban     = (isinf(bias) && bias < 0.0f) || (bias <= -1e20f);
+    const size_t full_words = vocab >> 6u;
+    const uint32_t tail_bits = (uint32_t)(vocab & 63u);
+
+    if (hard_ban) {
+        for (size_t wi = 0u; wi < full_words; wi++) {
+            uint64_t w = cjk_mask[wi];
+            if (!w) continue;
+            float * restrict row = logits + (wi << 6u);
+            do {
+                row[(uint32_t)__builtin_ctzll(w)] = -1e30f;
+                w &= (w - 1ULL);
+            } while (w != 0ULL);
+        }
+        if (tail_bits != 0u) {
+            uint64_t w = cjk_mask[full_words] & ((1ULL << tail_bits) - 1ULL);
+            float * restrict row = logits + (full_words << 6u);
+            while (w != 0ULL) {
+                row[(uint32_t)__builtin_ctzll(w)] = -1e30f;
+                w &= (w - 1ULL);
+            }
+        }
+    } else {
+        /* IEEE-754 finite bias preserves -INF, +INF, and NaN naturally with zero inner branches. */
+        for (size_t wi = 0u; wi < full_words; wi++) {
+            uint64_t w = cjk_mask[wi];
+            if (!w) continue;
+            float * restrict row = logits + (wi << 6u);
+            do {
+                row[(uint32_t)__builtin_ctzll(w)] += bias;
+                w &= (w - 1ULL);
+            } while (w != 0ULL);
+        }
+        if (tail_bits != 0u) {
+            uint64_t w = cjk_mask[full_words] & ((1ULL << tail_bits) - 1ULL);
+            float * restrict row = logits + (full_words << 6u);
+            while (w != 0ULL) {
+                row[(uint32_t)__builtin_ctzll(w)] += bias;
+                w &= (w - 1ULL);
             }
         }
     }
