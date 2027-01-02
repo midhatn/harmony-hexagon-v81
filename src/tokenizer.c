@@ -328,6 +328,9 @@ struct q4_tokenizer {
     uint64_t         special_first_mask[4]; /* 256-bit O(1) lead-byte bitmap */
     bool             special_single_lead;
     uint8_t          special_lead_byte;
+
+    uint64_t        *cjk_mask;  /* Precomputed 1-bit-per-token Han ideograph bitmask (31.04 KiB @ 248K) */
+    uint32_t         cjk_count; /* Number of non-special tokens containing a Han ideograph */
 };
 
 static int32_t vtab_find(const q4_tokenizer_t *tok, const uint8_t *p, size_t len) {
@@ -422,7 +425,28 @@ void q4_tok_free(q4_tokenizer_t *tok) {
     free(tok->vtab);
     free(tok->mtab);
     free(tok->specials);
+    free(tok->cjk_mask);
     free(tok);
+}
+
+static inline bool q4_cp_is_han(uint32_t cp) {
+    return (cp >= 0x3400u && cp <= 0x4DBFu)  || /* CJK Unified Ideographs Extension A */
+           (cp >= 0x4E00u && cp <= 0x9FFFu)  || /* CJK Unified Ideographs */
+           (cp >= 0xF900u && cp <= 0xFAFFu)  || /* CJK Compatibility Ideographs */
+           (cp >= 0x20000u && cp <= 0x323AFu);  /* CJK Unified Ideographs Ext B-H + Compat Supp */
+}
+
+static bool piece_contains_han(const uint8_t *p, size_t len) {
+    if (!p || len < 3u) return false;
+    size_t i = 0u;
+    while (i < len) {
+        uint32_t cp = 0u;
+        size_t adv = utf8_decode_one(p + i, len - i, &cp);
+        if (adv == 0u) break;
+        if (q4_cp_is_han(cp)) return true;
+        i += adv;
+    }
+    return false;
 }
 
 static int tok_finalize_tables(q4_tokenizer_t *tok) {
@@ -465,6 +489,31 @@ static int tok_finalize_tables(q4_tokenizer_t *tok) {
         tok->special_single_lead = all_same;
         tok->special_lead_byte   = first_lead;
         qsort(tok->specials, sp_count, sizeof(special_entry_t), cmp_special_desc);
+    }
+
+    /* Precompute 1-bit-per-token Han ideograph bitmask once at tokenizer load (31.04 KiB @ 248K). */
+    free(tok->cjk_mask);
+    tok->cjk_mask  = NULL;
+    tok->cjk_count = 0u;
+    if (tok->vocab_size > 0u) {
+        const size_t n_words = ((size_t)tok->vocab_size + 63u) >> 6u;
+        uint64_t *cm = (uint64_t *)calloc(n_words, sizeof(uint64_t));
+        if (!cm) return -1;
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < tok->vocab_size; i++) {
+            if (tok->is_special[i] || tok->piece_len[i] < 3u) continue;
+            const uint8_t *p = tok->blob + tok->piece_off[i];
+            if (piece_contains_han(p, (size_t)tok->piece_len[i])) {
+                cm[i >> 6u] |= (1ULL << (i & 63u));
+                cnt++;
+            }
+        }
+        if (cnt > 0u) {
+            tok->cjk_mask  = cm;
+            tok->cjk_count = cnt;
+        } else {
+            free(cm);
+        }
     }
     return 0;
 }
@@ -802,6 +851,381 @@ q4_tokenizer_t *q4_tok_create_dummy(uint32_t vocab_size) {
     tok->blob_size = pos;
     if (tok_finalize_tables(tok) != 0) { q4_tok_free(tok); return NULL; }
     return tok;
+}
+
+q4_tokenizer_t *q4_tok_create_test_vocab(const char *const *pieces,
+                                         const uint8_t *is_special,
+                                         uint32_t vocab_size) {
+    if (!pieces || vocab_size == 0u || vocab_size > 1048576u) return NULL;
+    q4_tokenizer_t *tok = (q4_tokenizer_t *)calloc(1, sizeof(*tok));
+    if (!tok) return NULL;
+    tok->vocab_size      = vocab_size;
+    tok->bos_id          = -1;
+    tok->eos_id          = -1;
+    tok->eot_id          = -1;
+    tok->im_start_id     = -1;
+    tok->im_end_id       = -1;
+    tok->think_open_id   = -1;
+    tok->think_close_id  = -1;
+    tok->vision_start_id = -1;
+    tok->vision_end_id   = -1;
+    tok->image_pad_id    = -1;
+    tok->video_pad_id    = -1;
+    tok->tool_open_id    = -1;
+    tok->tool_close_id   = -1;
+
+    size_t total = 1u;
+    for (uint32_t i = 0u; i < vocab_size; i++) {
+        size_t l = pieces[i] ? strlen(pieces[i]) : 0u;
+        if (l > 65535u || total > ((size_t)1u << 28u) - l) { q4_tok_free(tok); return NULL; }
+        total += l;
+    }
+    tok->piece_off  = (uint32_t *)calloc(vocab_size, sizeof(uint32_t));
+    tok->piece_len  = (uint16_t *)calloc(vocab_size, sizeof(uint16_t));
+    tok->is_special = (uint8_t *)calloc(vocab_size, sizeof(uint8_t));
+    tok->blob       = (uint8_t *)malloc(total);
+    if (!tok->piece_off || !tok->piece_len || !tok->is_special || !tok->blob) {
+        q4_tok_free(tok);
+        return NULL;
+    }
+    size_t pos = 0u;
+    for (uint32_t i = 0u; i < vocab_size; i++) {
+        const char *s = pieces[i];
+        size_t l = s ? strlen(s) : 0u;
+        tok->piece_off[i]  = (uint32_t)pos;
+        tok->piece_len[i]  = (uint16_t)l;
+        tok->is_special[i] = is_special ? (is_special[i] ? 1u : 0u) : 0u;
+        if (l > 0u) {
+            memcpy(tok->blob + pos, s, l);
+            pos += l;
+        }
+        if (tok->is_special[i] && s) {
+            if (strcmp(s, "<|im_start|>") == 0) tok->im_start_id = (int32_t)i;
+            else if (strcmp(s, "<|im_end|>") == 0) { tok->im_end_id = (int32_t)i; tok->eos_id = (int32_t)i; }
+            else if (strcmp(s, "<|endoftext|>") == 0) { tok->eot_id = (int32_t)i; tok->bos_id = (int32_t)i; }
+            else if (strcmp(s, "<think>") == 0) tok->think_open_id = (int32_t)i;
+            else if (strcmp(s, "</think>") == 0) tok->think_close_id = (int32_t)i;
+        }
+    }
+    tok->blob_size = pos;
+    if (tok_finalize_tables(tok) != 0) { q4_tok_free(tok); return NULL; }
+    return tok;
+}
+
+const uint64_t *q4_tok_cjk_mask(const q4_tokenizer_t *tok, uint32_t *out_cjk_count) {
+    if (out_cjk_count) *out_cjk_count = tok ? tok->cjk_count : 0u;
+    return tok ? tok->cjk_mask : NULL;
+}
+
+bool q4_tok_is_cjk(const q4_tokenizer_t *tok, int32_t id) {
+    if (!tok || !tok->cjk_mask || id < 0 || (uint32_t)id >= tok->vocab_size) return false;
+    const uint32_t uid = (uint32_t)id;
+    return ((tok->cjk_mask[uid >> 6u] >> (uid & 63u)) & 1ULL) != 0ULL;
+}
+
+/* Streaming zero-allocation Han + Chinese/Japanese intent keyword scanner.
+ * Matches:
+ *   - Any Han ideograph codepoint (U+3400..U+4DBF, U+4E00..U+9FFF, U+F900..U+FAFF, U+20000..U+323AF)
+ *   - Case-insensitive ASCII word-start keywords: chinese, mandarin, japanese, kanji, hanzi
+ *   - Arabic intent stems with strict word-start / valid Arabic proclitic boundary
+ *     (diacritic/tatweel-insensitive): صيني, الصين, للصين, يابان, اليابان */
+typedef struct cjk_intent_scan {
+    char     en_buf[16];
+    uint32_t en_len;
+    uint32_t ar_buf[16];
+    uint32_t ar_len;
+    bool     ar_word_overflow;
+    uint8_t  utf8_carry[4];
+    uint32_t carry_len;
+    bool     matched;
+} cjk_intent_scan_t;
+
+static void cjk_scan_init(cjk_intent_scan_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->en_buf[0] = ' ';
+    st->en_len    = 1u;
+}
+
+static bool cjk_en_ends_with(const cjk_intent_scan_t *st, const char *kw, uint32_t kw_len) {
+    /* Requires leading non-letter sentinel ' ' right before kw */
+    if (st->en_len < kw_len + 1u) return false;
+    const uint32_t off = st->en_len - kw_len;
+    if (st->en_buf[off - 1u] != ' ') return false;
+    return memcmp(st->en_buf + off, kw, kw_len) == 0;
+}
+
+static bool cjk_ar_is_conj(uint32_t c) {
+    return (c == 0x0648u /* و */ || c == 0x0641u /* ف */);
+}
+
+static bool cjk_ar_is_prep(uint32_t c) {
+    return (c == 0x0628u /* ب */ || c == 0x0643u /* ك */);
+}
+
+static bool cjk_ar_is_single_proclitic(uint32_t c) {
+    return cjk_ar_is_conj(c) || cjk_ar_is_prep(c) || c == 0x0644u /* ل */;
+}
+
+/* Validate Arabic word-start proclitics preceding an intent stem so common Arabic verbs
+ * ending in ـصيني (e.g. يوصيني / توصيني / أوصيني / يعصيني / يحصيني / يقصيني) never false-positive.
+ * prefix_kind:
+ *   0 = bare stem (صيني / يابان): "", [و/ف/ب/ل/ك], ال, لل, [و/ف/ب/ك]+ال, [و/ف]+لل, [و/ف]+[ب/ك]+ال
+ *   1 = al-stem   (الصين):        "", [و/ف/ب/ك], [و/ف]+[ب/ك]
+ *   2 = lil-stem  (للصين):        "", [و/ف] */
+static bool cjk_ar_valid_prefix(const uint32_t *p, uint32_t plen, int prefix_kind) {
+    if (plen == 0u) return true;
+    if (prefix_kind == 2) {
+        return (plen == 1u && cjk_ar_is_conj(p[0]));
+    }
+    if (prefix_kind == 1) {
+        if (plen == 1u) return cjk_ar_is_conj(p[0]) || cjk_ar_is_prep(p[0]);
+        if (plen == 2u) return cjk_ar_is_conj(p[0]) && cjk_ar_is_prep(p[1]);
+        return false;
+    }
+    if (plen == 1u) return cjk_ar_is_single_proclitic(p[0]);
+    if (plen == 2u) {
+        return (p[0] == 0x0627u && p[1] == 0x0644u) || /* ال */
+               (p[0] == 0x0644u && p[1] == 0x0644u);   /* لل */
+    }
+    if (plen == 3u) {
+        if ((cjk_ar_is_conj(p[0]) || cjk_ar_is_prep(p[0])) &&
+            p[1] == 0x0627u && p[2] == 0x0644u) return true; /* [و/ف/ب/ك]+ال */
+        if (cjk_ar_is_conj(p[0]) && p[1] == 0x0644u && p[2] == 0x0644u) return true; /* [و/ف]+لل */
+        return false;
+    }
+    if (plen == 4u) {
+        return cjk_ar_is_conj(p[0]) && cjk_ar_is_prep(p[1]) &&
+               p[2] == 0x0627u && p[3] == 0x0644u; /* [و/ف]+[ب/ك]+ال */
+    }
+    return false;
+}
+
+static bool cjk_ar_matches_stem(const cjk_intent_scan_t *st,
+                                const uint32_t *seq, uint32_t n,
+                                int prefix_kind) {
+    if (st->ar_word_overflow || st->ar_len < n) return false;
+    const uint32_t off = st->ar_len - n;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (st->ar_buf[off + i] != seq[i]) return false;
+    }
+    return cjk_ar_valid_prefix(st->ar_buf, off, prefix_kind);
+}
+
+static bool cjk_ar_is_letter(uint32_t cp) {
+    return (cp >= 0x0621u && cp <= 0x063Au) ||
+           (cp >= 0x0641u && cp <= 0x064Au) ||
+           (cp >= 0x0671u && cp <= 0x06D3u);
+}
+
+static void cjk_scan_push_cp(cjk_intent_scan_t *st, uint32_t cp) {
+    if (st->matched) return;
+    if (q4_cp_is_han(cp)) {
+        st->matched = true;
+        return;
+    }
+
+    /* 1. ASCII English keyword stream */
+    char ec = ' ';
+    if (cp >= 'A' && cp <= 'Z') ec = (char)(cp + ('a' - 'A'));
+    else if (cp >= 'a' && cp <= 'z') ec = (char)cp;
+
+    if (ec == ' ') {
+        /* Keep single sentinel space */
+        st->en_buf[0] = ' ';
+        st->en_len    = 1u;
+    } else {
+        if (st->en_len >= sizeof(st->en_buf)) {
+            memmove(st->en_buf, st->en_buf + 1u, sizeof(st->en_buf) - 1u);
+            st->en_len = (uint32_t)(sizeof(st->en_buf) - 1u);
+        }
+        st->en_buf[st->en_len++] = ec;
+        if (cjk_en_ends_with(st, "chinese",  7u) ||
+            cjk_en_ends_with(st, "mandarin", 8u) ||
+            cjk_en_ends_with(st, "japanese", 8u) ||
+            cjk_en_ends_with(st, "kanji",    5u) ||
+            cjk_en_ends_with(st, "hanzi",    5u)) {
+            st->matched = true;
+            return;
+        }
+    }
+
+    /* 2. Arabic intent stem stream (ignore tashkeel/tatweel, normalize alif/alif-maqsura) */
+    if (cp == 0x0640u || (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u) {
+        return; /* ignore Arabic tatweel & diacritics inside words */
+    }
+    if (cjk_ar_is_letter(cp)) {
+        uint32_t norm = cp;
+        if (norm == 0x0622u || norm == 0x0623u || norm == 0x0625u || norm == 0x0671u) norm = 0x0627u;
+        else if (norm == 0x0649u) norm = 0x064Au;
+        if (st->ar_len < 16u) {
+            st->ar_buf[st->ar_len++] = norm;
+        } else {
+            st->ar_word_overflow = true;
+        }
+
+        static const uint32_t k_sini[4]   = { 0x0635u, 0x064Au, 0x0646u, 0x064Au };          /* صيني */
+        static const uint32_t k_alsin[5]  = { 0x0627u, 0x0644u, 0x0635u, 0x064Au, 0x0646u }; /* الصين */
+        static const uint32_t k_lilsin[5] = { 0x0644u, 0x0644u, 0x0635u, 0x064Au, 0x0646u }; /* للصين */
+        static const uint32_t k_yaban[5]  = { 0x064Au, 0x0627u, 0x0628u, 0x0627u, 0x0646u }; /* يابان / اليابان */
+        if (cjk_ar_matches_stem(st, k_sini,   4u, 0) ||
+            cjk_ar_matches_stem(st, k_alsin,  5u, 1) ||
+            cjk_ar_matches_stem(st, k_lilsin, 5u, 2) ||
+            cjk_ar_matches_stem(st, k_yaban,  5u, 0)) {
+            st->matched = true;
+            return;
+        }
+    } else {
+        st->ar_len           = 0u;
+        st->ar_word_overflow = false;
+    }
+}
+
+static uint32_t cjk_utf8_expected_len(uint8_t c0) {
+    if (c0 < 0x80u) return 1u;
+    if ((c0 & 0xE0u) == 0xC0u) return 2u;
+    if ((c0 & 0xF0u) == 0xE0u) return 3u;
+    if ((c0 & 0xF8u) == 0xF0u) return 4u;
+    return 1u;
+}
+
+static void cjk_scan_feed(cjk_intent_scan_t *st, const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0u || st->matched) return;
+    size_t i = 0u;
+    while (i < len && !st->matched) {
+        if (st->carry_len > 0u) {
+            uint32_t need = cjk_utf8_expected_len(st->utf8_carry[0]);
+            if (need <= 1u || need > 4u) {
+                st->carry_len = 0u;
+                continue;
+            }
+            while (st->carry_len < need && i < len) {
+                if ((bytes[i] & 0xC0u) != 0x80u) break;
+                st->utf8_carry[st->carry_len++] = bytes[i++];
+            }
+            if (st->carry_len == need) {
+                uint32_t cp = 0u;
+                (void)utf8_decode_one(st->utf8_carry, st->carry_len, &cp);
+                st->carry_len = 0u;
+                cjk_scan_push_cp(st, cp);
+            } else if (i < len) {
+                /* Interrupted incomplete sequence -> reset carry and re-process bytes[i] */
+                st->carry_len = 0u;
+                cjk_scan_push_cp(st, 0xFFFDu);
+            }
+            continue;
+        }
+        uint32_t need = cjk_utf8_expected_len(bytes[i]);
+        if (need > 1u && (len - i) < need) {
+            size_t rem = len - i;
+            memcpy(st->utf8_carry, bytes + i, rem);
+            st->carry_len = (uint32_t)rem;
+            break;
+        }
+        uint32_t cp = 0u;
+        size_t adv = utf8_decode_one(bytes + i, len - i, &cp);
+        if (adv == 0u) break;
+        cjk_scan_push_cp(st, cp);
+        i += adv;
+    }
+}
+
+bool q4_cjk_text_wants_cjk(const char *utf8, size_t len) {
+    if (!utf8 || len == 0u) return false;
+    cjk_intent_scan_t st;
+    cjk_scan_init(&st);
+    cjk_scan_feed(&st, (const uint8_t *)utf8, len);
+    return st.matched;
+}
+
+static bool cjk_tok_is_ascii_ws(const q4_tokenizer_t *tok, int32_t id) {
+    if (id < 0 || (uint32_t)id >= tok->vocab_size) return false;
+    if (tok->is_special[id]) return false;
+    const uint8_t *p = NULL;
+    size_t pl = q4_tok_piece(tok, id, &p);
+    if (!p || pl == 0u) return false;
+    for (size_t i = 0u; i < pl; i++) {
+        uint8_t c = p[i];
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t') return false;
+    }
+    return true;
+}
+
+bool q4_cjk_prompt_wants_cjk(const q4_tokenizer_t *tok,
+                             const int32_t *prompt_ids,
+                             size_t n_prompt) {
+    if (!tok || !prompt_ids || n_prompt == 0u) return false;
+
+    /* Skip ALL consecutive leading <|im_start|>system / <|im_start|>developer turns
+     * (e.g. Qwen4's mandatory Turn 0 reasoning-effort header AND Turn 1 app system prompt)
+     * so system instructions mentioning languages never defeat user-turn auto-detection,
+     * advancing start_idx ONLY when non-whitespace tokens follow <|im_end|>. */
+    size_t start_idx = 0u;
+    if (tok->im_start_id >= 0 && tok->im_end_id >= 0) {
+        size_t cur = 0u;
+        while (cur < n_prompt) {
+            while (cur < n_prompt && cjk_tok_is_ascii_ws(tok, prompt_ids[cur])) cur++;
+            if (cur >= n_prompt || prompt_ids[cur] != tok->im_start_id) break;
+
+            char role_buf[16];
+            size_t role_len = 0u;
+            for (size_t j = cur + 1u; j < n_prompt && role_len < 12u; j++) {
+                if (prompt_ids[j] == tok->im_end_id || prompt_ids[j] == tok->im_start_id) break;
+                const uint8_t *p = NULL;
+                size_t pl = q4_tok_piece(tok, prompt_ids[j], &p);
+                if (!p || pl == 0u) continue;
+                size_t cp_n = (pl < (sizeof(role_buf) - 1u - role_len))
+                            ? pl : (sizeof(role_buf) - 1u - role_len);
+                memcpy(role_buf + role_len, p, cp_n);
+                role_len += cp_n;
+            }
+            role_buf[role_len] = '\0';
+
+            bool is_sys_role = false;
+            if (role_len >= 6u && memcmp(role_buf, "system", 6u) == 0 &&
+                (role_len == 6u || role_buf[6] == '\n' || role_buf[6] == '\r' || role_buf[6] == ' ')) {
+                is_sys_role = true;
+            } else if (role_len >= 9u && memcmp(role_buf, "developer", 9u) == 0 &&
+                       (role_len == 9u || role_buf[9] == '\n' || role_buf[9] == '\r' || role_buf[9] == ' ')) {
+                is_sys_role = true;
+            }
+            if (!is_sys_role) break;
+
+            size_t end_idx = n_prompt;
+            for (size_t j = cur + 1u; j < n_prompt; j++) {
+                if (prompt_ids[j] == tok->im_end_id) {
+                    end_idx = j;
+                    break;
+                }
+            }
+            if (end_idx >= n_prompt) break;
+
+            size_t next_non_ws = end_idx + 1u;
+            while (next_non_ws < n_prompt && cjk_tok_is_ascii_ws(tok, prompt_ids[next_non_ws])) {
+                next_non_ws++;
+            }
+            if (next_non_ws >= n_prompt) break;
+
+            start_idx = next_non_ws;
+            cur       = next_non_ws;
+        }
+    }
+
+    cjk_intent_scan_t st;
+    cjk_scan_init(&st);
+    for (size_t i = start_idx; i < n_prompt && !st.matched; i++) {
+        int32_t id = prompt_ids[i];
+        if (id < 0 || (uint32_t)id >= tok->vocab_size) continue;
+        if (tok->is_special[id]) {
+            /* Special token boundary resets partial word/carry state */
+            st.carry_len = 0u;
+            cjk_scan_push_cp(&st, ' ');
+            continue;
+        }
+        const uint8_t *p = NULL;
+        size_t pl = q4_tok_piece(tok, id, &p);
+        if (p && pl > 0u) cjk_scan_feed(&st, p, pl);
+    }
+    return st.matched;
 }
 
 uint32_t q4_tok_vocab_size(const q4_tokenizer_t *tok) {

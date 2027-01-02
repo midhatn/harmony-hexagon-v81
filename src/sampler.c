@@ -1365,3 +1365,92 @@ float q4_sampler_apply_think_soft_landing(float *logits, size_t vocab,
     }
     return bias;
 }
+
+/* ============================================================================
+ * Harmony v5.0: Host-only CJK Soft/Hard Logit Suppression
+ *   - 0% DSP overhead (DSP skeletons untouched, FR-Spec band pruning preserved)
+ *   - Soft default (-6.0f) kills stray CJK leakage while still allowing high-margin
+ *     deliberate translations; AUTO turns off completely when prompt has Han chars
+ *     or Chinese/Japanese intent keywords.
+ * ============================================================================ */
+const char *q4_cjk_suppress_mode_to_str(q4_cjk_suppress_mode_t m) {
+    switch (m) {
+        case Q4_CJK_SUPPRESS_AUTO: return "auto";
+        case Q4_CJK_SUPPRESS_SOFT: return "soft";
+        case Q4_CJK_SUPPRESS_HARD: return "hard";
+        case Q4_CJK_SUPPRESS_OFF:  return "off";
+        default:                   return "auto";
+    }
+}
+
+bool q4_cjk_suppress_mode_from_str(const char *s, q4_cjk_suppress_mode_t *out) {
+    if (!s || !out) return false;
+    if (strcmp(s, "auto") == 0) { *out = Q4_CJK_SUPPRESS_AUTO; return true; }
+    if (strcmp(s, "soft") == 0) { *out = Q4_CJK_SUPPRESS_SOFT; return true; }
+    if (strcmp(s, "hard") == 0) { *out = Q4_CJK_SUPPRESS_HARD; return true; }
+    if (strcmp(s, "off")  == 0) { *out = Q4_CJK_SUPPRESS_OFF;  return true; }
+    return false;
+}
+
+float q4_cjk_resolve_bias(q4_cjk_suppress_mode_t mode,
+                          const q4_tokenizer_t *tok,
+                          const int32_t *prompt_ids,
+                          size_t n_prompt) {
+    if (mode == Q4_CJK_SUPPRESS_OFF) return 0.0f;
+    uint32_t cjk_cnt = 0u;
+    if (!tok || !q4_tok_cjk_mask(tok, &cjk_cnt) || cjk_cnt == 0u) return 0.0f;
+    if (mode == Q4_CJK_SUPPRESS_HARD) return -INFINITY;
+    if (mode == Q4_CJK_SUPPRESS_SOFT) return Q4_CJK_SOFT_PENALTY_DEFAULT;
+    /* Q4_CJK_SUPPRESS_AUTO */
+    if (q4_cjk_prompt_wants_cjk(tok, prompt_ids, n_prompt)) return 0.0f;
+    return Q4_CJK_SOFT_PENALTY_DEFAULT;
+}
+
+void q4_sampler_apply_cjk_bias(float *logits,
+                               size_t vocab,
+                               const uint64_t *cjk_mask,
+                               float bias) {
+    if (!logits || vocab == 0u || !cjk_mask || isnan(bias) || bias >= 0.0f) return;
+    const bool hard_ban     = (isinf(bias) && bias < 0.0f) || (bias <= -1e20f);
+    const size_t full_words = vocab >> 6u;
+    const uint32_t tail_bits = (uint32_t)(vocab & 63u);
+
+    if (hard_ban) {
+        for (size_t wi = 0u; wi < full_words; wi++) {
+            uint64_t w = cjk_mask[wi];
+            if (!w) continue;
+            float * restrict row = logits + (wi << 6u);
+            do {
+                row[(uint32_t)__builtin_ctzll(w)] = -1e30f;
+                w &= (w - 1ULL);
+            } while (w != 0ULL);
+        }
+        if (tail_bits != 0u) {
+            uint64_t w = cjk_mask[full_words] & ((1ULL << tail_bits) - 1ULL);
+            float * restrict row = logits + (full_words << 6u);
+            while (w != 0ULL) {
+                row[(uint32_t)__builtin_ctzll(w)] = -1e30f;
+                w &= (w - 1ULL);
+            }
+        }
+    } else {
+        /* IEEE-754 finite bias preserves -INF, +INF, and NaN naturally with zero inner branches. */
+        for (size_t wi = 0u; wi < full_words; wi++) {
+            uint64_t w = cjk_mask[wi];
+            if (!w) continue;
+            float * restrict row = logits + (wi << 6u);
+            do {
+                row[(uint32_t)__builtin_ctzll(w)] += bias;
+                w &= (w - 1ULL);
+            } while (w != 0ULL);
+        }
+        if (tail_bits != 0u) {
+            uint64_t w = cjk_mask[full_words] & ((1ULL << tail_bits) - 1ULL);
+            float * restrict row = logits + (full_words << 6u);
+            while (w != 0ULL) {
+                row[(uint32_t)__builtin_ctzll(w)] += bias;
+                w &= (w - 1ULL);
+            }
+        }
+    }
+}

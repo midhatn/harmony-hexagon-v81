@@ -186,6 +186,7 @@ static void print_usage(const char *prog) {
         "  --grammar off|json|cua      Zero-alloc JSON / CUA Action-FSM grammar sampler (default: off)\n"
         "  --grammar-json              Shortcut for --grammar json (RFC 8259 JSON object)\n"
         "  --grammar-cua               Shortcut for --grammar cua (Android CUA action schema)\n"
+        "  --suppress-cjk auto|soft|hard|off  Host CJK logit bias (default: auto = -6.0f on non-CJK prompts)\n"
         "  --greedy                    Shortcut for --temp 0 --top-k 1\n"
         "  --seed <u64>                Deterministic PRNG seed (0 = random)\n"
         "  --max-tokens <N>            Max generated tokens (default: 1024)\n"
@@ -1872,6 +1873,12 @@ int main(int argc, char **argv) {
             NEED_ARG();
             if (!q4_grammar_mode_from_str(argv[++i], &gp.grammar_mode)) {
                 fprintf(stderr, "Invalid --grammar (use off|json|cua)\n"); return 2;
+            }
+        }
+        else if (strcmp(a, "--suppress-cjk") == 0) {
+            NEED_ARG();
+            if (!q4_cjk_suppress_mode_from_str(argv[++i], &gp.suppress_cjk)) {
+                fprintf(stderr, "Invalid --suppress-cjk (use auto|soft|hard|off)\n"); return 2;
             }
         }
         else if (strcmp(a, "--greedy") == 0) { gp.sample.temperature = 0.0f; gp.sample.top_k = 1; }

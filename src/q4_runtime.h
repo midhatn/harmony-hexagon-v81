@@ -892,6 +892,32 @@ float    q4_sampler_apply_think_soft_landing(float *logits, size_t vocab,
                                              uint32_t window,
                                              bool at_sentence_end);
 
+/* Harmony v5.0: Host-only CJK soft/hard logit suppression (0% DSP overhead, 31 KiB bitmask).
+ * Auto-engages soft -6.0f bias on Han ideographs when prompt has 0 Han codepoints and
+ * 0 Chinese/Japanese intent keywords; overridable via "suppress_cjk": "auto"|"soft"|"hard"|"off". */
+typedef enum q4_cjk_suppress_mode {
+    Q4_CJK_SUPPRESS_AUTO = 0,
+    Q4_CJK_SUPPRESS_SOFT = 1,
+    Q4_CJK_SUPPRESS_HARD = 2,
+    Q4_CJK_SUPPRESS_OFF  = 3
+} q4_cjk_suppress_mode_t;
+
+#define Q4_CJK_SOFT_PENALTY_DEFAULT (-6.0f)
+
+const char *q4_cjk_suppress_mode_to_str(q4_cjk_suppress_mode_t m);
+bool        q4_cjk_suppress_mode_from_str(const char *s, q4_cjk_suppress_mode_t *out);
+float       q4_cjk_resolve_bias(q4_cjk_suppress_mode_t mode,
+                                const q4_tokenizer_t *tok,
+                                const int32_t *prompt_ids,
+                                size_t n_prompt);
+void        q4_sampler_apply_cjk_bias(float *logits,
+                                      size_t vocab,
+                                      const uint64_t *cjk_mask,
+                                      float bias);
+bool        q4_spec_greedy_toks_hit_cjk(const q4_tokenizer_t *tok,
+                                        const int32_t *greedy_toks,
+                                        uint32_t n_toks);
+
 /* AArch64 NEON kernels (src/engram_neon.S, C fallback on non-arm64) */
 void     q4_bf16_to_fp32(const uint16_t *src, float *dst, size_t n);
 void     q4_bf16_to_fp16(const uint16_t *src, uint16_t *dst, size_t n);
@@ -1127,11 +1153,20 @@ bool                 q4_tool_choice_parse_cli(const char *s,
 
 q4_tokenizer_t *q4_tok_load(const char *path);
 q4_tokenizer_t *q4_tok_create_dummy(uint32_t vocab_size);
+q4_tokenizer_t *q4_tok_create_test_vocab(const char *const *pieces,
+                                         const uint8_t *is_special,
+                                         uint32_t vocab_size);
 void            q4_tok_free(q4_tokenizer_t *tok);
 
 uint32_t        q4_tok_vocab_size(const q4_tokenizer_t *tok);
 bool            q4_tok_is_stop(const q4_tokenizer_t *tok, int32_t id);
 int32_t         q4_tok_special_id(const q4_tokenizer_t *tok, const char *name);
+const uint64_t *q4_tok_cjk_mask(const q4_tokenizer_t *tok, uint32_t *out_cjk_count);
+bool            q4_tok_is_cjk(const q4_tokenizer_t *tok, int32_t id);
+bool            q4_cjk_text_wants_cjk(const char *utf8, size_t len);
+bool            q4_cjk_prompt_wants_cjk(const q4_tokenizer_t *tok,
+                                        const int32_t *prompt_ids,
+                                        size_t n_prompt);
 
 int32_t         q4_tok_encode(const q4_tokenizer_t *tok,
                               const char *text, size_t text_len,
@@ -5415,6 +5450,8 @@ typedef struct q4_gen_params {
     uint32_t             post_think_loop_guard;
     /* v4.1 Catch #2: opt-out for EWMA-AL dynamic K & Astra-Tree auto-throttling (default false = ON) */
     bool                 no_adaptive_spec;
+    /* v5.0: Host-only CJK soft/hard logit suppression (default AUTO = 0) */
+    q4_cjk_suppress_mode_t suppress_cjk;
 } q4_gen_params_t;
 
 #define Q4_POST_THINK_LOOP_GUARD_RECOMMENDED 8u
@@ -6367,6 +6404,7 @@ typedef struct q4_http_chat_controls {
     bool              think_eos_ban;     /* #1693 (Strata#10013): mask EOS inside <think> (def true) */
     bool              has_think_open_newline; /* vllm-ascend#29435: explicit think_open_newline override */
     bool              think_open_newline;     /* vllm-ascend#29435: parsed value when has_think_open_newline */
+    q4_cjk_suppress_mode_t suppress_cjk;      /* v5.0: parsed suppress_cjk (default AUTO) */
 } q4_http_chat_controls_t;
 
 uint64_t q4_http_resolve_vid_max_pixels(bool has_video_max_px, uint64_t video_max_px,
