@@ -169,6 +169,10 @@ Every number in this repository is strictly measured on real Snapdragon silicon,
 
 ### Harmony Engine `v5.0.0` (`36deff0`) — Core LLM Live `SM8850` Silicon (`V50-2.02bpw` + Arabic `DFlash-2`)
 
+![Harmony v5.0.0 Snapdragon SM8850 Live-Silicon Speedups](https://huggingface.co/MidhatN/Harmony-v5/resolve/main/assets/charts/v50_02_sm8850_silicon_speedups.png)
+
+![Harmony v5.0.0 Bilingual & Arabic Intelligence Benchmarks](https://huggingface.co/MidhatN/Harmony-v5/resolve/main/assets/charts/v50_01_intelligence_arabic_bilingual.png)
+
 | Benchmark / Suite | Configuration (`SM8850` Hexagon `v81`, `0%` Idle, `2,112 MHz` Stock) | Verified `v5.0.0` Result | Parity / Notes |
 | :--- | :--- | :--- | :--- |
 | **Lossless Prefill (`16 GB`)** | `--spec off`, `b=0`, `Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm` | **`560.55 tok/s`** (`P=2000`) · **`542.21 tok/s`** (`P=4096`) | `0` scalar fallbacks, `dsp_teardown errs=0` |
